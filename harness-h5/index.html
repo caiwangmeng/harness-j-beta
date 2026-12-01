@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>harness-j · Agent Console</title>
+<link rel="stylesheet" href="style.css?v=13">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⌁</text></svg>">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand"><span class="dot"></span> harness-j <em>Agent Console</em></div>
+    <button id="newSession" class="new-btn">＋ 新会话</button>
+    <div id="sessions" class="sessions"></div>
+    <div id="todos" class="todos-panel hidden"></div>
+    <div class="side-foot">
+      <span id="conn" class="conn off">● 连接中…</span>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="topbar">
+      <div class="crumb" id="crumb">选择或新建会话</div>
+      <div class="stats" id="stats"></div>
+    </header>
+
+    <div id="stream" class="stream">
+      <div id="empty" class="empty">
+        <div class="empty-logo">⌁</div>
+        <h2>给 Agent 一个任务</h2>
+        <p>例如：<code>分析当前目录结构并生成 README</code> · <code>找到最近的 Bug 并修复</code></p>
+        <p class="hint">运行中可继续输入 —— 会即时注入给模型转向；支持工具审批与流式输出</p>
+      </div>
+    </div>
+
+    <button id="bottom" class="jump hidden" title="回到最新回复">↓ 最新</button>
+
+    <footer id="composer">
+      <div class="inputwrap">
+        <textarea id="input" rows="1" placeholder="输入指令，Enter 发送 · Shift+Enter 换行 · 运行中输入=注入转向"></textarea>
+        <button id="mic" class="tgl" title="语音输入"><span id="miclbl">🎤</span><i id="miclvl"></i></button>
+        <button id="think" class="tgl" title="慢思考：先无工具规划一轮（小黑屋），再带工具执行">◐ 慢思考</button>
+        <button id="send" class="send" title="发送">➤</button>
+        <button id="stop" class="stop hidden" title="中断当前任务">■</button>
+      </div>
+      <div class="foot-hint">harness-j · Java 21 harness · <span id="inject-hint"></span></div>
+    </footer>
+  </main>
+</div>
+<script src="app.js?v=13"></script>
+</body>
+</html>
