@@ -28,7 +28,9 @@ public record RetryPolicy(int maxAttempts, long baseDelayMs, long maxDelayMs) {
         return m.contains("rate limit") || m.contains("429") || m.contains("too many requests") || m.contains("overloaded");
     }
 
-    /** 第 attempt 次失败后的等待时长（attempt 从 0 起）。 */
+    /**
+     * 第 attempt 次失败后的等待时长（attempt 从 0 起）。
+     */
     public Duration delay(LlmException e, int attempt) {
         if (e instanceof LlmException.RateLimitedError rl && rl.retryAfter != null && !rl.retryAfter.isNegative()) {
             return rl.retryAfter;

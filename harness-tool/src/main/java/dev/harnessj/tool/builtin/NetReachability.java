@@ -12,19 +12,19 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class NetReachability {
 
     public static final long TTL_MS = 120_000L;
-
-    private record Entry(boolean ok, int status, long ms, long at) {}
-
     private static final Map<String, Entry> CACHE = new ConcurrentHashMap<>();
 
-    private NetReachability() {}
+    private NetReachability() {
+    }
 
     public static void put(String host, boolean ok, int status, long ms) {
         if (host == null || host.isBlank()) return;
         CACHE.put(host.toLowerCase(), new Entry(ok, status, ms, System.currentTimeMillis()));
     }
 
-    /** 返回「TTL 内的已知结论」文本，未知返回 null。 */
+    /**
+     * 返回「TTL 内的已知结论」文本，未知返回 null。
+     */
     public static String recent(String host) {
         if (host == null) return null;
         Entry e = CACHE.get(host.toLowerCase());
@@ -33,7 +33,7 @@ public final class NetReachability {
         return e.ok()
                 ? "（缓存：" + ago + "s 前探测可达，HTTP " + e.status() + "，" + e.ms() + "ms）"
                 : "（缓存：" + ago + "s 前探测不可达" + (e.status() > 0 ? "，HTTP " + e.status() : "")
-                        + "，耗时 " + e.ms() + "ms）";
+                + "，耗时 " + e.ms() + "ms）";
     }
 
     public static int size() {
@@ -42,5 +42,8 @@ public final class NetReachability {
 
     public static void clear() {
         CACHE.clear();
+    }
+
+    private record Entry(boolean ok, int status, long ms, long at) {
     }
 }

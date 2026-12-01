@@ -6,9 +6,15 @@ package dev.harnessj.store;
  */
 public sealed interface Task {
 
-    /** LLM 摘要压缩任务。overflow=true 表示由溢出兜底路径触发。 */
-    record Compaction(String taskId, boolean auto, boolean overflow) implements Task {}
+    /**
+     * LLM 摘要压缩任务。overflow=true 表示由溢出兜底路径触发。
+     */
+    record Compaction(String taskId, boolean auto, boolean overflow) implements Task {
+    }
 
-    /** 子智能体派生任务（task 工具写入，引擎派发给 SubagentRunner）。 */
-    record Subtask(String taskId, String prompt, String subagentType, String resumeTaskId) implements Task {}
+    /**
+     * 子智能体派生任务（task 工具写入，引擎派发给 SubagentRunner）。
+     */
+    record Subtask(String taskId, String prompt, String subagentType, String resumeTaskId) implements Task {
+    }
 }

@@ -3,18 +3,10 @@ package dev.harnessj.snapshot;
 import java.nio.file.Path;
 import java.util.List;
 
-/** 引擎的快照钩子：track 在每轮流开始前调用，返回 commit 记入 StepFinish part。 */
+/**
+ * 引擎的快照钩子：track 在每轮流开始前调用，返回 commit 记入 StepFinish part。
+ */
 public interface SnapshotHook {
-
-    boolean available();
-
-    String track();
-
-    List<String[]> filesChanged(String fromCommit, String toCommit);
-
-    void revert(String toCommit);
-
-    String contentAt(String commit, Path file);
 
     static SnapshotHook noop() {
         return new SnapshotHook() {
@@ -38,4 +30,14 @@ public interface SnapshotHook {
             }
         };
     }
+
+    boolean available();
+
+    String track();
+
+    List<String[]> filesChanged(String fromCommit, String toCommit);
+
+    void revert(String toCommit);
+
+    String contentAt(String commit, Path file);
 }

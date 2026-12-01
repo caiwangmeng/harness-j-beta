@@ -10,11 +10,7 @@ import dev.harnessj.llm.RetryingLlmClient;
 import dev.harnessj.llm.provider.AnthropicClient;
 import dev.harnessj.llm.provider.OpenAICompatClient;
 import dev.harnessj.observability.CostTracker;
-import dev.harnessj.permission.ApprovalManager;
-import dev.harnessj.permission.DefaultPermissionEngine;
-import dev.harnessj.permission.PermissionEngine;
-import dev.harnessj.permission.QuestionManager;
-import dev.harnessj.permission.RuleSet;
+import dev.harnessj.permission.*;
 import dev.harnessj.snapshot.ShadowGit;
 import dev.harnessj.snapshot.SnapshotHook;
 import dev.harnessj.store.InMemorySessionStore;
@@ -22,15 +18,7 @@ import dev.harnessj.store.SessionStore;
 import dev.harnessj.store.SqliteSessionStore;
 import dev.harnessj.tool.ToolRegistry;
 import dev.harnessj.tool.Truncate;
-import dev.harnessj.tool.builtin.BashTool;
-import dev.harnessj.tool.builtin.EditTool;
-import dev.harnessj.tool.builtin.QuestionTool;
-import dev.harnessj.tool.builtin.ReadSkillTool;
-import dev.harnessj.tool.builtin.ReadTool;
-import dev.harnessj.tool.builtin.TaskTool;
-import dev.harnessj.tool.builtin.TodoTool;
-import dev.harnessj.tool.builtin.WebFetchTool;
-import dev.harnessj.tool.builtin.WriteTool;
+import dev.harnessj.tool.builtin.*;
 import dev.harnessj.tool.mcp.McpLoader;
 
 import java.nio.file.Files;
@@ -42,27 +30,9 @@ import java.nio.file.Path;
  */
 public final class Assemble {
 
-    private Assemble() {}
+    private static java.util.Map<String, String> fileVars;
 
-    public record App(AgentEngine engine, SessionStore store, EventBus bus, ApprovalManager approvals,
-                      PermissionEngine permission, ToolRegistry registry, QuestionManager questions,
-                      SnapshotHook snapshots, Path dataDir, Runnable onClose) {}
-
-    public static class Options {
-        public String model = "mock-model";
-        public boolean modelSet;
-        public Path dir;
-        public String session;
-        public boolean thinking;
-        public boolean plan;
-        public boolean yolo = true;
-        public int turns = 0;
-        public String provider = "auto";       // auto|mock|openai|anthropic
-        public String baseUrl;
-        public String apiKey;
-        public boolean memoryOnly;              // --mem 用内存 store
-        public boolean noSnapshot;
-        public LlmClient scriptedClient;        // bench 注入
+    private Assemble() {
     }
 
     public static App build(Options o) {
@@ -152,7 +122,9 @@ public final class Assemble {
         });
     }
 
-    /** auto：env 里有 key 走 openai 兼容（base url 可指智谱/DeepSeek），否则 mock。 */
+    /**
+     * auto：env 里有 key 走 openai 兼容（base url 可指智谱/DeepSeek），否则 mock。
+     */
     private static String[] resolveProvider(Options o) {
         String p = o.provider;
         if ("auto".equals(p) && env("HARNESS_PROVIDER") != null) p = env("HARNESS_PROVIDER");
@@ -176,7 +148,8 @@ public final class Assemble {
         String base = "anthropic".equals(p) ? "https://api.anthropic.com" : "https://api.openai.com/v1";
         String key = switch (p) {
             case "anthropic" -> first(env("HARNESS_API_KEY"), env("ANTHROPIC_API_KEY"));
-            default -> first(env("HARNESS_API_KEY"), env("OPENAI_API_KEY"), env("ZHIPU_API_KEY"), env("DEEPSEEK_API_KEY"));
+            default ->
+                    first(env("HARNESS_API_KEY"), env("OPENAI_API_KEY"), env("ZHIPU_API_KEY"), env("DEEPSEEK_API_KEY"));
         };
         if ("https://api.openai.com/v1".equals(base) && env("ZHIPU_API_KEY") != null) {
             base = "https://open.bigmodel.cn/api/paas/v4"; // 智谱 OpenAI 兼容端点
@@ -186,11 +159,14 @@ public final class Assemble {
         String model = first(o.modelSet ? o.model : null, env("HARNESS_MODEL"),
                 "anthropic".equals(p) ? "claude-sonnet-4-5" : "glm-4-plus");
         if (model != null) o.model = model;
-        if (key == null) throw new IllegalStateException("provider=" + p + " 但无 API key（HARNESS_API_KEY/OPENAI_API_KEY/ZHIPU_API_KEY/ANTHROPIC_API_KEY）");
+        if (key == null)
+            throw new IllegalStateException("provider=" + p + " 但无 API key（HARNESS_API_KEY/OPENAI_API_KEY/ZHIPU_API_KEY/ANTHROPIC_API_KEY）");
         return new String[]{p, base, key};
     }
 
-    /** MockLlmClient 无网络 demo。 */
+    /**
+     * MockLlmClient 无网络 demo。
+     */
     private static MockLlmClient demoScript() {
         return new MockLlmClient()
                 .then(new dev.harnessj.schema.LlmEvent.ToolCallReady("c1", "bash",
@@ -204,14 +180,14 @@ public final class Assemble {
                                 new dev.harnessj.schema.Message.Usage(140, 15, 0, 0, 0)));
     }
 
-    private static java.util.Map<String, String> fileVars;
-
     private static synchronized java.util.Map<String, String> fileVars() {
         if (fileVars == null) fileVars = loadConf();
         return fileVars;
     }
 
-    /** 查找顺序：$HARNESS_CONF → ./config/harness.conf → ../config/harness.conf。 */
+    /**
+     * 查找顺序：$HARNESS_CONF → ./config/harness.conf → ../config/harness.conf。
+     */
     private static java.util.Map<String, String> loadConf() {
         java.util.Map<String, String> m = new java.util.HashMap<>();
         java.util.List<Path> cands = new java.util.ArrayList<>();
@@ -239,7 +215,9 @@ public final class Assemble {
         return m;
     }
 
-    /** 供边缘层（serve 的语音入口等）读配置：环境变量优先，其次 config/harness.conf。 */
+    /**
+     * 供边缘层（serve 的语音入口等）读配置：环境变量优先，其次 config/harness.conf。
+     */
     public static String conf(String key) {
         return env(key);
     }
@@ -251,7 +229,9 @@ public final class Assemble {
         return v == null || v.isBlank() ? null : v;
     }
 
-    /** Anthropic 提示缓存开关（tools + system 段尾打 cache_control）。默认开，HARNESS_PROMPT_CACHE=0 关。 */
+    /**
+     * Anthropic 提示缓存开关（tools + system 段尾打 cache_control）。默认开，HARNESS_PROMPT_CACHE=0 关。
+     */
     private static boolean promptCacheOn() {
         String v = env("HARNESS_PROMPT_CACHE");
         return v == null || !"0".equals(v.strip());
@@ -274,12 +254,37 @@ public final class Assemble {
         }
     }
 
-    /** 模型限额简表：真实应从 models.json 目录加载。[详细设计 §3.3] */
+    public record App(AgentEngine engine, SessionStore store, EventBus bus, ApprovalManager approvals,
+                      PermissionEngine permission, ToolRegistry registry, QuestionManager questions,
+                      SnapshotHook snapshots, Path dataDir, Runnable onClose) {
+    }
+
+    public static class Options {
+        public String model = "mock-model";
+        public boolean modelSet;
+        public Path dir;
+        public String session;
+        public boolean thinking;
+        public boolean plan;
+        public boolean yolo = true;
+        public int turns = 0;
+        public String provider = "auto";       // auto|mock|openai|anthropic
+        public String baseUrl;
+        public String apiKey;
+        public boolean memoryOnly;              // --mem 用内存 store
+        public boolean noSnapshot;
+        public LlmClient scriptedClient;        // bench 注入
+    }
+
+    /**
+     * 模型限额简表：真实应从 models.json 目录加载。[详细设计 §3.3]
+     */
     static final class ModelLimits {
         static dev.harnessj.schema.ModelLimit of(String model) {
             String m = model == null ? "" : model.toLowerCase();
             if (m.startsWith("claude")) return new dev.harnessj.schema.ModelLimit(200_000, 0, 8_192);
-            if (m.startsWith("gpt-4.1") || m.startsWith("o3")) return new dev.harnessj.schema.ModelLimit(128_000, 0, 16_384);
+            if (m.startsWith("gpt-4.1") || m.startsWith("o3"))
+                return new dev.harnessj.schema.ModelLimit(128_000, 0, 16_384);
             if (m.startsWith("deepseek")) return new dev.harnessj.schema.ModelLimit(64_000, 0, 8_192);
             return new dev.harnessj.schema.ModelLimit(128_000, 0, 8_192);
         }

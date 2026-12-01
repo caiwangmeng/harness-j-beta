@@ -36,11 +36,29 @@ public final class Compactor {
         return new Compactor(48_000, 6);
     }
 
+    /**
+     * 估算长度 = Σ|content| + Σ(|toolName|+|arguments|)。[JC F-12]
+     */
+    static int estimateLength(List<Message> msgs) {
+        long len = 0;
+        for (Message m : msgs) {
+            len += m.text().length();
+            for (Part p : m.parts()) {
+                if (p instanceof Part.ToolCallPart tc) {
+                    len += tc.name().length() + (tc.arguments() == null ? 0 : tc.arguments().length());
+                }
+            }
+        }
+        return (int) len;
+    }
+
     public boolean exceedsWaterline(List<Message> msgs) {
         return estimateLength(msgs) > maxChars;
     }
 
-    /** 发送前最终整形。[JC 算法] */
+    /**
+     * 发送前最终整形。[JC 算法]
+     */
     public List<Message> compact(List<Message> msgs) {
         if (!exceedsWaterline(msgs)) return msgs;
         int n = msgs.size();
@@ -79,19 +97,5 @@ public final class Compactor {
             }
         }
         return ps;
-    }
-
-    /** 估算长度 = Σ|content| + Σ(|toolName|+|arguments|)。[JC F-12] */
-    static int estimateLength(List<Message> msgs) {
-        long len = 0;
-        for (Message m : msgs) {
-            len += m.text().length();
-            for (Part p : m.parts()) {
-                if (p instanceof Part.ToolCallPart tc) {
-                    len += tc.name().length() + (tc.arguments() == null ? 0 : tc.arguments().length());
-                }
-            }
-        }
-        return (int) len;
     }
 }

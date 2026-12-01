@@ -23,7 +23,9 @@ public interface LlmClient {
      */
     void stream(Ctx ctx, Request req, LlmEventHandler handler) throws LlmException;
 
-    /** 事件消费者。实现须自行保证幂等与顺序。 */
+    /**
+     * 事件消费者。实现须自行保证幂等与顺序。
+     */
     @FunctionalInterface
     interface LlmEventHandler {
         void onEvent(LlmEvent event);
@@ -39,7 +41,9 @@ public interface LlmClient {
             return tools == null || tools.isEmpty();
         }
 
-        /** maxOutputTokens = min(limit.output, 32k)，同时用于溢出预留。[OC transform.ts:18] */
+        /**
+         * maxOutputTokens = min(limit.output, 32k)，同时用于溢出预留。[OC transform.ts:18]
+         */
         public int maxOutputTokens() {
             return limit != null ? limit.maxOutputTokens() : 4_096;
         }

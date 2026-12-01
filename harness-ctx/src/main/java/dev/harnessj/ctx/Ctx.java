@@ -18,7 +18,9 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class Ctx implements AutoCloseable {
 
-    /** Span 在 attributes 中的约定键，供 observability 层读写。 */
+    /**
+     * Span 在 attributes 中的约定键，供 observability 层读写。
+     */
     public static final String SPAN_KEY = "harness.span";
 
     private static final ScheduledExecutorService TIMER =
@@ -45,7 +47,19 @@ public final class Ctx implements AutoCloseable {
         return new Ctx(null, Long.MAX_VALUE, Map.of());
     }
 
-    /** 派生子上下文（继承父的取消与属性，无独立 deadline）。 */
+    /**
+     * 带超时的子上下文；到期自动 cancel(reason=deadline-exceeded)。返回的 Ctx 应 try-with-resources。
+     */
+    public static Ctx withTimeout(Ctx parent, Duration d) {
+        Ctx c = new Ctx(parent, System.nanoTime() + d.toNanos(), parent.attrs);
+        ScheduledFuture<?> f = TIMER.schedule(() -> c.cancel("deadline-exceeded"), d.toNanos(), TimeUnit.NANOSECONDS);
+        c.cancelHooks.add(() -> f.cancel(false));
+        return c;
+    }
+
+    /**
+     * 派生子上下文（继承父的取消与属性，无独立 deadline）。
+     */
     public Ctx child() {
         return new Ctx(this, deadlineNanos, attrs);
     }
@@ -54,15 +68,9 @@ public final class Ctx implements AutoCloseable {
         return new Ctx(this, deadlineNanos, Map.of(key, value));
     }
 
-    /** 带超时的子上下文；到期自动 cancel(reason=deadline-exceeded)。返回的 Ctx 应 try-with-resources。 */
-    public static Ctx withTimeout(Ctx parent, Duration d) {
-        Ctx c = new Ctx(parent, System.nanoTime() + d.toNanos(), parent.attrs);
-        ScheduledFuture<?> f = TIMER.schedule(() -> c.cancel("deadline-exceeded"), d.toNanos(), TimeUnit.NANOSECONDS);
-        c.cancelHooks.add(() -> f.cancel(false));
-        return c;
-    }
-
-    /** 注册取消回调；若已取消则立即执行。 */
+    /**
+     * 注册取消回调；若已取消则立即执行。
+     */
     public void onCancel(Runnable r) {
         if (isCancelled()) {
             r.run();
@@ -122,7 +130,9 @@ public final class Ctx implements AutoCloseable {
         return type.isInstance(v) ? type.cast(v) : null;
     }
 
-    /** 协作式：已取消则抛 CancelledException，用于快速打断阻塞循环。 */
+    /**
+     * 协作式：已取消则抛 CancelledException，用于快速打断阻塞循环。
+     */
     public void checkCancelled() {
         if (isCancelled()) throw new CancelledException(cancelReason());
     }

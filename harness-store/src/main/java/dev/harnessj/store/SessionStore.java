@@ -29,19 +29,29 @@ public interface SessionStore {
      */
     boolean deleteSession(String sessionId);
 
-    /** 追加消息，返回落库后的消息（id 若为空则生成）。 */
+    /**
+     * 追加消息，返回落库后的消息（id 若为空则生成）。
+     */
     Message appendMessage(String sessionId, Message msg);
 
-    /** 按 id 整体替换消息（用于 assistant 增量落 part / 写 finish）。 */
+    /**
+     * 按 id 整体替换消息（用于 assistant 增量落 part / 写 finish）。
+     */
     void replaceMessage(String sessionId, Message msg);
 
-    /** 便捷：向已存在的 assistant 消息尾部追加一个 part。 */
+    /**
+     * 便捷：向已存在的 assistant 消息尾部追加一个 part。
+     */
     void appendPart(String sessionId, String messageId, Part part);
 
-    /** 便捷：替换某消息内指定 callId 的 tool part 状态。 */
+    /**
+     * 便捷：替换某消息内指定 callId 的 tool part 状态。
+     */
     void updateToolState(String sessionId, String messageId, String callId, Part.ToolState state);
 
-    /** 全量历史（审计/回放用，未压缩视图）。 */
+    /**
+     * 全量历史（审计/回放用，未压缩视图）。
+     */
     List<Message> messages(String sessionId);
 
     /**
@@ -82,12 +92,16 @@ public interface SessionStore {
 
     void setTitle(String sessionId, String title);
 
-    /** always 审批持久化（重启仍有效）。[OC permission/saved.ts] */
+    /**
+     * always 审批持久化（重启仍有效）。[OC permission/saved.ts]
+     */
     void saveGrant(String tool, String pattern);
 
     List<String[]> loadGrants();
 
-    /** todowrite 全量替换落库。[OC todo.ts:30-50] */
+    /**
+     * todowrite 全量替换落库。[OC todo.ts:30-50]
+     */
     void saveTodos(String sessionId, String todosJson);
 
     String loadTodos(String sessionId);

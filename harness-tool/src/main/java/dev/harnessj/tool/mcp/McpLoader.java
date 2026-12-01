@@ -13,14 +13,19 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
-/** 把一个 MCP server 的工具适配进 Registry：命名 <sanitized_server>_<sanitized_tool>，输出走统一截断。[JC F-35][OC mcp/index.ts 精简] */
+/**
+ * 把一个 MCP server 的工具适配进 Registry：命名 <sanitized_server>_<sanitized_tool>，输出走统一截断。[JC F-35][OC mcp/index.ts 精简]
+ */
 public final class McpLoader {
 
     private static final List<McpClient> CLIENTS = new ArrayList<>();
 
-    private McpLoader() {}
+    private McpLoader() {
+    }
 
-    /** 配置：{workDir}/.harness/mcp.json → {"servers":{"name":{"command":"npx","args":[...]}}}。无文件即空集，注册数返回。 */
+    /**
+     * 配置：{workDir}/.harness/mcp.json → {"servers":{"name":{"command":"npx","args":[...]}}}。无文件即空集，注册数返回。
+     */
     public static synchronized int loadInto(ToolRegistry registry, Path workDir) {
         Path cfg = workDir.resolve(".harness/mcp.json");
         if (!Files.isRegularFile(cfg)) return 0;

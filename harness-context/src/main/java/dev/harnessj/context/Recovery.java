@@ -8,9 +8,12 @@ package dev.harnessj.context;
  */
 public final class Recovery {
 
-    private Recovery() {}
+    private Recovery() {
+    }
 
-    /** 返回增强后的输出（无匹配则原样返回，不污染）。 */
+    /**
+     * 返回增强后的输出（无匹配则原样返回，不污染）。
+     */
     public static String enhance(String toolName, String rawError) {
         if (rawError == null || !rawError.startsWith("ERROR:") && !containsCode(rawError)) {
             return rawError;
@@ -35,7 +38,8 @@ public final class Recovery {
         if (err.contains("ERR_NET_EMPTY") || err.contains("ERR_WEB_UNREACHABLE"))
             return "该域名在本机不可达（DNS/防火墙），不要再换 URL 重试同一站点。"
                     + "优先改用 web_fetch 工具（会如实回报状态码），或直接用你已有的知识作答并声明未经联网核实。";
-        if (err.contains("ERR_WEB_HTTP")) return "URL 存在但返回了错误状态码，不要重试同一 URL；检查路径/参数或换权威来源。";
+        if (err.contains("ERR_WEB_HTTP"))
+            return "URL 存在但返回了错误状态码，不要重试同一 URL；检查路径/参数或换权威来源。";
         if (err.contains("ERR_WEB_SCHEME") || err.contains("ERR_WEB_DENIED"))
             return "web_fetch 只支持 http/https；读本地文件请用 read_file。";
         // shell 语义类
@@ -45,7 +49,8 @@ public final class Recovery {
         if (err.contains("ERR_CMD_NOT_FOUND") || err.contains("command not found"))
             return "该命令在本机不存在（注意 GNU/BSD 差异与 macOS 缺少部分 GNU 工具），"
                     + "换成 POSIX/系统自带等价物，或用 web_fetch/read_file 达到同一目的；不要重试同一命令。";
-        if (err.contains("超时") || err.contains("DeadlineExceeded")) return "常驻服务请转后台：nohup <cmd> > /tmp/x.log 2>&1 &";
+        if (err.contains("超时") || err.contains("DeadlineExceeded"))
+            return "常驻服务请转后台：nohup <cmd> > /tmp/x.log 2>&1 &";
         if (err.contains("syntax error")) return "检查引号与转义，确保命令可直接在终端运行。";
         return null;
     }

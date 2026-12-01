@@ -9,7 +9,9 @@ import java.util.Map;
  */
 public final class ArityTable {
 
-    /** 二词前缀优先命中。 */
+    /**
+     * 二词前缀优先命中。
+     */
     private static final List<String> TWO_WORD = List.of(
             "git checkout", "git commit", "git push", "git pull", "git add", "git config",
             "docker compose", "docker run", "docker exec",
@@ -18,7 +20,9 @@ public final class ArityTable {
             "kubectl get", "kubectl apply", "kubectl delete",
             "apt-get install", "brew install");
 
-    /** 单词默认 arity。 */
+    /**
+     * 单词默认 arity。
+     */
     private static final Map<String, Integer> ONE_WORD = Map.ofEntries(
             Map.entry("git", 2), Map.entry("npm", 2), Map.entry("pnpm", 2), Map.entry("yarn", 2),
             Map.entry("pip", 2), Map.entry("cargo", 2), Map.entry("go", 2), Map.entry("mvn", 2),
@@ -26,9 +30,12 @@ public final class ArityTable {
             Map.entry("systemctl", 2), Map.entry("nginx", 1), Map.entry("rm", 1), Map.entry("mv", 1),
             Map.entry("cp", 1), Map.entry("sudo", 2));
 
-    private ArityTable() {}
+    private ArityTable() {
+    }
 
-    /** 返回审批建议前缀 pattern，如 "git checkout *"。 */
+    /**
+     * 返回审批建议前缀 pattern，如 "git checkout *"。
+     */
     public static String prefix(String segment) {
         String[] tok = segment.trim().split("\\s+");
         if (tok.length == 0) return segment + " *";

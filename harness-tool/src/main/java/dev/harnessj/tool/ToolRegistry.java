@@ -7,12 +7,7 @@ import dev.harnessj.schema.Message;
 import dev.harnessj.schema.ToolDefinition;
 
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
+import java.util.*;
 
 /**
  * 动态注册表 + 分发路由 + 中间件链。[JC F-05][详细设计 §5.0]
@@ -30,6 +25,17 @@ public final class ToolRegistry {
 
     public ToolRegistry(Truncate truncate) {
         this.truncate = truncate;
+    }
+
+    private static String sanitize(String name) {
+        return name.replaceAll("[^A-Za-z0-9_-]", "_");
+    }
+
+    /**
+     * 便捷：JSON 序列化工具结果元数据等。
+     */
+    public static ObjectMapper mapper() {
+        return MAPPER;
     }
 
     public void register(BaseTool tool) {
@@ -52,7 +58,9 @@ public final class ToolRegistry {
         return t != null && t.readOnly();
     }
 
-    /** 按名排序，保证 payload 稳定（利于 prompt cache 与 diff）。[JC F-05] */
+    /**
+     * 按名排序，保证 payload 稳定（利于 prompt cache 与 diff）。[JC F-05]
+     */
     public List<ToolDefinition> getAvailableTools() {
         return tools.values().stream()
                 .map(BaseTool::definition)
@@ -103,14 +111,5 @@ public final class ToolRegistry {
             String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
             return ToolOutput.error("工具执行异常: " + msg);
         }
-    }
-
-    private static String sanitize(String name) {
-        return name.replaceAll("[^A-Za-z0-9_-]", "_");
-    }
-
-    /** 便捷：JSON 序列化工具结果元数据等。 */
-    public static ObjectMapper mapper() {
-        return MAPPER;
     }
 }

@@ -8,12 +8,15 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Message/Part 的 JSON 编解码（store 落库与 provider 线格式共用）。schema 层唯一带 IO 逻辑的类。 */
+/**
+ * Message/Part 的 JSON 编解码（store 落库与 provider 线格式共用）。schema 层唯一带 IO 逻辑的类。
+ */
 public final class MessageJson {
 
     private static final ObjectMapper M = new ObjectMapper();
 
-    private MessageJson() {}
+    private MessageJson() {
+    }
 
     public static String toJson(Message msg) {
         ObjectNode n = M.createObjectNode();
@@ -104,7 +107,8 @@ public final class MessageJson {
     private static Part toPart(JsonNode n) {
         return switch (n.path("k").asText()) {
             case "text" -> new Part.Text(n.path("text").asText(), n.path("synthetic").asBoolean(false));
-            case "reasoning" -> new Part.Reasoning(n.path("text").asText(), n.path("startMs").asLong(), n.path("endMs").asLong());
+            case "reasoning" ->
+                    new Part.Reasoning(n.path("text").asText(), n.path("startMs").asLong(), n.path("endMs").asLong());
             case "tool" -> new Part.ToolCallPart(n.path("callId").asText(), n.path("name").asText(),
                     n.hasNonNull("arguments") ? n.get("arguments").asText() : null, toState(n.path("state")));
             case "compaction" -> new Part.CompactionTask(n.path("auto").asBoolean(), n.path("overflow").asBoolean(),

@@ -7,11 +7,7 @@ import dev.harnessj.schema.Part;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.Statement;
+import java.sql.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -29,7 +25,10 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     public SqliteSessionStore(Path file) {
         try {
             Files.createDirectories(file.getParent());
-            try { Class.forName("org.sqlite.JDBC"); } catch (ClassNotFoundException ignore) {}
+            try {
+                Class.forName("org.sqlite.JDBC");
+            } catch (ClassNotFoundException ignore) {
+            }
             this.db = DriverManager.getConnection("jdbc:sqlite:" + file);
             try (Statement st = db.createStatement()) {
                 st.execute("PRAGMA journal_mode=WAL");
@@ -63,7 +62,9 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         }
     }
 
-    /** 老库补列：session.turns（轮次）+ cache_r/cache_w（缓存分档），并一次性回填历史值。 */
+    /**
+     * 老库补列：session.turns（轮次）+ cache_r/cache_w（缓存分档），并一次性回填历史值。
+     */
     private static void migrate(Statement st) throws java.sql.SQLException {
         List<String> cols = new ArrayList<>();
         try (ResultSet rs = st.executeQuery("PRAGMA table_info(session)")) {
@@ -103,6 +104,13 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         } catch (Exception legacy) {
             // 忽略：回填只是锦上添花
         }
+    }
+
+    private static Session rowToSession(ResultSet rs) throws java.sql.SQLException {
+        return new Session(rs.getString("id"), rs.getString("workdir"), rs.getString("model"),
+                rs.getString("title"), rs.getLong("turns"), rs.getDouble("cost"), rs.getLong("tin"),
+                rs.getLong("cache_r"), rs.getLong("cache_w"), rs.getLong("tout"),
+                java.time.Instant.ofEpochMilli(rs.getLong("created")), java.time.Instant.ofEpochMilli(rs.getLong("updated")));
     }
 
     @Override
@@ -145,13 +153,6 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             throw new RuntimeException(e);
         }
         return out;
-    }
-
-    private static Session rowToSession(ResultSet rs) throws java.sql.SQLException {
-        return new Session(rs.getString("id"), rs.getString("workdir"), rs.getString("model"),
-                rs.getString("title"), rs.getLong("turns"), rs.getDouble("cost"), rs.getLong("tin"),
-                rs.getLong("cache_r"), rs.getLong("cache_w"), rs.getLong("tout"),
-                java.time.Instant.ofEpochMilli(rs.getLong("created")), java.time.Instant.ofEpochMilli(rs.getLong("updated")));
     }
 
     @Override

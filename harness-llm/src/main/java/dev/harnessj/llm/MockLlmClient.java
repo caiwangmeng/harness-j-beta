@@ -16,11 +16,13 @@ import java.util.function.Function;
 public final class MockLlmClient implements LlmClient {
 
     private final ConcurrentLinkedQueue<Function<Request, List<LlmEvent>>> turns = new ConcurrentLinkedQueue<>();
-    private volatile Function<Request, List<LlmEvent>> persistent;
     private final AtomicReference<Request> lastRequest = new AtomicReference<>();
     private final List<Request> seen = new ArrayList<>();
+    private volatile Function<Request, List<LlmEvent>> persistent;
 
-    /** 追加一条固定事件脚本。 */
+    /**
+     * 追加一条固定事件脚本。
+     */
     public MockLlmClient then(LlmEvent... events) {
         turns.add(req -> List.of(events));
         return this;
@@ -31,7 +33,9 @@ public final class MockLlmClient implements LlmClient {
         return this;
     }
 
-    /** 常驻脚本：队列耗尽后每轮调用（动态 mock，如"见到注入标记才收尾"）。 */
+    /**
+     * 常驻脚本：队列耗尽后每轮调用（动态 mock，如"见到注入标记才收尾"）。
+     */
     public MockLlmClient alwaysFn(Function<Request, List<LlmEvent>> fn) {
         this.persistent = fn;
         return this;

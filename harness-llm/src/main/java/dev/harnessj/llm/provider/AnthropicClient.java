@@ -24,10 +24,14 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
-/** Anthropic /v1/messages 流式 Provider。[JC F-03][OC claude 适配器差异表 §3.2] */
+/**
+ * Anthropic /v1/messages 流式 Provider。[JC F-03][OC claude 适配器差异表 §3.2]
+ */
 public final class AnthropicClient implements LlmClient {
 
-    /** Anthropic 单请求最多 4 个 cache_control 断点：3 个给 system 段，1 个留给 tools 末项。 */
+    /**
+     * Anthropic 单请求最多 4 个 cache_control 断点：3 个给 system 段，1 个留给 tools 末项。
+     */
     private static final int SYSTEM_CACHE_POINTS = 3;
     private static final int MAX_CACHE_POINTS = 4;
 
@@ -36,7 +40,9 @@ public final class AnthropicClient implements LlmClient {
     private final String baseUrl;
     private final String apiKey;
     private final HttpClient http;
-    /** 提示缓存开关：在 tools 末项与各 system 段尾打 cache_control。网关不认该字段时可关。 */
+    /**
+     * 提示缓存开关：在 tools 末项与各 system 段尾打 cache_control。网关不认该字段时可关。
+     */
     private final boolean promptCache;
 
     public AnthropicClient(String baseUrl, String apiKey) {
@@ -48,6 +54,19 @@ public final class AnthropicClient implements LlmClient {
         this.apiKey = apiKey;
         this.promptCache = promptCache;
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
+    }
+
+    /**
+     * usage 字段取值：后到事件（message_delta）带非零值即覆盖，缺失则保留先前值。
+     */
+    private static int nz(int cur, JsonNode usage, String field) {
+        int v = usage.path(field).asInt(0);
+        return v > 0 ? v : cur;
+    }
+
+    private static Duration retryAfterOf(HttpResponse<?> r) {
+        java.util.OptionalLong v = r.headers().firstValueAsLong("retry-after");
+        return v.isPresent() ? Duration.ofSeconds(v.getAsLong()) : null;
     }
 
     @Override
@@ -140,7 +159,10 @@ public final class AnthropicClient implements LlmClient {
         try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
-                if (ctx.isCancelled()) { in.close(); throw new LlmException.AbortedError(ctx.cancelReason()); }
+                if (ctx.isCancelled()) {
+                    in.close();
+                    throw new LlmException.AbortedError(ctx.cancelReason());
+                }
                 if (!line.startsWith("data:")) continue;
                 JsonNode d;
                 try {
@@ -182,13 +204,13 @@ public final class AnthropicClient implements LlmClient {
                         String dt = del.path("type").asText();
                         if (dt.equals("text_delta")) {
                             // thinking 块内也可能用 text_delta 承载内容，按块类型分流，防止思考泄漏成正文
-                            if (blockType[i] == 2) handler.onEvent(new LlmEvent.ReasoningDelta(del.path("text").asText("")));
+                            if (blockType[i] == 2)
+                                handler.onEvent(new LlmEvent.ReasoningDelta(del.path("text").asText("")));
                             else handler.onEvent(new LlmEvent.TextDelta(del.path("text").asText("")));
                         } else if (dt.equals("thinking_delta")) {
                             blockType[i] = 2;
                             handler.onEvent(new LlmEvent.ReasoningDelta(del.path("thinking").asText("")));
-                        }
-                        else if (dt.equals("input_json_delta")) {
+                        } else if (dt.equals("input_json_delta")) {
                             blockArgs.computeIfAbsent(i, k -> new StringBuilder()).append(del.path("partial_json").asText(""));
                             handler.onEvent(new LlmEvent.ToolInputDelta(blockId[i], del.path("partial_json").asText("")));
                         }
@@ -229,16 +251,5 @@ public final class AnthropicClient implements LlmClient {
         };
         handler.onEvent(new LlmEvent.StepFinish(usage));
         handler.onEvent(new LlmEvent.Finish(reason, usage));
-    }
-
-    /** usage 字段取值：后到事件（message_delta）带非零值即覆盖，缺失则保留先前值。 */
-    private static int nz(int cur, JsonNode usage, String field) {
-        int v = usage.path(field).asInt(0);
-        return v > 0 ? v : cur;
-    }
-
-    private static Duration retryAfterOf(HttpResponse<?> r) {
-        java.util.OptionalLong v = r.headers().firstValueAsLong("retry-after");
-        return v.isPresent() ? Duration.ofSeconds(v.getAsLong()) : null;
     }
 }

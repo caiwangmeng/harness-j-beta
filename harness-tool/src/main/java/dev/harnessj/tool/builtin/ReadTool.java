@@ -22,8 +22,67 @@ public final class ReadTool implements BaseTool {
     static final int DEFAULT_LIMIT = 2000;
     static final int MAX_LINE_LENGTH = 2000;
     static final int MAX_BYTES = 50 * 1024;
-    /** 工作区外目录的列举上限（家目录/根目录整列一次能灌进 5.9KB 噪音）。 */
+    /**
+     * 工作区外目录的列举上限（家目录/根目录整列一次能灌进 5.9KB 噪音）。
+     */
     static final int OUTSIDE_DIR_LIMIT = 40;
+
+    private static ToolOutput ok(StringBuilder sb, Path resolved) {
+        return ToolOutput.ok(resolved.getFileName().toString(), sb.toString());
+    }
+
+    /**
+     * 工作区外目录（家目录/绝对路径）默认只列前 40 项：全量 ls 家目录曾一次灌进 5.9KB 噪音。
+     */
+    private static ToolOutput listDir(Path dir, Path workDir) throws IOException {
+        boolean outside = workDir == null || !dir.toAbsolutePath().startsWith(workDir.toAbsolutePath());
+        int cap = outside ? OUTSIDE_DIR_LIMIT : 500;
+        List<String> entries = new ArrayList<>();
+        int[] total = {0};
+        try (Stream<Path> s = Files.list(dir)) {
+            s.sorted(Comparator.comparing(p -> p.getFileName().toString())).forEach(p -> {
+                total[0]++;
+                if (entries.size() < cap) entries.add(p.getFileName() + (Files.isDirectory(p) ? "/" : ""));
+            });
+        }
+        String body = String.join("\n", entries);
+        if (total[0] > entries.size()) {
+            body += "\n\n(共 " + total[0] + " 项，仅列前 " + entries.size() + " 项"
+                    + (outside ? "：该目录在工作区外" : "")
+                    + "。要精确找文件请用 bash `ls <dir> | grep <关键词>` 或 `find <dir> -maxdepth 2 -name '<glob>'`，别整目录读。)";
+        }
+        return ToolOutput.ok(dir.getFileName() + "/ (directory)", body);
+    }
+
+    private static boolean looksBinary(byte[] buf, int len) {
+        int nonPrint = 0;
+        for (int i = 0; i < len; i++) {
+            if (buf[i] == 0) return true;
+            int b = buf[i] & 0xff;
+            if (b < 9 || (b > 13 && b < 32)) nonPrint++;
+        }
+        return len > 0 && (double) nonPrint / len > 0.30;
+    }
+
+    /**
+     * 同目录编辑距离/前缀提示 3 候选。[OC read.ts:76-99]
+     */
+    private static String suggestNearby(Path workDir, Path target) {
+        try {
+            Path parent = target.getParent();
+            if (parent == null || !Files.isDirectory(parent)) return "";
+            String name = target.getFileName().toString().toLowerCase();
+            List<String> cands = new ArrayList<>();
+            try (Stream<Path> s = Files.list(parent)) {
+                s.map(p -> p.getFileName().toString())
+                        .filter(n -> n.toLowerCase().startsWith(name.substring(0, Math.min(3, name.length()))))
+                        .limit(3).forEach(cands::add);
+            }
+            return cands.isEmpty() ? "" : "\n[提示] 你是想找: " + String.join(", ", cands) + " ?";
+        } catch (IOException e) {
+            return "";
+        }
+    }
 
     @Override
     public String name() {
@@ -97,58 +156,5 @@ public final class ReadTool implements BaseTool {
                     .append(". Use offset=").append(start + shown + 1).append(" to continue.)");
         }
         return ok(sb, resolved);
-    }
-
-    private static ToolOutput ok(StringBuilder sb, Path resolved) {
-        return ToolOutput.ok(resolved.getFileName().toString(), sb.toString());
-    }
-
-    /** 工作区外目录（家目录/绝对路径）默认只列前 40 项：全量 ls 家目录曾一次灌进 5.9KB 噪音。 */
-    private static ToolOutput listDir(Path dir, Path workDir) throws IOException {
-        boolean outside = workDir == null || !dir.toAbsolutePath().startsWith(workDir.toAbsolutePath());
-        int cap = outside ? OUTSIDE_DIR_LIMIT : 500;
-        List<String> entries = new ArrayList<>();
-        int[] total = {0};
-        try (Stream<Path> s = Files.list(dir)) {
-            s.sorted(Comparator.comparing(p -> p.getFileName().toString())).forEach(p -> {
-                total[0]++;
-                if (entries.size() < cap) entries.add(p.getFileName() + (Files.isDirectory(p) ? "/" : ""));
-            });
-        }
-        String body = String.join("\n", entries);
-        if (total[0] > entries.size()) {
-            body += "\n\n(共 " + total[0] + " 项，仅列前 " + entries.size() + " 项"
-                    + (outside ? "：该目录在工作区外" : "")
-                    + "。要精确找文件请用 bash `ls <dir> | grep <关键词>` 或 `find <dir> -maxdepth 2 -name '<glob>'`，别整目录读。)";
-        }
-        return ToolOutput.ok(dir.getFileName() + "/ (directory)", body);
-    }
-
-    private static boolean looksBinary(byte[] buf, int len) {
-        int nonPrint = 0;
-        for (int i = 0; i < len; i++) {
-            if (buf[i] == 0) return true;
-            int b = buf[i] & 0xff;
-            if (b < 9 || (b > 13 && b < 32)) nonPrint++;
-        }
-        return len > 0 && (double) nonPrint / len > 0.30;
-    }
-
-    /** 同目录编辑距离/前缀提示 3 候选。[OC read.ts:76-99] */
-    private static String suggestNearby(Path workDir, Path target) {
-        try {
-            Path parent = target.getParent();
-            if (parent == null || !Files.isDirectory(parent)) return "";
-            String name = target.getFileName().toString().toLowerCase();
-            List<String> cands = new ArrayList<>();
-            try (Stream<Path> s = Files.list(parent)) {
-                s.map(p -> p.getFileName().toString())
-                        .filter(n -> n.toLowerCase().startsWith(name.substring(0, Math.min(3, name.length()))))
-                        .limit(3).forEach(cands::add);
-            }
-            return cands.isEmpty() ? "" : "\n[提示] 你是想找: " + String.join(", ", cands) + " ?";
-        } catch (IOException e) {
-            return "";
-        }
     }
 }

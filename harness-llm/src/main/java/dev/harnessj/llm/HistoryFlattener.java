@@ -4,11 +4,7 @@ import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
 
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
+import java.util.*;
 
 /**
  * 发送历史规范化 —— ToolCall↔ToolResult 成对连续是 API 硬约束（截断/压缩/中断三路都不得产生孤儿）。[JC 约束3][OC message-v2.ts:147-360]
@@ -25,7 +21,8 @@ public final class HistoryFlattener {
     public static final String INTERRUPTED = "[Tool execution was interrupted]";
     public static final String PRUNED = "[Old tool result content cleared]";
 
-    private HistoryFlattener() {}
+    private HistoryFlattener() {
+    }
 
     public static List<Message> normalize(List<Message> history) {
         Set<String> callIds = new HashSet<>();
@@ -75,7 +72,9 @@ public final class HistoryFlattener {
         return out;
     }
 
-    /** Completed 输出渲染：prune 标记 → 占位文本。Provider 拼 observation 内容时调用。 */
+    /**
+     * Completed 输出渲染：prune 标记 → 占位文本。Provider 拼 observation 内容时调用。
+     */
     public static String renderToolOutput(Part.ToolState.Completed c) {
         return c.compactedAt() != null ? PRUNED : c.output();
     }

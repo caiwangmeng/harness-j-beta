@@ -24,6 +24,30 @@ public final class BashTool implements BaseTool {
 
     private static final long DEFAULT_TIMEOUT_MS = 120_000L;
     private static final int MAX_CAPTURE_BYTES = 1_000_000; // ~1MB，尾保留
+    private static final Pattern NETWORK = Pattern.compile("\\b(curl|wget|nc|ncat|ssh|scp|git\\s+(clone|fetch|pull|ls-remote))\\b");
+
+    /**
+     * 失败信号：命令不存在、DNS 不通、连接被拒/超时。只在短输出里判定，避免把正常内容里的同名词误判成错误。
+     */
+    private static String[] silentFailure(String out) {
+        if (out.length() > 4000) return null;
+        String t = out.toLowerCase();
+        if (t.contains("command not found"))
+            return new String[]{"ERR_CMD_NOT_FOUND", "命令不存在（本机没有该可执行文件）"};
+        if (t.contains("could not resolve host") || t.contains("couldn't resolve host"))
+            return new String[]{"ERR_NET_UNREACHABLE", "DNS 解析失败，域名不可达"};
+        if (t.contains("connection refused")) return new String[]{"ERR_NET_UNREACHABLE", "连接被拒"};
+        if (t.contains("operation timed out") || t.contains("connection timed out"))
+            return new String[]{"ERR_NET_UNREACHABLE", "连接超时"};
+        if (t.contains("ssl connect error") || t.contains("curl: (35)"))
+            return new String[]{"ERR_NET_UNREACHABLE", "TLS 握手失败"};
+        return null;
+    }
+
+    private static void killTree(Process p) {
+        p.descendants().forEach(ph -> ph.destroyForcibly());
+        p.destroyForcibly();
+    }
 
     @Override
     public String name() {
@@ -76,7 +100,8 @@ public final class BashTool implements BaseTool {
                     synchronized (tail) {
                         tail.addLast(line);
                         bytes[0] += line.length() + 1;
-                        while (bytes[0] > MAX_CAPTURE_BYTES && tail.size() > 1) bytes[0] -= tail.removeFirst().length() + 1;
+                        while (bytes[0] > MAX_CAPTURE_BYTES && tail.size() > 1)
+                            bytes[0] -= tail.removeFirst().length() + 1;
                     }
                 }
             } catch (IOException ignore) {
@@ -126,8 +151,8 @@ public final class BashTool implements BaseTool {
             // 否则模型会一轮轮换域名试探（真实会话里为此烧掉 4 轮）。
             if (netCmd) {
                 return ToolOutput.error("命令退出码为 0 但没有任何输出，且这是网络请求 (ERR_NET_EMPTY)："
-                        + "\n  curl -sL 会静默吞掉失败（DNS 不通、被重置、超时都可能返回 0）。"
-                        + "\n  请改用 web_fetch，或加 `-w '%{http_code}'` 显式取状态码再判断。")
+                                + "\n  curl -sL 会静默吞掉失败（DNS 不通、被重置、超时都可能返回 0）。"
+                                + "\n  请改用 web_fetch，或加 `-w '%{http_code}'` 显式取状态码再判断。")
                         .withMeta("tail", true).withMeta("skipTruncate", true).withMeta("exit", code);
             }
             return ToolOutput.ok("命令执行成功，无终端输出").withMeta("exit", code);
@@ -135,31 +160,10 @@ public final class BashTool implements BaseTool {
         String[] hidden = silentFailure(out);
         if (hidden != null) {
             return ToolOutput.error("命令退出码为 0，但输出里有明确失败信号：" + hidden[1]
-                    + " (" + hidden[0] + ")。若你写了 `cmd1; echo exit=$?`，shell 只会把最后一条命令的"
-                    + "状态当整体退出码，harness 因此看不到失败——请去掉这类包装。\n" + out)
+                            + " (" + hidden[0] + ")。若你写了 `cmd1; echo exit=$?`，shell 只会把最后一条命令的"
+                            + "状态当整体退出码，harness 因此看不到失败——请去掉这类包装。\n" + out)
                     .withMeta("tail", true).withMeta("skipTruncate", true).withMeta("exit", code);
         }
         return ToolOutput.ok(out).withMeta("tail", true).withMeta("skipTruncate", true).withMeta("exit", code);
-    }
-
-    private static final Pattern NETWORK = Pattern.compile("\\b(curl|wget|nc|ncat|ssh|scp|git\\s+(clone|fetch|pull|ls-remote))\\b");
-    /** 失败信号：命令不存在、DNS 不通、连接被拒/超时。只在短输出里判定，避免把正常内容里的同名词误判成错误。 */
-    private static String[] silentFailure(String out) {
-        if (out.length() > 4000) return null;
-        String t = out.toLowerCase();
-        if (t.contains("command not found")) return new String[]{"ERR_CMD_NOT_FOUND", "命令不存在（本机没有该可执行文件）"};
-        if (t.contains("could not resolve host") || t.contains("couldn't resolve host"))
-            return new String[]{"ERR_NET_UNREACHABLE", "DNS 解析失败，域名不可达"};
-        if (t.contains("connection refused")) return new String[]{"ERR_NET_UNREACHABLE", "连接被拒"};
-        if (t.contains("operation timed out") || t.contains("connection timed out"))
-            return new String[]{"ERR_NET_UNREACHABLE", "连接超时"};
-        if (t.contains("ssl connect error") || t.contains("curl: (35)"))
-            return new String[]{"ERR_NET_UNREACHABLE", "TLS 握手失败"};
-        return null;
-    }
-
-    private static void killTree(Process p) {
-        p.descendants().forEach(ph -> ph.destroyForcibly());
-        p.destroyForcibly();
     }
 }

@@ -7,10 +7,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Span 树 → JSON 导出 `.harness/traces/trace_*.json`。[JC F-20] */
+/**
+ * Span 树 → JSON 导出 `.harness/traces/trace_*.json`。[JC F-20]
+ */
 public final class Tracer {
 
-    private Tracer() {}
+    private Tracer() {
+    }
 
     public static Path export(Span root, Path dataDir, String sessionId) throws IOException {
         Path dir = dataDir.resolve("traces");

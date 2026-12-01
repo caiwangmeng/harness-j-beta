@@ -21,7 +21,9 @@ public final class Span {
         this.name = name;
     }
 
-    /** 在 parent 下开子 Span 并绑定到返回的 Ctx。 */
+    /**
+     * 在 parent 下开子 Span 并绑定到返回的 Ctx。
+     */
     public static Ctx start(Ctx parent, String name) {
         Span span = new Span(name);
         Object p = parent.get(Ctx.SPAN_KEY);

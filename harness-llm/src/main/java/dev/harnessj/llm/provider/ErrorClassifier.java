@@ -12,8 +12,6 @@ import java.util.regex.Pattern;
  */
 public final class ErrorClassifier {
 
-    private ErrorClassifier() {}
-
     private static final List<Pattern> OVERFLOW = List.of(
             Pattern.compile("(?i)context.length"),
             Pattern.compile("(?i)prompt.is.too.long"),
@@ -25,9 +23,11 @@ public final class ErrorClassifier {
             Pattern.compile("(?i)超.{0,4}(长|出|过)"),
             Pattern.compile("(?i)context.window"),
             Pattern.compile("(?i)1214")); // 智谱"messages 参数非法"常伴超长
-
     private static final Pattern RATE = Pattern.compile(
             "(?i)(rate.?limit|too.many.requests|throttl|quota.*(exceed|used)|429|overloaded)");
+
+    private ErrorClassifier() {
+    }
 
     public static LlmException classify(int status, Duration retryAfter, String body) {
         String b = body == null ? "" : body;

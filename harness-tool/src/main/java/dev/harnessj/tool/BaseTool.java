@@ -18,17 +18,33 @@ public interface BaseTool {
 
     ToolDefinition definition();
 
-    /** 只读工具可并行；写类工具触发整批串行。[JC F-08] */
+    /**
+     * 只读工具可并行；写类工具触发整批串行。[JC F-08]
+     */
     default boolean readOnly() {
         return false;
     }
 
-    /** 权限名（默认同工具名）。bash/read/edit 等用于权限分类。 */
+    /**
+     * 权限名（默认同工具名）。bash/read/edit 等用于权限分类。
+     */
     default String permissionKey() {
         return name();
     }
 
     ToolOutput execute(Context ctx) throws Exception;
+
+    /**
+     * 权限网关：由 engine 注入，返回三态决策。
+     */
+    interface AskGateway {
+        /**
+         * 资源级审批（如 bash 命令、edit 文件路径）；拒绝/挂起返回非 ALLOW。
+         */
+        Verdict ask(String tool, String resource);
+
+        enum Verdict {ALLOW, DENY, BLOCKED}
+    }
 
     /**
      * 执行环境。ask 把权限决策网关交回引擎（tool 层不依赖 permission 模块，保持分层单向）。
@@ -47,13 +63,5 @@ public interface BaseTool {
         public boolean bool(String field, boolean def) {
             return args != null && args.hasNonNull(field) ? args.get(field).asBoolean(def) : def;
         }
-    }
-
-    /** 权限网关：由 engine 注入，返回三态决策。 */
-    interface AskGateway {
-        enum Verdict { ALLOW, DENY, BLOCKED }
-
-        /** 资源级审批（如 bash 命令、edit 文件路径）；拒绝/挂起返回非 ALLOW。 */
-        Verdict ask(String tool, String resource);
     }
 }

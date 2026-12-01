@@ -8,23 +8,45 @@ package dev.harnessj.schema;
  */
 public sealed interface LlmEvent {
 
-    record TextStart() implements LlmEvent {}
-    record TextDelta(String delta) implements LlmEvent {}
-    record TextEnd() implements LlmEvent {}
+    record TextStart() implements LlmEvent {
+    }
 
-    record ReasoningStart() implements LlmEvent {}
-    record ReasoningDelta(String delta) implements LlmEvent {}
-    record ReasoningEnd() implements LlmEvent {}
+    record TextDelta(String delta) implements LlmEvent {
+    }
 
-    /** 工具名已知、参数仍在拼装。转 PENDING，不解析。 */
-    record ToolInputStart(String callId, String name) implements LlmEvent {}
-    record ToolInputDelta(String callId, String fragment) implements LlmEvent {}
+    record TextEnd() implements LlmEvent {
+    }
 
-    /** 参数完整 —— 此刻才转 RUNNING 并写最终 input。 */
-    record ToolCallReady(String callId, String name, String argumentsJson) implements LlmEvent {}
+    record ReasoningStart() implements LlmEvent {
+    }
 
-    record StepFinish(Message.Usage usage) implements LlmEvent {}
+    record ReasoningDelta(String delta) implements LlmEvent {
+    }
 
-    /** 本轮结束。finishReason 为 tool-calls 时引擎执行工具后继续。[JC §2.2] */
-    record Finish(String finishReason, Message.Usage usage) implements LlmEvent {}
+    record ReasoningEnd() implements LlmEvent {
+    }
+
+    /**
+     * 工具名已知、参数仍在拼装。转 PENDING，不解析。
+     */
+    record ToolInputStart(String callId, String name) implements LlmEvent {
+    }
+
+    record ToolInputDelta(String callId, String fragment) implements LlmEvent {
+    }
+
+    /**
+     * 参数完整 —— 此刻才转 RUNNING 并写最终 input。
+     */
+    record ToolCallReady(String callId, String name, String argumentsJson) implements LlmEvent {
+    }
+
+    record StepFinish(Message.Usage usage) implements LlmEvent {
+    }
+
+    /**
+     * 本轮结束。finishReason 为 tool-calls 时引擎执行工具后继续。[JC §2.2]
+     */
+    record Finish(String finishReason, Message.Usage usage) implements LlmEvent {
+    }
 }

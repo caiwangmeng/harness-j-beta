@@ -9,7 +9,8 @@ import java.util.List;
  */
 public final class ShellParser {
 
-    private ShellParser() {}
+    private ShellParser() {
+    }
 
     public static List<String> split(String command) {
         List<String> out = new ArrayList<>();

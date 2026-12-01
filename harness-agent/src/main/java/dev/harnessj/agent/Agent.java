@@ -14,14 +14,16 @@ public record Agent(
         String permissionProfile // yolo|default|plan|explore|strict
 ) {
 
-    public enum Mode { PRIMARY, SUBAGENT, ALL }
-
     public static Agent primary(String model) {
         return new Agent("build", Mode.PRIMARY, model, 0, false, false, "default");
     }
 
-    /** 子智能体默认：只读沙箱、受限轮数、关闭慢思考求快。[JC F-09] */
+    /**
+     * 子智能体默认：只读沙箱、受限轮数、关闭慢思考求快。[JC F-09]
+     */
     public static Agent subagent(String model) {
         return new Agent("explore", Mode.SUBAGENT, model, 10, false, false, "explore");
     }
+
+    public enum Mode {PRIMARY, SUBAGENT, ALL}
 }

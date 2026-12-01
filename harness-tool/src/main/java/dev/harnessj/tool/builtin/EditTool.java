@@ -17,72 +17,9 @@ import java.nio.file.Path;
  */
 public final class EditTool implements BaseTool {
 
-    @Override
-    public String name() {
-        return "edit_file";
-    }
-
-    @Override
-    public String permissionKey() {
-        return "edit";
-    }
-
-    @Override
-    public ToolDefinition definition() {
-        String schema = """
-                {"type":"object","properties":{
-                  "path":{"type":"string"},
-                  "old_text":{"type":"string","description":"要被替换的原文，需足够上下文以保证在文件中唯一"},
-                  "new_text":{"type":"string","description":"替换后的新内容"},
-                  "replace_all":{"type":"boolean","description":"true 则替换所有匹配"}},
-                 "required":["path","old_text","new_text"]}""";
-        return new ToolDefinition("edit_file",
-                "精准字符串替换编辑。old_text 必须在文件中唯一（除非 replace_all）；失败请先 read_file 确认内容与缩进。", schema);
-    }
-
-    @Override
-    public ToolOutput execute(Context ctx) throws Exception {
-        Path resolved = Paths.resolveIn(ctx.workDir(), ctx.str("path", null));
-        if (resolved == null) return ToolOutput.error("缺少 path 参数");
-        String oldText = ctx.str("old_text", null);
-        String newText = ctx.str("new_text", "");
-        boolean all = ctx.bool("replace_all", false);
-        if (oldText == null) return ToolOutput.error("缺少 old_text 参数");
-        if (!Files.exists(resolved)) return ToolOutput.error("文件不存在: " + resolved + "，请先确认路径或改用 write_file");
-
-        String content = Files.readString(resolved, StandardCharsets.UTF_8);
-
-        // CAS：read 后文件被外部改动 → 拒绝盲写。[OC core/tool/edit.ts:191]
-        if (FileStates.wasRead(resolved) && !FileStates.unchangedSinceRead(resolved, content)) {
-            return ToolOutput.error("文件在批准后已被外部修改 (ERR_STALE_CONTENT)。请重新 read_file 后再编辑。");
-        }
-
-        MatchResult mr = ladder(content, oldText);
-        if (mr.count == 0) {
-            return ToolOutput.error("未找到 old_text (ERR_EDIT_NOT_FOUND)。请先用 read_file 重读最新内容与缩进后再编辑。");
-        }
-        if (mr.count > 1 && !all) {
-            return ToolOutput.error("模糊匹配到 " + mr.count + " 处 (ERR_EDIT_MULTI_MATCH)。请在 old_text 增加上下相邻行以保证唯一，或用 replace_all。");
-        }
-        // 阶梯可能归一化了行尾/空白：命中来自哪档就在哪个基准串上替换。
-        String base = mr.normalizedContent != null ? mr.normalizedContent : content;
-        String needle = mr.normalizedOld;
-        String result;
-        if (all && needle != null && mr.count > 1) {
-            result = base.replace(needle, newText);
-        } else if (all && needle == null) {
-            result = content.replace(oldText, newText);
-        } else {
-            result = base.substring(0, mr.first) + newText + base.substring(mr.first + mr.matchLen);
-        }
-        Files.writeString(resolved, result, StandardCharsets.UTF_8);
-        FileStates.markChanged(resolved, result);
-        return ToolOutput.ok("编辑成功 (" + mr.level + ")");
-    }
-
-    private record MatchResult(int count, int first, int matchLen, String level, String normalizedContent, String normalizedOld) {}
-
-    /** 阶梯匹配。返回命中数与首个命中区间。 */
+    /**
+     * 阶梯匹配。返回命中数与首个命中区间。
+     */
     static MatchResult ladder(String content, String oldText) {
         // L1 精确
         int c = count(content, oldText);
@@ -144,5 +81,73 @@ public final class EditTool implements BaseTool {
             i += needle.length();
         }
         return c;
+    }
+
+    @Override
+    public String name() {
+        return "edit_file";
+    }
+
+    @Override
+    public String permissionKey() {
+        return "edit";
+    }
+
+    @Override
+    public ToolDefinition definition() {
+        String schema = """
+                {"type":"object","properties":{
+                  "path":{"type":"string"},
+                  "old_text":{"type":"string","description":"要被替换的原文，需足够上下文以保证在文件中唯一"},
+                  "new_text":{"type":"string","description":"替换后的新内容"},
+                  "replace_all":{"type":"boolean","description":"true 则替换所有匹配"}},
+                 "required":["path","old_text","new_text"]}""";
+        return new ToolDefinition("edit_file",
+                "精准字符串替换编辑。old_text 必须在文件中唯一（除非 replace_all）；失败请先 read_file 确认内容与缩进。", schema);
+    }
+
+    @Override
+    public ToolOutput execute(Context ctx) throws Exception {
+        Path resolved = Paths.resolveIn(ctx.workDir(), ctx.str("path", null));
+        if (resolved == null) return ToolOutput.error("缺少 path 参数");
+        String oldText = ctx.str("old_text", null);
+        String newText = ctx.str("new_text", "");
+        boolean all = ctx.bool("replace_all", false);
+        if (oldText == null) return ToolOutput.error("缺少 old_text 参数");
+        if (!Files.exists(resolved))
+            return ToolOutput.error("文件不存在: " + resolved + "，请先确认路径或改用 write_file");
+
+        String content = Files.readString(resolved, StandardCharsets.UTF_8);
+
+        // CAS：read 后文件被外部改动 → 拒绝盲写。[OC core/tool/edit.ts:191]
+        if (FileStates.wasRead(resolved) && !FileStates.unchangedSinceRead(resolved, content)) {
+            return ToolOutput.error("文件在批准后已被外部修改 (ERR_STALE_CONTENT)。请重新 read_file 后再编辑。");
+        }
+
+        MatchResult mr = ladder(content, oldText);
+        if (mr.count == 0) {
+            return ToolOutput.error("未找到 old_text (ERR_EDIT_NOT_FOUND)。请先用 read_file 重读最新内容与缩进后再编辑。");
+        }
+        if (mr.count > 1 && !all) {
+            return ToolOutput.error("模糊匹配到 " + mr.count + " 处 (ERR_EDIT_MULTI_MATCH)。请在 old_text 增加上下相邻行以保证唯一，或用 replace_all。");
+        }
+        // 阶梯可能归一化了行尾/空白：命中来自哪档就在哪个基准串上替换。
+        String base = mr.normalizedContent != null ? mr.normalizedContent : content;
+        String needle = mr.normalizedOld;
+        String result;
+        if (all && needle != null && mr.count > 1) {
+            result = base.replace(needle, newText);
+        } else if (all && needle == null) {
+            result = content.replace(oldText, newText);
+        } else {
+            result = base.substring(0, mr.first) + newText + base.substring(mr.first + mr.matchLen);
+        }
+        Files.writeString(resolved, result, StandardCharsets.UTF_8);
+        FileStates.markChanged(resolved, result);
+        return ToolOutput.ok("编辑成功 (" + mr.level + ")");
+    }
+
+    private record MatchResult(int count, int first, int matchLen, String level, String normalizedContent,
+                               String normalizedOld) {
     }
 }

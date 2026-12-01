@@ -7,7 +7,9 @@ import dev.harnessj.tool.gateway.QuestionGateway;
 
 import java.util.List;
 
-/** question 工具（F-32）：模型向人类提问的一等公民，与审批共用挂起-唤醒底座。[OC tool/question.ts] */
+/**
+ * question 工具（F-32）：模型向人类提问的一等公民，与审批共用挂起-唤醒底座。[OC tool/question.ts]
+ */
 public final class QuestionTool implements BaseTool {
 
     private final QuestionGateway gateway;

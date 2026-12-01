@@ -8,7 +8,9 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** 离线单测：只验请求体结构、响应解析与后端选择逻辑，不打网络。 */
+/**
+ * 离线单测：只验请求体结构、响应解析与后端选择逻辑，不打网络。
+ */
 class AsrEngineTest {
 
     @Test
@@ -86,8 +88,10 @@ class AsrEngineTest {
         System.arraycopy("RIFF".getBytes(), 0, wav, 0, 4);
         System.arraycopy("WAVE".getBytes(), 0, wav, 8, 4);
         int byteRate = 32000;
-        wav[28] = (byte) byteRate; wav[29] = (byte) (byteRate >> 8);
-        wav[30] = (byte) (byteRate >> 16); wav[31] = (byte) (byteRate >> 24);
+        wav[28] = (byte) byteRate;
+        wav[29] = (byte) (byteRate >> 8);
+        wav[30] = (byte) (byteRate >> 16);
+        wav[31] = (byte) (byteRate >> 24);
         assertEquals(1.0, Audio.seconds(wav), 0.01);
     }
 }

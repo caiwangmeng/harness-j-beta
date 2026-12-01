@@ -3,7 +3,6 @@ package dev.harnessj.tool.builtin;
 import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.tool.BaseTool;
 import dev.harnessj.tool.ToolOutput;
-import dev.harnessj.tool.ToolRegistry;
 import dev.harnessj.tool.gateway.TodoSink;
 
 /**

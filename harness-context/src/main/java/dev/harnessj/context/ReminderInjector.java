@@ -13,16 +13,16 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ReminderInjector {
 
     public static final int THRESHOLD = 3;
-
-    private final Map<String, Integer> consecutiveFailures = new ConcurrentHashMap<>();
-
-    /** 命令动词：bash 里最该被识别的几类（网络/构建/解释器）。 */
+    /**
+     * 命令动词：bash 里最该被识别的几类（网络/构建/解释器）。
+     */
     private static final java.util.regex.Pattern VERB = java.util.regex.Pattern.compile(
             "\\b(curl|wget|git|mvn|gradle|npm|pnpm|yarn|pip3?|python3?|node|java|docker|ssh|nc|make|ls|find|grep|sed|awk|brew)\\b");
     private static final java.util.regex.Pattern HOST = java.util.regex.Pattern.compile(
             "https?://([A-Za-z0-9.\\-]+)");
     private static final java.util.regex.Pattern CMD_FIELD = java.util.regex.Pattern.compile(
             "\"command\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+    private final Map<String, Integer> consecutiveFailures = new ConcurrentHashMap<>();
 
     /**
      * 指纹 = toolName + 归一化参数。
@@ -45,7 +45,9 @@ public final class ReminderInjector {
         return verb + (h.find() ? "@" + h.group(1) : "");
     }
 
-    /** 记录一次结果；返回应注入的警告文本（null=无需）。成功后复位全表。 */
+    /**
+     * 记录一次结果；返回应注入的警告文本（null=无需）。成功后复位全表。
+     */
     public String record(String fp, boolean isError) {
         if (!isError) {
             consecutiveFailures.clear();

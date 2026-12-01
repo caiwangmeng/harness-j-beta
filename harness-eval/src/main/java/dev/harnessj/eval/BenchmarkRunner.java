@@ -1,6 +1,5 @@
 package dev.harnessj.eval;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -12,20 +11,6 @@ import java.util.concurrent.TimeUnit;
  * Agent 吹得再天花乱坠，跑不过预写脚本就是 0 分。
  */
 public final class BenchmarkRunner {
-
-    public record TestCase(String id, String name, String setupScript, String taskPrompt,
-                           String validateScript, int maxTurns) {}
-
-    public record TestResult(String id, String name, boolean passed, double cost, long ms, String error) {}
-
-    /** 引擎工厂：由装配层提供（真 provider 或脚本 mock）。 */
-    public interface EngineFactory {
-        Runner build(Path sandbox, int maxTurns);
-    }
-
-    public interface Runner {
-        double run(String sessionId, String prompt) throws Exception;
-    }
 
     public static List<TestResult> run(List<TestCase> cases, EngineFactory factory) {
         List<TestResult> out = new ArrayList<>();
@@ -69,7 +54,9 @@ public final class BenchmarkRunner {
         return sb.toString();
     }
 
-    /** 内置离线冒烟用例：脚本化 agent 完成写文件，validate 用 grep 硬验收。 */
+    /**
+     * 内置离线冒烟用例：脚本化 agent 完成写文件，validate 用 grep 硬验收。
+     */
     public static List<TestCase> builtinCases() {
         return List.of(
                 new TestCase("test_001_edit", "edit 模糊替换版本",
@@ -80,5 +67,23 @@ public final class BenchmarkRunner {
                         "echo 'func main(){}' > m.go",
                         "创建 NOTES.md 内容包含 TODO",
                         "test -f NOTES.md && grep -q TODO NOTES.md", 8));
+    }
+
+    /**
+     * 引擎工厂：由装配层提供（真 provider 或脚本 mock）。
+     */
+    public interface EngineFactory {
+        Runner build(Path sandbox, int maxTurns);
+    }
+
+    public interface Runner {
+        double run(String sessionId, String prompt) throws Exception;
+    }
+
+    public record TestCase(String id, String name, String setupScript, String taskPrompt,
+                           String validateScript, int maxTurns) {
+    }
+
+    public record TestResult(String id, String name, boolean passed, double cost, long ms, String error) {
     }
 }

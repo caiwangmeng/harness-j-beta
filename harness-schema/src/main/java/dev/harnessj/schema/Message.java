@@ -15,25 +15,11 @@ import java.util.List;
 public record Message(String id, Role role, String toolCallId, List<Part> parts,
                       Usage usage, String finishReason, boolean summary, long createdAt) {
 
-    public enum Role { SYSTEM, USER, ASSISTANT }
-
-    /** 退出原因常量：与 OpenAI 兼容语义对齐。[JC §2.3] */
+    /**
+     * 退出原因常量：与 OpenAI 兼容语义对齐。[JC §2.3]
+     */
     public static final String FINISH_STOP = "stop";
     public static final String FINISH_TOOL_CALLS = "tool-calls";
-
-    public record Usage(int input, int output, int reasoning, int cacheRead, int cacheWrite) {
-        public static final Usage ZERO = new Usage(0, 0, 0, 0, 0);
-
-        /** 上下文占用估算总量。[OC overflow.ts:31] */
-        public int total() {
-            return input + output + reasoning + cacheRead + cacheWrite;
-        }
-    }
-
-    /** ToolCall.arguments 保持原始 JSON 延迟解析，Main Loop 对工具细节完全无知。[JC 约束2] */
-    public record ToolCallRef(String id, String name, String rawArguments) {}
-
-    // ---------- 工厂 ----------
 
     public static Message system(String id, String text) {
         return new Message(id, Role.SYSTEM, null, List.of(new Part.Text(text, false)), null, null, false, now());
@@ -43,17 +29,25 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
         return new Message(id, Role.USER, null, List.of(new Part.Text(text, false)), null, null, false, now());
     }
 
-    /** 工具观察结果：USER 角色 + toolCallId 回填，维系推理链。[JC §1] */
+    /**
+     * 工具观察结果：USER 角色 + toolCallId 回填，维系推理链。[JC §1]
+     */
     public static Message observation(String id, String toolCallId, String output) {
         return new Message(id, Role.USER, toolCallId, List.of(new Part.Text(output, false)), null, null, false, now());
     }
 
-    /** 空的 assistant 消息行——先落库、part 增量补充（持久化优先）。[OC prompt.ts:1186] */
+    // ---------- 工厂 ----------
+
+    /**
+     * 空的 assistant 消息行——先落库、part 增量补充（持久化优先）。[OC prompt.ts:1186]
+     */
     public static Message assistant(String id) {
         return new Message(id, Role.ASSISTANT, null, List.of(), null, null, false, now());
     }
 
-    // ---------- 视图辅助 ----------
+    private static long now() {
+        return System.currentTimeMillis();
+    }
 
     public boolean isObservation() {
         return role == Role.USER && toolCallId != null;
@@ -70,11 +64,15 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
         return sb.toString();
     }
 
+    // ---------- 视图辅助 ----------
+
     public List<Part.ToolCallPart> toolCalls() {
         return parts.stream().filter(p -> p instanceof Part.ToolCallPart).map(Part.ToolCallPart.class::cast).toList();
     }
 
-    /** 是否存在未终结（pending/running）的 tool call —— 退出条件三校验之一。[OC prompt.ts:1111-1130] */
+    /**
+     * 是否存在未终结（pending/running）的 tool call —— 退出条件三校验之一。[OC prompt.ts:1111-1130]
+     */
     public boolean hasUnresolvedTools() {
         return toolCalls().stream().anyMatch(p -> !p.state().terminal());
     }
@@ -87,7 +85,22 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
         return new Message(id, role, toolCallId, parts, u == null ? usage : u, reason, summary, createdAt);
     }
 
-    private static long now() {
-        return System.currentTimeMillis();
+    public enum Role {SYSTEM, USER, ASSISTANT}
+
+    public record Usage(int input, int output, int reasoning, int cacheRead, int cacheWrite) {
+        public static final Usage ZERO = new Usage(0, 0, 0, 0, 0);
+
+        /**
+         * 上下文占用估算总量。[OC overflow.ts:31]
+         */
+        public int total() {
+            return input + output + reasoning + cacheRead + cacheWrite;
+        }
+    }
+
+    /**
+     * ToolCall.arguments 保持原始 JSON 延迟解析，Main Loop 对工具细节完全无知。[JC 约束2]
+     */
+    public record ToolCallRef(String id, String name, String rawArguments) {
     }
 }

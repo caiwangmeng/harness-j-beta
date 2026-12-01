@@ -80,7 +80,9 @@ public final class ShadowGit implements SnapshotHook {
         inited = true;
     }
 
-    /** 不带 GIT_DIR/GIT_WORK_TREE 运行（用于 init）。 */
+    /**
+     * 不带 GIT_DIR/GIT_WORK_TREE 运行（用于 init）。
+     */
     private String runRaw(Path cwd, String... cmd) throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(cwd.toFile());
@@ -95,7 +97,9 @@ public final class ShadowGit implements SnapshotHook {
         return out;
     }
 
-    /** a→b 的文件级变化（name-status）。 */
+    /**
+     * a→b 的文件级变化（name-status）。
+     */
     @Override
     public List<String[]> filesChanged(String fromCommit, String toCommit) {
         try {

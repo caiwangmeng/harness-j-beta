@@ -13,7 +13,8 @@ public final class FileStates {
 
     private static final ConcurrentHashMap<String, String> READ_HASH = new ConcurrentHashMap<>();
 
-    private FileStates() {}
+    private FileStates() {
+    }
 
     private static String hash(String content) {
         return Integer.toHexString(content.hashCode()) + ":" + content.length();

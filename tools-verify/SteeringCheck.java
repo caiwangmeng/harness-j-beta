@@ -11,10 +11,16 @@ import dev.harnessj.tool.builtin.*;
 import java.nio.file.*;
 import java.util.List;
 
-/** 验证"响应式交互"：运行中注入→下一轮转向；中断→安全落库→续跑。 */
+/**
+ * 验证"响应式交互"：运行中注入→下一轮转向；中断→安全落库→续跑。
+ */
 public class SteeringCheck {
     static int fail = 0;
-    static void ok(boolean c, String m) { System.out.println((c ? "  PASS " : "  FAIL ") + m); if (!c) fail++; }
+
+    static void ok(boolean c, String m) {
+        System.out.println((c ? "  PASS " : "  FAIL ") + m);
+        if (!c) fail++;
+    }
 
 
     public static void main(String[] a) throws Exception {
@@ -30,7 +36,7 @@ public class SteeringCheck {
             return seen
                     ? List.of(new LlmEvent.TextDelta("已转向新指令"), new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO))
                     : List.of(new LlmEvent.ToolCallReady("c" + System.nanoTime(), "bash", "{\"command\":\"echo work\"}"),
-                            new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
+                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
         });
         var engA = new AgentEngine(mA, baseReg(dir), stA, new DefaultPermissionEngine(RuleSet.yolo()),
                 new ApprovalManager(busA), busA,
@@ -54,7 +60,7 @@ public class SteeringCheck {
             return stop
                     ? List.of(new LlmEvent.TextDelta("收尾完成"), new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO))
                     : List.of(new LlmEvent.ToolCallReady("d" + System.nanoTime(), "bash", "{\"command\":\"echo step\"}"),
-                            new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
+                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
         });
         var engB = new AgentEngine(mB, baseReg(dir), stB, new DefaultPermissionEngine(RuleSet.yolo()),
                 new ApprovalManager(busB), busB,
@@ -71,7 +77,7 @@ public class SteeringCheck {
         var r2 = engB.run(Ctx.background(), "sb", null);
         boolean noUnresolvedAfter = stB.messages("sb").stream().noneMatch(Message::hasUnresolvedTools);
         ok(r2.stopReason().equals("natural") && noUnresolvedNow && noUnresolvedAfter
-                && stB.messages("sb").size() > sizeAtStop,
+                        && stB.messages("sb").size() > sizeAtStop,
                 "中断安全 + 同会话续跑至自然收尾（未回填工具数为 0）");
 
         System.out.println(fail == 0 ? "\nSTEERING+INTERRUPT PASS" : "\n" + fail + " FAILED");

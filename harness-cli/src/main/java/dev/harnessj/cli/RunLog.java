@@ -28,17 +28,19 @@ public final class RunLog {
 
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
     private static final DateTimeFormatter FILE_TS = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
-
+    private static final Map<String, PrintStream> sessionOut = new ConcurrentHashMap<>();
+    private static final ThreadLocal<String> sessionKey = new ThreadLocal<>();
     private static Path logsDir;
     private static Path defaultFile;
     private static PrintStream defaultOut;
-    private static final Map<String, PrintStream> sessionOut = new ConcurrentHashMap<>();
-    private static final ThreadLocal<String> sessionKey = new ThreadLocal<>();
     private static volatile boolean adopted;
 
-    private RunLog() {}
+    private RunLog() {
+    }
 
-    /** 幂等安装 tee。返回启动/兜底日志文件路径；失败返回 null 且不影响运行。 */
+    /**
+     * 幂等安装 tee。返回启动/兜底日志文件路径；失败返回 null 且不影响运行。
+     */
     public static synchronized Path install(String mode) {
         if (logsDir != null) return defaultFile;
         Path dir = Path.of(System.getProperty("java.io.tmpdir"), "harness", "logs");
@@ -84,7 +86,11 @@ public final class RunLog {
             System.err.println("[runlog] adoptSession 失败(忽略): " + e);
         } finally {
             if (old != null && old != defaultOut) {
-                try { old.flush(); old.close(); } catch (Exception ignore) {}
+                try {
+                    old.flush();
+                    old.close();
+                } catch (Exception ignore) {
+                }
             }
         }
         return defaultFile;
@@ -109,12 +115,16 @@ public final class RunLog {
         return target;
     }
 
-    /** 取消当前线程的会话路由（线程归还线程池时防串台）。 */
+    /**
+     * 取消当前线程的会话路由（线程归还线程池时防串台）。
+     */
     public static void clearSession() {
         sessionKey.remove();
     }
 
-    /** 当前线程实际会落到的文件路径。 */
+    /**
+     * 当前线程实际会落到的文件路径。
+     */
     public static Path path() {
         String sid = sessionKey.get();
         if (sid != null) {
@@ -124,7 +134,9 @@ public final class RunLog {
         return defaultFile;
     }
 
-    /** 只写文件日志、不回显控制台（供关键节点补充记录）。 */
+    /**
+     * 只写文件日志、不回显控制台（供关键节点补充记录）。
+     */
     public static void log(String line) {
         PrintStream f = current();
         if (f == null) return;
@@ -165,7 +177,8 @@ public final class RunLog {
             try {
                 f.println(LocalDateTime.now().format(TS) + " [log] ===== process exit =====");
                 f.close();
-            } catch (Exception ignore) {}
+            } catch (Exception ignore) {
+            }
         }
         for (Map.Entry<String, PrintStream> e : sessionOut.entrySet()) {
             try {
@@ -174,12 +187,15 @@ public final class RunLog {
                     s.println(LocalDateTime.now().format(TS) + " [log] ===== session " + e.getKey() + " exit =====");
                     s.close();
                 }
-            } catch (Exception ignore) {}
+            } catch (Exception ignore) {
+            }
         }
         sessionOut.clear();
     }
 
-    /** 字节级 tee：控制台原样透传；文件侧按当前线程的会话路由，行首加时间戳前缀并剥离 ANSI CSI 序列。 */
+    /**
+     * 字节级 tee：控制台原样透传；文件侧按当前线程的会话路由，行首加时间戳前缀并剥离 ANSI CSI 序列。
+     */
     private static final class Tee extends OutputStream {
         private final OutputStream console;
         private final String tag;

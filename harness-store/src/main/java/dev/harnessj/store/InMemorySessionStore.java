@@ -4,11 +4,7 @@ import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -26,6 +22,13 @@ public final class InMemorySessionStore implements SessionStore {
     private final Map<String, ReentrantReadWriteLock> locks = new ConcurrentHashMap<>();
     private final List<String[]> grants = new CopyOnWriteArrayList<>();
     private final Map<String, String> todos = new ConcurrentHashMap<>();
+
+    private static String taskIdOf(Task t) {
+        return switch (t) {
+            case Task.Compaction c -> c.taskId();
+            case Task.Subtask s -> s.taskId();
+        };
+    }
 
     private ReentrantReadWriteLock lock(String id) {
         return locks.computeIfAbsent(id, k -> new ReentrantReadWriteLock());
@@ -181,13 +184,6 @@ public final class InMemorySessionStore implements SessionStore {
     @Override
     public void completeTask(String sessionId, String taskId) {
         tasks.getOrDefault(sessionId, List.of()).removeIf(t -> taskId.equals(taskIdOf(t)));
-    }
-
-    private static String taskIdOf(Task t) {
-        return switch (t) {
-            case Task.Compaction c -> c.taskId();
-            case Task.Subtask s -> s.taskId();
-        };
     }
 
     @Override

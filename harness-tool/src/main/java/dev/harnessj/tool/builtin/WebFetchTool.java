@@ -27,15 +27,91 @@ import java.util.regex.Pattern;
  */
 public final class WebFetchTool implements BaseTool {
 
-    /** 单次下载上限（防大文件把内存吃光）。 */
+    /**
+     * 单次下载上限（防大文件把内存吃光）。
+     */
     private static final int MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024;
     private static final int DEFAULT_MAX_CHARS = 8_000;
     private static final int DEFAULT_TIMEOUT_MS = 15_000;
-
+    // ---- HTML → 纯文本 ----
+    private static final Pattern DROP = Pattern.compile(
+            "(?is)<(script|style|noscript|template|svg|iframe)\\b.*?</\\1>|<!--.*?-->");
+    private static final Pattern BLOCK_END = Pattern.compile(
+            "(?i)</(p|div|section|article|li|tr|h[1-6]|td|th|blockquote|pre|ul|ol|table|br)\\s*>|<br\\s*/?>");
+    private static final Pattern TAG = Pattern.compile("(?s)<[^>]+>");
+    private static final Pattern BLANKS = Pattern.compile("\\n{3,}");
+    private static final Pattern SPACES = Pattern.compile("[ \\t\\u00a0]{2,}");
     private final HttpClient http = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(10))
             .build();
+
+    private static byte[] readCapped(InputStream in, int max) throws Exception {
+        try (in) {
+            byte[] buf = new byte[8192];
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() >= max) break;
+            }
+            return bos.toByteArray();
+        }
+    }
+
+    private static String contentType(HttpResponse<?> r) {
+        return r.headers().firstValue("content-type").orElse("unknown");
+    }
+
+    private static String decode(byte[] raw, HttpResponse<?> r) {
+        String cs = contentType(r);
+        Matcher m = Pattern.compile("charset=([\\w\\-]+)", Pattern.CASE_INSENSITIVE).matcher(cs);
+        if (!m.find()) m = Pattern.compile("<meta[^>]+charset=[\"']?([\\w\\-]+)", Pattern.CASE_INSENSITIVE)
+                .matcher(new String(raw, 0, Math.min(raw.length, 4096), StandardCharsets.ISO_8859_1));
+        Charset c = StandardCharsets.UTF_8;
+        if (m.find()) {
+            try {
+                c = Charset.forName(m.group(1));
+            } catch (Exception ignore) {
+            }
+        }
+        return new String(raw, c);
+    }
+
+    /**
+     * 去脚本/样式/注释 → 块级标签转换行 → 剥标签 → 解码实体 → 压空白。
+     */
+    static String toText(String html) {
+        String s = DROP.matcher(html).replaceAll("\n");
+        s = BLOCK_END.matcher(s).replaceAll("\n");
+        s = TAG.matcher(s).replaceAll("");
+        s = unescape(s);
+        s = SPACES.matcher(s).replaceAll(" ");
+        s = BLANKS.matcher(s).replaceAll("\n\n");
+        StringBuilder out = new StringBuilder();
+        for (String line : s.split("\n")) {
+            String l = line.strip();
+            if (l.isEmpty()) {
+                if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') out.append('\n');
+                continue;
+            }
+            out.append(l).append('\n');
+        }
+        return out.toString().trim();
+    }
+
+    private static String unescape(String s) {
+        return s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+                .replace("&mdash;", "—").replace("&ndash;", "–").replace("&middot;", "·")
+                .replace("&amp;", "&");
+    }
+
+    private static String brief(String s) {
+        if (s == null) return "";
+        String t = s.replaceAll("\\s+", " ").trim();
+        return t.length() <= 400 ? t : t.substring(0, 400) + "…";
+    }
 
     @Override
     public String name() {
@@ -144,79 +220,5 @@ public final class WebFetchTool implements BaseTool {
                 : text.substring(0, maxChars) + "\n\n…（正文已截断，共 " + text.length()
                 + " 字符，保留前 " + maxChars + "；需要更多可加大 max_chars 或换更精确的 URL）";
         return ToolOutput.ok(host + uri.getPath(), head + "\n\n" + body);
-    }
-
-    private static byte[] readCapped(InputStream in, int max) throws Exception {
-        try (in) {
-            byte[] buf = new byte[8192];
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                bos.write(buf, 0, n);
-                if (bos.size() >= max) break;
-            }
-            return bos.toByteArray();
-        }
-    }
-
-    private static String contentType(HttpResponse<?> r) {
-        return r.headers().firstValue("content-type").orElse("unknown");
-    }
-
-    private static String decode(byte[] raw, HttpResponse<?> r) {
-        String cs = contentType(r);
-        Matcher m = Pattern.compile("charset=([\\w\\-]+)", Pattern.CASE_INSENSITIVE).matcher(cs);
-        if (!m.find()) m = Pattern.compile("<meta[^>]+charset=[\"']?([\\w\\-]+)", Pattern.CASE_INSENSITIVE)
-                .matcher(new String(raw, 0, Math.min(raw.length, 4096), StandardCharsets.ISO_8859_1));
-        Charset c = StandardCharsets.UTF_8;
-        if (m.find()) {
-            try {
-                c = Charset.forName(m.group(1));
-            } catch (Exception ignore) {
-            }
-        }
-        return new String(raw, c);
-    }
-
-    // ---- HTML → 纯文本 ----
-    private static final Pattern DROP = Pattern.compile(
-            "(?is)<(script|style|noscript|template|svg|iframe)\\b.*?</\\1>|<!--.*?-->");
-    private static final Pattern BLOCK_END = Pattern.compile(
-            "(?i)</(p|div|section|article|li|tr|h[1-6]|td|th|blockquote|pre|ul|ol|table|br)\\s*>|<br\\s*/?>");
-    private static final Pattern TAG = Pattern.compile("(?s)<[^>]+>");
-    private static final Pattern BLANKS = Pattern.compile("\\n{3,}");
-    private static final Pattern SPACES = Pattern.compile("[ \\t\\u00a0]{2,}");
-
-    /** 去脚本/样式/注释 → 块级标签转换行 → 剥标签 → 解码实体 → 压空白。 */
-    static String toText(String html) {
-        String s = DROP.matcher(html).replaceAll("\n");
-        s = BLOCK_END.matcher(s).replaceAll("\n");
-        s = TAG.matcher(s).replaceAll("");
-        s = unescape(s);
-        s = SPACES.matcher(s).replaceAll(" ");
-        s = BLANKS.matcher(s).replaceAll("\n\n");
-        StringBuilder out = new StringBuilder();
-        for (String line : s.split("\n")) {
-            String l = line.strip();
-            if (l.isEmpty()) {
-                if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') out.append('\n');
-                continue;
-            }
-            out.append(l).append('\n');
-        }
-        return out.toString().trim();
-    }
-
-    private static String unescape(String s) {
-        return s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
-                .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
-                .replace("&mdash;", "—").replace("&ndash;", "–").replace("&middot;", "·")
-                .replace("&amp;", "&");
-    }
-
-    private static String brief(String s) {
-        if (s == null) return "";
-        String t = s.replaceAll("\\s+", " ").trim();
-        return t.length() <= 400 ? t : t.substring(0, 400) + "…";
     }
 }

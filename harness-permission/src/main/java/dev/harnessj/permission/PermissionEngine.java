@@ -4,12 +4,16 @@ import dev.harnessj.schema.ToolDefinition;
 
 import java.util.List;
 
-/** 权限决策引擎。[详细设计 §6] */
+/**
+ * 权限决策引擎。[详细设计 §6]
+ */
 public interface PermissionEngine {
 
     Rule.Decision decide(String tool, String resource);
 
-    /** bash 专用：拆管道/链逐段求值，任一段 DENY 即 DENY，首个 ASK 段作为资源。[OC shell.ts:123-125] */
+    /**
+     * bash 专用：拆管道/链逐段求值，任一段 DENY 即 DENY，首个 ASK 段作为资源。[OC shell.ts:123-125]
+     */
     default Rule.Decision decideCommand(String fullCommand) {
         Rule.Decision worst = Rule.Decision.allow();
         for (String seg : ShellParser.split(fullCommand)) {
@@ -23,10 +27,14 @@ public interface PermissionEngine {
         return worst;
     }
 
-    /** 记录 once/always 批准：persist=true 落 permission_saved（重启仍有效）。[OC permission/saved.ts] */
+    /**
+     * 记录 once/always 批准：persist=true 落 permission_saved（重启仍有效）。[OC permission/saved.ts]
+     */
     void grant(String tool, String pattern, boolean persist);
 
-    /** deny 即隐藏工具：剔除被 deny+全局 遮蔽的工具，模型无从尝试。[OC permission/index.ts:204-214] */
+    /**
+     * deny 即隐藏工具：剔除被 deny+全局 遮蔽的工具，模型无从尝试。[OC permission/index.ts:204-214]
+     */
     default List<ToolDefinition> filterVisible(List<ToolDefinition> tools) {
         return tools.stream()
                 .filter(t -> !decide(t.name(), "*").blocked())

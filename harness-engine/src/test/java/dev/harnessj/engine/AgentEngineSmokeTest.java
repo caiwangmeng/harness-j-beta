@@ -23,7 +23,9 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** 端到端验证 Main Loop：工具调用 → Observation 回填 → 收尾文本 → 自然退出。[JC F-01] */
+/**
+ * 端到端验证 Main Loop：工具调用 → Observation 回填 → 收尾文本 → 自然退出。[JC F-01]
+ */
 class AgentEngineSmokeTest {
 
     @TempDir

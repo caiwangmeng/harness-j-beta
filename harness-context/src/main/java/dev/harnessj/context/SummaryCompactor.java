@@ -3,11 +3,7 @@ package dev.harnessj.context;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.llm.LlmClient;
 import dev.harnessj.llm.LlmException;
-import dev.harnessj.schema.Ids;
-import dev.harnessj.schema.LlmEvent;
-import dev.harnessj.schema.Message;
-import dev.harnessj.schema.ModelLimit;
-import dev.harnessj.schema.Part;
+import dev.harnessj.schema.*;
 import dev.harnessj.store.SessionStore;
 import dev.harnessj.store.Task;
 
@@ -28,6 +24,35 @@ public final class SummaryCompactor {
             ## Key Decisions / ## Next Steps / ## Critical Context / ## Relevant Files
             不复述对话、不提及压缩本身；给出下一步行动所需的全部锚点。中文输出。""";
 
+    /**
+     * 压缩双轨之二：机械 Prune（免费而常态，正交于摘要）。循环退出后异步调用。
+     * [OC compaction.ts:241-287]：倒序、跳过最近 2 个 user turn、保护最近 40k token、候选 >20k 才动手、只打标记。
+     */
+    public static void prune(SessionStore store, String sessionId) {
+        final int PROTECT_TOKENS = 40_000, MIN_TOKENS = 20_000, SKIP_TURNS = 2;
+        List<Message> all = store.messages(sessionId);
+        int userTurns = 0, acc = 0;
+        boolean hitSummary = false;
+        for (int i = all.size() - 1; i >= 0 && !hitSummary; i--) {
+            Message m = all.get(i);
+            if (m.summary()) hitSummary = true;
+            if (m.role() == Message.Role.USER && !m.isObservation()) userTurns++;
+            if (userTurns <= SKIP_TURNS) continue;
+            for (Part p : m.parts()) {
+                if (p instanceof Part.ToolCallPart tc
+                        && tc.state() instanceof Part.ToolState.Completed c
+                        && c.compactedAt() == null && !tc.name().equals("read_skill") && c.output() != null) {
+                    int est = c.output().length() / 4;
+                    acc += est;
+                    if (acc > PROTECT_TOKENS) {
+                        store.updateToolState(sessionId, m.id(), tc.callId(),
+                                new Part.ToolState.Completed(c.completedAt(), System.currentTimeMillis(), c.output()));
+                    }
+                }
+            }
+        }
+    }
+
     public interface CompactionService {
         void compact(Ctx ctx, String sessionId, Task.Compaction task) throws Exception;
 
@@ -47,6 +72,24 @@ public final class SummaryCompactor {
             this.store = store;
             this.limit = limit;
             this.model = model;
+        }
+
+        private static Message withCompleted(List<Message> all, String id) {
+            for (Message m : all) {
+                if (m.id().equals(id)) {
+                    List<Part> ps = m.parts().stream().map(p ->
+                            p instanceof Part.CompactionTask ct
+                                    ? new Part.CompactionTask(ct.auto(), ct.overflow(), true, ct.tailStartId())
+                                    : p).toList();
+                    return m.withParts(ps);
+                }
+            }
+            return null;
+        }
+
+        private static String tail(StringBuilder sb, int max) {
+            int len = sb.length();
+            return len <= max ? sb.toString() : "…(前文过长已略)…" + sb.substring(len - max);
         }
 
         @Override
@@ -77,7 +120,8 @@ public final class SummaryCompactor {
                 Message m = all.get(i);
                 if (m.summary()) previousSummary = m.text();
                 for (Part p : m.parts()) {
-                    if (p instanceof Part.Text t && !t.synthetic()) head.append("[").append(m.role()).append("] ").append(t.text()).append('\n');
+                    if (p instanceof Part.Text t && !t.synthetic())
+                        head.append("[").append(m.role()).append("] ").append(t.text()).append('\n');
                     else if (p instanceof Part.ToolCallPart tc) {
                         String out = tc.state() instanceof Part.ToolState.Completed c && c.output() != null
                                 ? c.output().substring(0, Math.min(2000, c.output().length())) : "";
@@ -93,8 +137,8 @@ public final class SummaryCompactor {
             StringBuilder sb = new StringBuilder();
             try {
                 llm.stream(ctx, new LlmClient.Request(model,
-                        List.of(Message.system(Ids.next(), SYSTEM), Message.user(Ids.next(), userPrompt)),
-                        List.of(), limit, LlmClient.Request.Options.defaults()),
+                                List.of(Message.system(Ids.next(), SYSTEM), Message.user(Ids.next(), userPrompt)),
+                                List.of(), limit, LlmClient.Request.Options.defaults()),
                         ev -> {
                             if (ev instanceof LlmEvent.TextDelta td) sb.append(td.delta());
                         });
@@ -117,53 +161,6 @@ public final class SummaryCompactor {
             store.replaceMessage(sessionId, withCompleted(store.messages(sessionId), marker.id()));
             if (task.auto()) {
                 store.appendMessage(sessionId, Message.user(Ids.next(), "（上下文已压缩）Continue if you have next steps."));
-            }
-        }
-
-        private static Message withCompleted(List<Message> all, String id) {
-            for (Message m : all) {
-                if (m.id().equals(id)) {
-                    List<Part> ps = m.parts().stream().map(p ->
-                            p instanceof Part.CompactionTask ct
-                                    ? new Part.CompactionTask(ct.auto(), ct.overflow(), true, ct.tailStartId())
-                                    : p).toList();
-                    return m.withParts(ps);
-                }
-            }
-            return null;
-        }
-
-        private static String tail(StringBuilder sb, int max) {
-            int len = sb.length();
-            return len <= max ? sb.toString() : "…(前文过长已略)…" + sb.substring(len - max);
-        }
-    }
-
-    /**
-     * 压缩双轨之二：机械 Prune（免费而常态，正交于摘要）。循环退出后异步调用。
-     * [OC compaction.ts:241-287]：倒序、跳过最近 2 个 user turn、保护最近 40k token、候选 >20k 才动手、只打标记。
-     */
-    public static void prune(SessionStore store, String sessionId) {
-        final int PROTECT_TOKENS = 40_000, MIN_TOKENS = 20_000, SKIP_TURNS = 2;
-        List<Message> all = store.messages(sessionId);
-        int userTurns = 0, acc = 0;
-        boolean hitSummary = false;
-        for (int i = all.size() - 1; i >= 0 && !hitSummary; i--) {
-            Message m = all.get(i);
-            if (m.summary()) hitSummary = true;
-            if (m.role() == Message.Role.USER && !m.isObservation()) userTurns++;
-            if (userTurns <= SKIP_TURNS) continue;
-            for (Part p : m.parts()) {
-                if (p instanceof Part.ToolCallPart tc
-                        && tc.state() instanceof Part.ToolState.Completed c
-                        && c.compactedAt() == null && !tc.name().equals("read_skill") && c.output() != null) {
-                    int est = c.output().length() / 4;
-                    acc += est;
-                    if (acc > PROTECT_TOKENS) {
-                        store.updateToolState(sessionId, m.id(), tc.callId(),
-                                new Part.ToolState.Completed(c.completedAt(), System.currentTimeMillis(), c.output()));
-                    }
-                }
             }
         }
     }

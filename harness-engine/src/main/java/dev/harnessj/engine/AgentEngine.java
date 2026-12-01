@@ -2,29 +2,16 @@ package dev.harnessj.engine;
 
 import dev.harnessj.agent.Agent;
 import dev.harnessj.agent.AgentRunner;
-import dev.harnessj.context.Compactor;
-import dev.harnessj.context.Overflow;
-import dev.harnessj.context.PromptComposer;
-import dev.harnessj.context.Recovery;
-import dev.harnessj.context.ReminderInjector;
-import dev.harnessj.context.SummaryCompactor;
+import dev.harnessj.context.*;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.ctx.Span;
 import dev.harnessj.event.EventBus;
 import dev.harnessj.event.Events;
 import dev.harnessj.llm.LlmClient;
 import dev.harnessj.llm.LlmException;
-import dev.harnessj.permission.ApprovalManager;
-import dev.harnessj.permission.DefaultPermissionEngine;
-import dev.harnessj.permission.PermissionEngine;
-import dev.harnessj.permission.Rule;
-import dev.harnessj.permission.RuleSet;
+import dev.harnessj.permission.*;
+import dev.harnessj.schema.*;
 import dev.harnessj.snapshot.SnapshotHook;
-import dev.harnessj.schema.Ids;
-import dev.harnessj.schema.LlmEvent;
-import dev.harnessj.schema.Message;
-import dev.harnessj.schema.Part;
-import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.store.Session;
 import dev.harnessj.store.SessionStore;
 import dev.harnessj.store.Task;
@@ -65,16 +52,6 @@ public final class AgentEngine implements AgentRunner {
     private final SnapshotHook snapshots;
     private final SummaryCompactor.CompactionService compactionService;
 
-    /**
-     * 单次 run 的可变状态（执行前 doom_loop 计数 + 审批拒绝标志）。
-     * 必须是 per-run 而非实例字段：serve 全局共用一个引擎，一旦 blocked 跨 run 残留，
-     * 之后每个会话的每轮都会在第一次工具调用后立刻 break（表现为「模型说要核查，然后没下文」）。
-     */
-    private static final class RunState {
-        volatile boolean blocked;
-        final Map<String, Integer> doom = new ConcurrentHashMap<>();
-    }
-
     public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
                        EngineConfig config) {
@@ -98,9 +75,70 @@ public final class AgentEngine implements AgentRunner {
         this.compactionService = compactionService;
     }
 
+    private static String extractCommand(String argsJson) {
+        try {
+            var node = dev.harnessj.tool.ToolRegistry.mapper()
+                    .readTree(argsJson == null || argsJson.isBlank() ? "{}" : argsJson);
+            return node.path("command").asText(argsJson == null ? "" : argsJson);
+        } catch (Exception e) {
+            return argsJson == null ? "" : argsJson;
+        }
+    }
+
     // ------------------------------------------------------------------
     //  public entry
     // ------------------------------------------------------------------
+
+    private static String taskIdOf(Task t) {
+        return t instanceof Task.Compaction c ? c.taskId() : ((Task.Subtask) t).taskId();
+    }
+
+    private static boolean isFinishedText(Message m) {
+        return Message.FINISH_STOP.equals(m.finishReason());
+    }
+
+    private static int countToolPrefix(List<Part> ps) {
+        int i = 0;
+        for (Part p : ps) {
+            if (p instanceof Part.Reasoning) i++;
+            else break;
+        }
+        return i;
+    }
+
+    // ------------------------------------------------------------------
+    //  main loop
+    // ------------------------------------------------------------------
+
+    private static String preview(String s) {
+        if (s == null) return "";
+        return s.length() <= 150 ? s : s.substring(0, 150) + "…";
+    }
+
+    // ------------------------------------------------------------------
+    //  one LLM round: stream → parts → tools
+    // ------------------------------------------------------------------
+
+    private static Message last(List<Message> msgs, Message.Role role) {
+        Message found = null;
+        for (Message m : msgs) {
+            if (m.role() == role && (found == null || m.id().compareTo(found.id()) > 0)) found = m;
+        }
+        return found;
+    }
+
+    // ------------------------------------------------------------------
+    //  tool execution (Fork-Join)
+    // ------------------------------------------------------------------
+
+    private static Message lastNonObservation(List<Message> msgs, Message.Role role) {
+        Message found = null;
+        for (Message m : msgs) {
+            if (m.role() == role && !m.isObservation() && (found == null || m.id().compareTo(found.id()) > 0))
+                found = m;
+        }
+        return found;
+    }
 
     public RunResult run(Ctx ctx, String sessionId, String userText) {
         return run(ctx, sessionId, userText, null);
@@ -155,10 +193,6 @@ public final class AgentEngine implements AgentRunner {
         }
         return "(子智能体无输出)";
     }
-
-    // ------------------------------------------------------------------
-    //  main loop
-    // ------------------------------------------------------------------
 
     private RunResult loop(Ctx ctx, String sessionId, Boolean thinkingOverride, RunState rs) {
         ReminderInjector reminders = new ReminderInjector();
@@ -255,7 +289,7 @@ public final class AgentEngine implements AgentRunner {
     }
 
     // ------------------------------------------------------------------
-    //  one LLM round: stream → parts → tools
+    //  helpers
     // ------------------------------------------------------------------
 
     private boolean streamOnce(Ctx ctx, String sessionId, Message assistant,
@@ -331,7 +365,8 @@ public final class AgentEngine implements AgentRunner {
 
         // 组装本 assistant 消息 parts（顺序：推理 → 文本 → 工具 → StepFinish 结算）。
         if (!reasonBuf.isEmpty()) newParts.add(0, new Part.Reasoning(reasonBuf.toString(), 0, 0));
-        if (!textBuf.isEmpty()) newParts.add(thinking ? 0 : countToolPrefix(newParts), new Part.Text(textBuf.toString(), false));
+        if (!textBuf.isEmpty())
+            newParts.add(thinking ? 0 : countToolPrefix(newParts), new Part.Text(textBuf.toString(), false));
         if (!thinking) newParts.add(new Part.StepFinish(usageRef.get(), snapHash));
         String finish = calls.isEmpty() ? Message.FINISH_STOP : Message.FINISH_TOOL_CALLS;
         store.replaceMessage(sessionId, assistant.withParts(List.copyOf(newParts)).withFinish(finish, usageRef.get()));
@@ -347,10 +382,6 @@ public final class AgentEngine implements AgentRunner {
         }
         return !calls.isEmpty();
     }
-
-    // ------------------------------------------------------------------
-    //  tool execution (Fork-Join)
-    // ------------------------------------------------------------------
 
     private void executeToolCalls(Ctx ctx, String sessionId, List<Call> calls, ReminderInjector reminders, RunState rs) {
         Path workDir = config.workDir();
@@ -440,7 +471,9 @@ public final class AgentEngine implements AgentRunner {
         }
     }
 
-    /** prompt 三段体积（字符）→ 事件 + event 表，供"该砍哪块"排障。 */
+    /**
+     * prompt 三段体积（字符）→ 事件 + event 表，供"该砍哪块"排障。
+     */
     private void publishBudget(String sessionId, List<Message> history, List<ToolDefinition> tools) {
         try {
             int sys = 0, hist = 0;
@@ -471,7 +504,7 @@ public final class AgentEngine implements AgentRunner {
     }
 
     private BaseTool.AskGateway.Verdict gateFor(Ctx ctx, String sessionId, String callId, String tool, String resource,
-                                               RunState rs) {
+                                                RunState rs) {
         Rule.Decision d = permission.decide(tool, resource);
         if (d.allowed()) return BaseTool.AskGateway.Verdict.ALLOW;
         if (d.action() == Rule.Action.DENY) return BaseTool.AskGateway.Verdict.DENY;
@@ -480,20 +513,6 @@ public final class AgentEngine implements AgentRunner {
         if (!r.allowed()) rs.blocked = !config.continueLoopOnDeny();
         return r.allowed() ? BaseTool.AskGateway.Verdict.ALLOW : BaseTool.AskGateway.Verdict.DENY;
     }
-
-    private static String extractCommand(String argsJson) {
-        try {
-            var node = dev.harnessj.tool.ToolRegistry.mapper()
-                    .readTree(argsJson == null || argsJson.isBlank() ? "{}" : argsJson);
-            return node.path("command").asText(argsJson == null ? "" : argsJson);
-        } catch (Exception e) {
-            return argsJson == null ? "" : argsJson;
-        }
-    }
-
-    // ------------------------------------------------------------------
-    //  helpers
-    // ------------------------------------------------------------------
 
     private List<Message> buildHistory(String sessionId) {
         List<Message> msgs = new ArrayList<>();
@@ -518,7 +537,9 @@ public final class AgentEngine implements AgentRunner {
         return r;
     }
 
-    /** 权限继承：父 deny 集 + 防递归默认 deny(task/todowrite)。[OC subagent-permissions.ts:14-27] */
+    /**
+     * 权限继承：父 deny 集 + 防递归默认 deny(task/todowrite)。[OC subagent-permissions.ts:14-27]
+     */
     private PermissionEngine derivePermission() {
         PermissionEngine parent = permission;
         RuleSet deny = new RuleSet()
@@ -585,7 +606,9 @@ public final class AgentEngine implements AgentRunner {
         }
     }
 
-    /** 无摘要服务时的降级：仅落已完成标记 + 续跑提示（机械视图压缩仍每轮生效）。 */
+    /**
+     * 无摘要服务时的降级：仅落已完成标记 + 续跑提示（机械视图压缩仍每轮生效）。
+     */
     private void runCompactionMarker(String sessionId, Task.Compaction c) {
         Message marker = new Message(Ids.next(), Message.Role.USER, null,
                 List.of(new Part.CompactionTask(c.auto(), c.overflow(), true, null)), null, null, false,
@@ -596,50 +619,24 @@ public final class AgentEngine implements AgentRunner {
         }
     }
 
-    private static String taskIdOf(Task t) {
-        return t instanceof Task.Compaction c ? c.taskId() : ((Task.Subtask) t).taskId();
-    }
-
-    private static boolean isFinishedText(Message m) {
-        return Message.FINISH_STOP.equals(m.finishReason());
-    }
-
-    private static int countToolPrefix(List<Part> ps) {
-        int i = 0;
-        for (Part p : ps) {
-            if (p instanceof Part.Reasoning) i++;
-            else break;
-        }
-        return i;
-    }
-
-    private static String preview(String s) {
-        if (s == null) return "";
-        return s.length() <= 150 ? s : s.substring(0, 150) + "…";
-    }
-
-    private static Message last(List<Message> msgs, Message.Role role) {
-        Message found = null;
-        for (Message m : msgs) {
-            if (m.role() == role && (found == null || m.id().compareTo(found.id()) > 0)) found = m;
-        }
-        return found;
-    }
-
-    private static Message lastNonObservation(List<Message> msgs, Message.Role role) {
-        Message found = null;
-        for (Message m : msgs) {
-            if (m.role() == role && !m.isObservation() && (found == null || m.id().compareTo(found.id()) > 0)) found = m;
-        }
-        return found;
-    }
-
     private RunResult summarize(Session s, int turns, String stopReason) {
         return new RunResult(turns, stopReason,
                 s == null ? 0 : s.totalCost(), s == null ? 0 : s.inputTokens(), s == null ? 0 : s.outputTokens());
     }
 
-    private record Call(String callId, String name, String args) {}
+    /**
+     * 单次 run 的可变状态（执行前 doom_loop 计数 + 审批拒绝标志）。
+     * 必须是 per-run 而非实例字段：serve 全局共用一个引擎，一旦 blocked 跨 run 残留，
+     * 之后每个会话的每轮都会在第一次工具调用后立刻 break（表现为「模型说要核查，然后没下文」）。
+     */
+    private static final class RunState {
+        final Map<String, Integer> doom = new ConcurrentHashMap<>();
+        volatile boolean blocked;
+    }
 
-    public record RunResult(int turns, String stopReason, double totalCost, long inputTokens, long outputTokens) {}
+    private record Call(String callId, String name, String args) {
+    }
+
+    public record RunResult(int turns, String stopReason, double totalCost, long inputTokens, long outputTokens) {
+    }
 }

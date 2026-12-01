@@ -4,7 +4,9 @@ import dev.harnessj.schema.ModelLimit;
 
 import java.nio.file.Path;
 
-/** 引擎运行配置（由 cli 装配层从 config 文件 + 命令行解析而来）。[JC F-22][详细设计 §9/§12] */
+/**
+ * 引擎运行配置（由 cli 装配层从 config 文件 + 命令行解析而来）。[JC F-22][详细设计 §9/§12]
+ */
 public record EngineConfig(
         String model,
         ModelLimit limit,

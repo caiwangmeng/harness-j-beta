@@ -12,7 +12,8 @@ import java.util.function.Function;
  */
 public final class AsrFactory {
 
-    private AsrFactory() {}
+    private AsrFactory() {
+    }
 
     public static AsrEngine fromEnv(Function<String, String> cfg) {
         String pick = nz(cfg.apply("HARNESS_ASR"), "auto").toLowerCase();

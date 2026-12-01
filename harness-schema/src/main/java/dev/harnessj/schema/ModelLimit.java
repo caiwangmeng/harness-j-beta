@@ -6,7 +6,9 @@ package dev.harnessj.schema;
  */
 public record ModelLimit(int context, int input, int output) {
 
-    /** maxOutputTokens = min(model.limit.output, 32_000)，同时用作溢出预留量基准。[OC] */
+    /**
+     * maxOutputTokens = min(model.limit.output, 32_000)，同时用作溢出预留量基准。[OC]
+     */
     public static final int MAX_OUTPUT_CAP = 32_000;
 
     public int maxOutputTokens() {

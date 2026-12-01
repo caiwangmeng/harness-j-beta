@@ -18,6 +18,7 @@ import java.util.regex.Pattern;
  */
 public final class WhisperCppAsr implements AsrEngine {
 
+    public static final String DEFAULT_PROMPT = "以下是简体中文的普通话录音转写。";
     private static final Pattern TS = Pattern.compile("^\\s*\\[\\d\\d:\\d\\d:\\d\\d\\.\\d{3}\\s*-->.*]\\s*");
     private static final List<String> BIN_CANDIDATES = List.of("whisper-cli", "whisper-cpp", "main");
     private static final List<String> MODEL_CANDIDATES = List.of(
@@ -26,11 +27,6 @@ public final class WhisperCppAsr implements AsrEngine {
             System.getProperty("user.home") + "/soft/models/ggml-base.bin",
             "/usr/local/models/ggml-small.bin", "/opt/homebrew/models/ggml-small.bin",
             System.getProperty("user.home") + "/.cache/whisper/ggml-small.bin");
-    public static final String DEFAULT_PROMPT = "以下是简体中文的普通话录音转写。";
-
-    /** 全部来自配置，便于单测（见 AsrFactory）。 */
-    public record Options(String bin, String model, String lang, int threads, boolean gpu, String prompt) {}
-
     private final Options o;
 
     public WhisperCppAsr(Options o) {
@@ -61,6 +57,26 @@ public final class WhisperCppAsr implements AsrEngine {
         return null;
     }
 
+    /**
+     * 剥掉时间戳行前缀、进度行与静音标记。
+     */
+    static String clean(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String line : raw.split("\n")) {
+            String l = TS.matcher(line).replaceAll("").trim();
+            if (l.isEmpty() || l.startsWith("(") || l.contains("whisper_print_progress")
+                    || l.startsWith("progress") || l.startsWith("*") || l.startsWith("-->")) continue;
+            if (sb.length() > 0 && needsSpace(sb.charAt(sb.length() - 1))) sb.append(' ');
+            sb.append(l);
+        }
+        return sb.toString().trim();
+    }
+
+    private static boolean needsSpace(char last) {
+        return "，。！？；：、,.;:!?）)".indexOf(last) < 0;
+    }
+
     @Override
     public String name() {
         return "whisper-cpp";
@@ -78,7 +94,9 @@ public final class WhisperCppAsr implements AsrEngine {
         return Status.ok(name(), "ggml " + Path.of(o.model()).getFileName() + " @ " + o.threads() + " 线程");
     }
 
-    /** 拼命令行（包内可见便于断言）。 */
+    /**
+     * 拼命令行（包内可见便于断言）。
+     */
     List<String> command(Path wav, String langHint) {
         List<String> c = new ArrayList<>(List.of(o.bin(), "-m", o.model(), "-f", wav.toString(),
                 "-l", langHint == null || langHint.isBlank() || "auto".equals(langHint) ? o.lang() : langHint,
@@ -107,21 +125,9 @@ public final class WhisperCppAsr implements AsrEngine {
         }
     }
 
-    /** 剥掉时间戳行前缀、进度行与静音标记。 */
-    static String clean(String raw) {
-        if (raw == null) return "";
-        StringBuilder sb = new StringBuilder();
-        for (String line : raw.split("\n")) {
-            String l = TS.matcher(line).replaceAll("").trim();
-            if (l.isEmpty() || l.startsWith("(") || l.contains("whisper_print_progress")
-                    || l.startsWith("progress") || l.startsWith("*") || l.startsWith("-->")) continue;
-            if (sb.length() > 0 && needsSpace(sb.charAt(sb.length() - 1))) sb.append(' ');
-            sb.append(l);
-        }
-        return sb.toString().trim();
-    }
-
-    private static boolean needsSpace(char last) {
-        return "，。！？；：、,.;:!?）)".indexOf(last) < 0;
+    /**
+     * 全部来自配置，便于单测（见 AsrFactory）。
+     */
+    public record Options(String bin, String model, String lang, int threads, boolean gpu, String prompt) {
     }
 }

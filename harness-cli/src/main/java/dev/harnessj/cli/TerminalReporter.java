@@ -3,7 +3,9 @@ package dev.harnessj.cli;
 import dev.harnessj.event.EventBus;
 import dev.harnessj.event.Events;
 
-/** 终端 Reporter：订阅事件流并着色输出。引擎对输出完全无知（I/O 解耦）。[JC F-04] */
+/**
+ * 终端 Reporter：订阅事件流并着色输出。引擎对输出完全无知（I/O 解耦）。[JC F-04]
+ */
 public final class TerminalReporter {
 
     private static final String DIM = "\033[2m";

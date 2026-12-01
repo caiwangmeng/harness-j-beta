@@ -16,16 +16,21 @@ import java.util.concurrent.TimeUnit;
  */
 public final class Audio {
 
-    /** 上限：60 秒 16k 单声道 16bit ≈ 1.9MB；这里给足余量防大文件灌爆内存。 */
+    /**
+     * 上限：60 秒 16k 单声道 16bit ≈ 1.9MB；这里给足余量防大文件灌爆内存。
+     */
     public static final int MAX_BYTES = 32 * 1024 * 1024;
 
-    private Audio() {}
+    private Audio() {
+    }
 
     public static boolean hasFfmpeg() {
         return run(List.of("ffmpeg", "-version"), null, 5) != null;
     }
 
-    /** 转成 16k 单声道 wav；失败或无 ffmpeg 时返回原字节。 */
+    /**
+     * 转成 16k 单声道 wav；失败或无 ffmpeg 时返回原字节。
+     */
     public static byte[] toWav16kMono(byte[] src) {
         if (src == null || src.length == 0 || src.length > MAX_BYTES) return src;
         if (looksLikeWav(src)) return src;
@@ -34,7 +39,9 @@ public final class Audio {
         return out != null && out.length > 44 ? out : src;
     }
 
-    /** 粗略时长估算（仅 WAV 可信；其它格式返回 -1，交给上游按字节数兜底）。 */
+    /**
+     * 粗略时长估算（仅 WAV 可信；其它格式返回 -1，交给上游按字节数兜底）。
+     */
     public static double seconds(byte[] wav) {
         if (!looksLikeWav(wav) || wav.length < 44) return -1;
         int byteRate = (wav[28] & 0xff) | (wav[29] & 0xff) << 8 | (wav[30] & 0xff) << 16 | (wav[31] & 0xff) << 24;
@@ -46,7 +53,9 @@ public final class Audio {
                 && b[8] == 'W' && b[9] == 'A' && b[10] == 'V' && b[11] == 'E';
     }
 
-    /** 跑一条命令，stdin 喂 input，返回 stdout；任何失败返回 null（本模块绝不抛给主流程）。 */
+    /**
+     * 跑一条命令，stdin 喂 input，返回 stdout；任何失败返回 null（本模块绝不抛给主流程）。
+     */
     static byte[] run(List<String> cmd, byte[] input, int timeoutSec) {
         Process p;
         try {
@@ -93,7 +102,9 @@ public final class Audio {
         }
     }
 
-    /** 落临时文件（whisper.cpp 只收路径，不收管道）。 */
+    /**
+     * 落临时文件（whisper.cpp 只收路径，不收管道）。
+     */
     public static Path tempWav(byte[] wav) {
         try {
             Path f = Files.createTempFile("harness-asr-", ".wav");

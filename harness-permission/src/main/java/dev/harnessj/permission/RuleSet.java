@@ -34,33 +34,6 @@ public final class RuleSet {
         return rs;
     }
 
-    public RuleSet add(Rule r) {
-        rules.add(r);
-        return this;
-    }
-
-    /** 追加一个 ruleset（其规则优先级更高，覆盖前面）。 */
-    public RuleSet merge(RuleSet other) {
-        rules.addAll(other.rules);
-        return this;
-    }
-
-    public List<Rule> rules() {
-        return List.copyOf(rules);
-    }
-
-    /** tool + resource 求值。默认 ALLOW。 */
-    public Rule.Decision evaluate(String tool, String resource) {
-        Rule hit = null;
-        for (Rule r : rules) {
-            if (matchTool(r.tool(), tool) && matchPattern(r.pattern(), resource)) {
-                hit = r; // findLast：继续遍历，最后命中者赢
-            }
-        }
-        if (hit == null) return Rule.Decision.allow();
-        return new Rule.Decision(hit.action(), "规则 " + hit.tool() + "/" + hit.pattern() + " → " + hit.action());
-    }
-
     private static boolean matchTool(String pat, String tool) {
         return pat.equals("*") || pat.equalsIgnoreCase(tool);
     }
@@ -89,5 +62,36 @@ public final class RuleSet {
             re.append("( .*)?"); // 裸命令或带参数均可
         }
         return re.toString();
+    }
+
+    public RuleSet add(Rule r) {
+        rules.add(r);
+        return this;
+    }
+
+    /**
+     * 追加一个 ruleset（其规则优先级更高，覆盖前面）。
+     */
+    public RuleSet merge(RuleSet other) {
+        rules.addAll(other.rules);
+        return this;
+    }
+
+    public List<Rule> rules() {
+        return List.copyOf(rules);
+    }
+
+    /**
+     * tool + resource 求值。默认 ALLOW。
+     */
+    public Rule.Decision evaluate(String tool, String resource) {
+        Rule hit = null;
+        for (Rule r : rules) {
+            if (matchTool(r.tool(), tool) && matchPattern(r.pattern(), resource)) {
+                hit = r; // findLast：继续遍历，最后命中者赢
+            }
+        }
+        if (hit == null) return Rule.Decision.allow();
+        return new Rule.Decision(hit.action(), "规则 " + hit.tool() + "/" + hit.pattern() + " → " + hit.action());
     }
 }

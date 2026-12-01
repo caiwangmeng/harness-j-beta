@@ -10,7 +10,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
-/** 提问挂起-唤醒：与审批同底座（Deferred → CompletableFuture）。[OC question/index.ts] */
+/**
+ * 提问挂起-唤醒：与审批同底座（Deferred → CompletableFuture）。[OC question/index.ts]
+ */
 public final class QuestionManager {
 
     private final EventBus bus;

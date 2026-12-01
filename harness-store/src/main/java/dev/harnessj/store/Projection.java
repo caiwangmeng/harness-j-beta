@@ -12,7 +12,8 @@ import java.util.List;
  */
 public final class Projection {
 
-    private Projection() {}
+    private Projection() {
+    }
 
     public static List<Message> workingMemory(List<Message> all) {
         int marker = -1;

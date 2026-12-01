@@ -42,7 +42,12 @@ public final class McpClient implements AutoCloseable {
         notify("notifications/initialized", M.createObjectNode());
     }
 
-    public record ToolInfo(String name, String description, String inputSchemaJson) {}
+    /**
+     * 非 [A-Za-z0-9_-] → _。[OC catalog.ts:117]
+     */
+    public static String sanitize(String s) {
+        return s.replaceAll("[^A-Za-z0-9_-]", "_");
+    }
 
     public List<ToolInfo> listTools() throws Exception {
         JsonNode r = rpc("tools/list", M.createObjectNode());
@@ -54,7 +59,9 @@ public final class McpClient implements AutoCloseable {
         return out;
     }
 
-    /** 返回拼接的文本内容；isError 时以 ERROR 前缀。 */
+    /**
+     * 返回拼接的文本内容；isError 时以 ERROR 前缀。
+     */
     public String callTool(String name, String argsJson) throws Exception {
         JsonNode r = rpc("tools/call", M.createObjectNode().put("name", name)
                 .set("arguments", argsJson == null || argsJson.isBlank() ? M.createObjectNode() : M.readTree(argsJson)));
@@ -93,11 +100,6 @@ public final class McpClient implements AutoCloseable {
         out.flush();
     }
 
-    /** 非 [A-Za-z0-9_-] → _。[OC catalog.ts:117] */
-    public static String sanitize(String s) {
-        return s.replaceAll("[^A-Za-z0-9_-]", "_");
-    }
-
     @Override
     public void close() {
         try {
@@ -106,5 +108,8 @@ public final class McpClient implements AutoCloseable {
             if (!proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly();
         } catch (Exception ignore) {
         }
+    }
+
+    public record ToolInfo(String name, String description, String inputSchemaJson) {
     }
 }

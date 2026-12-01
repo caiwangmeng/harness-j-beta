@@ -13,9 +13,6 @@ public final class Truncate {
 
     public static final int MAX_LINES = 2000;
     public static final int MAX_BYTES = 50 * 1024;
-
-    public enum Direction { HEAD, TAIL }
-
     private final Path storeDir;
 
     public Truncate(Path dataDir) {
@@ -26,7 +23,15 @@ public final class Truncate {
         }
     }
 
-    /** 返回 [可能截断的] 文本 + 是否截断。完整输出落盘时把路径写进提示语。 */
+    private static int countLines(String s) {
+        int c = 1;
+        for (int i = 0; i < s.length(); i++) if (s.charAt(i) == '\n') c++;
+        return c;
+    }
+
+    /**
+     * 返回 [可能截断的] 文本 + 是否截断。完整输出落盘时把路径写进提示语。
+     */
     public Result apply(String toolId, String text, Direction dir) {
         if (text == null) return new Result("", false, null);
         if (text.length() <= MAX_BYTES && countLines(text) <= MAX_LINES) {
@@ -64,11 +69,8 @@ public final class Truncate {
         return new Result(sb.toString(), true, full);
     }
 
-    private static int countLines(String s) {
-        int c = 1;
-        for (int i = 0; i < s.length(); i++) if (s.charAt(i) == '\n') c++;
-        return c;
-    }
+    public enum Direction {HEAD, TAIL}
 
-    public record Result(String text, boolean truncated, String fullPath) {}
+    public record Result(String text, boolean truncated, String fullPath) {
+    }
 }

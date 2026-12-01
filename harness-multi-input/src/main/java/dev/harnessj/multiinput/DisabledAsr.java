@@ -1,6 +1,8 @@
 package dev.harnessj.multiinput;
 
-/** 没配好任何后端时的占位：状态明确不可用，调用给出可操作的提示，而不是静默失败。 */
+/**
+ * 没配好任何后端时的占位：状态明确不可用，调用给出可操作的提示，而不是静默失败。
+ */
 public final class DisabledAsr implements AsrEngine {
 
     private final String reason;

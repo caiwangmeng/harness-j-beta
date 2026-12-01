@@ -52,6 +52,45 @@ public final class OpenAICompatClient implements LlmClient {
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
     }
 
+    private static Duration retryAfter(HttpResponse<?> resp) {
+        return retryAfterOf(resp);
+    }
+
+    /**
+     * 正文取非 synthetic Text parts；reasoning 不回放进 content（跨模型回放时同理丢弃）。[OC message-v2.ts:362]
+     */
+    private static String assistantText(Message m) {
+        StringBuilder sb = new StringBuilder();
+        for (Part p : m.parts()) {
+            if (p instanceof Part.Text t && !t.synthetic()) sb.append(t.text());
+        }
+        return sb.toString();
+    }
+
+    private static String renderObservation(Message m) {
+        String s = m.text();
+        if (s.isEmpty()) {
+            var st = m.parts().isEmpty() ? null : m.parts().get(0);
+            s = st instanceof Part.ToolCallPart tc && tc.state() instanceof Part.ToolState.Failed f
+                    ? "ERROR:" + f.error() : "(empty)";
+        }
+        return s;
+    }
+
+    private static String mapFinish(String fr, boolean hasCalls) {
+        if (hasCalls) return Message.FINISH_TOOL_CALLS;
+        if (fr == null) return Message.FINISH_STOP;
+        return switch (fr) {
+            case "tool_calls", "function_call" -> Message.FINISH_TOOL_CALLS;
+            default -> Message.FINISH_STOP;
+        };
+    }
+
+    private static Duration retryAfterOf(HttpResponse<?> r) {
+        java.util.OptionalLong v = r.headers().firstValueAsLong("retry-after");
+        return v.isPresent() ? Duration.ofSeconds(v.getAsLong()) : null;
+    }
+
     @Override
     public void stream(Ctx ctx, Request req, LlmEventHandler handler) throws LlmException {
         try {
@@ -85,10 +124,6 @@ public final class OpenAICompatClient implements LlmClient {
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8));
         extraHeaders.forEach(b::header);
         return http.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
-    }
-
-    private static Duration retryAfter(HttpResponse<?> resp) {
-        return retryAfterOf(resp);
     }
 
     ObjectNode buildBody(Request req) {
@@ -149,26 +184,9 @@ public final class OpenAICompatClient implements LlmClient {
         return body;
     }
 
-    /** 正文取非 synthetic Text parts；reasoning 不回放进 content（跨模型回放时同理丢弃）。[OC message-v2.ts:362] */
-    private static String assistantText(Message m) {
-        StringBuilder sb = new StringBuilder();
-        for (Part p : m.parts()) {
-            if (p instanceof Part.Text t && !t.synthetic()) sb.append(t.text());
-        }
-        return sb.toString();
-    }
-
-    private static String renderObservation(Message m) {
-        String s = m.text();
-        if (s.isEmpty()) {
-            var st = m.parts().isEmpty() ? null : m.parts().get(0);
-            s = st instanceof Part.ToolCallPart tc && tc.state() instanceof Part.ToolState.Failed f
-                    ? "ERROR:" + f.error() : "(empty)";
-        }
-        return s;
-    }
-
-    /** SSE 解析 → 统一 LlmEvent。工具分片按 index 归组，arguments 拼完整才发 ToolCallReady。 */
+    /**
+     * SSE 解析 → 统一 LlmEvent。工具分片按 index 归组，arguments 拼完整才发 ToolCallReady。
+     */
     void consume(Ctx ctx, java.io.InputStream in, LlmEventHandler handler) throws Exception {
         Map<Integer, String[]> callAcc = new LinkedHashMap<>(); // idx -> [id,name,args]
         boolean textOpen = false;
@@ -180,7 +198,10 @@ public final class OpenAICompatClient implements LlmClient {
         try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
-                if (ctx.isCancelled()) { in.close(); throw new LlmException.AbortedError(ctx.cancelReason()); }
+                if (ctx.isCancelled()) {
+                    in.close();
+                    throw new LlmException.AbortedError(ctx.cancelReason());
+                }
                 if (line.startsWith("data:")) {
                     String data = line.substring(5).strip();
                     if (data.equals("[DONE]")) break;
@@ -232,7 +253,8 @@ public final class OpenAICompatClient implements LlmClient {
                         String[] acc = callAcc.computeIfAbsent(idx, k -> new String[]{"", "", ""});
                         if (tc.hasNonNull("id") && !tc.get("id").asText().isEmpty()) acc[0] = tc.get("id").asText();
                         JsonNode fn = tc.path("function");
-                        if (fn.hasNonNull("name") && !fn.get("name").asText().isEmpty()) acc[1] = fn.get("name").asText();
+                        if (fn.hasNonNull("name") && !fn.get("name").asText().isEmpty())
+                            acc[1] = fn.get("name").asText();
                         if (fn.hasNonNull("arguments")) acc[2] += fn.get("arguments").asText();
                     }
                 } else if (line.startsWith("event:error") || (line.startsWith(":") && line.contains("HTTP_STATUS/4"))) {
@@ -252,19 +274,5 @@ public final class OpenAICompatClient implements LlmClient {
             handler.onEvent(new LlmEvent.StepFinish(usage));
         }
         handler.onEvent(new LlmEvent.Finish(reason, usage));
-    }
-
-    private static String mapFinish(String fr, boolean hasCalls) {
-        if (hasCalls) return Message.FINISH_TOOL_CALLS;
-        if (fr == null) return Message.FINISH_STOP;
-        return switch (fr) {
-            case "tool_calls", "function_call" -> Message.FINISH_TOOL_CALLS;
-            default -> Message.FINISH_STOP;
-        };
-    }
-
-    private static Duration retryAfterOf(HttpResponse<?> r) {
-        java.util.OptionalLong v = r.headers().firstValueAsLong("retry-after");
-        return v.isPresent() ? Duration.ofSeconds(v.getAsLong()) : null;
     }
 }

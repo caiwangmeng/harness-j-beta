@@ -19,16 +19,15 @@ public final class ApprovalManager {
 
     private final EventBus bus;
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
+    private volatile PermissionEngine grantSink;
 
     public ApprovalManager(EventBus bus) {
         this.bus = bus;
     }
 
-    private record Pending(String sessionId, String tool, String resource, CompletableFuture<Rule.Decision> future) {}
-
-    public enum Reply { APPROVE_ONCE, APPROVE_ALWAYS, REJECT }
-
-    /** 阻塞等待审批。ctx 取消或超时返回 DENY。 */
+    /**
+     * 阻塞等待审批。ctx 取消或超时返回 DENY。
+     */
     public Rule.Decision request(Ctx ctx, String requestId, String sessionId, String tool, String resource,
                                  String reason, long timeoutMs) {
         CompletableFuture<Rule.Decision> f = new CompletableFuture<>();
@@ -48,12 +47,16 @@ public final class ApprovalManager {
         }
     }
 
-    /** 由入口层（CLI approve/reject、飞书口令）调用唤醒。 */
+    /**
+     * 由入口层（CLI approve/reject、飞书口令）调用唤醒。
+     */
     public void resolve(String requestId, Reply reply, String tool) {
         resolve(requestId, reply, tool, null);
     }
 
-    /** always 授权走 engine.grant(persist)——pattern 由调用方或资源前缀决定。[OC index.ts:142-166] */
+    /**
+     * always 授权走 engine.grant(persist)——pattern 由调用方或资源前缀决定。[OC index.ts:142-166]
+     */
     public void resolve(String requestId, Reply reply, String tool, String alwaysPattern) {
         Pending p = pending.remove(requestId);
         if (p == null) return;
@@ -89,9 +92,9 @@ public final class ApprovalManager {
         p.future().complete(d);
     }
 
-    private volatile PermissionEngine grantSink;
-
-    /** 绑定授权落库通道（装配层调用）。 */
+    /**
+     * 绑定授权落库通道（装配层调用）。
+     */
     public void bindGrant(PermissionEngine e) {
         this.grantSink = e;
     }
@@ -124,8 +127,15 @@ public final class ApprovalManager {
         return pending.size();
     }
 
-    /** 外部(如 /api/stop)按会话清理挂起审批。 */
+    /**
+     * 外部(如 /api/stop)按会话清理挂起审批。
+     */
     public void cancelSession(String sessionId, String why) {
         rejectSession(sessionId, why);
+    }
+
+    public enum Reply {APPROVE_ONCE, APPROVE_ALWAYS, REJECT}
+
+    private record Pending(String sessionId, String tool, String resource, CompletableFuture<Rule.Decision> future) {
     }
 }

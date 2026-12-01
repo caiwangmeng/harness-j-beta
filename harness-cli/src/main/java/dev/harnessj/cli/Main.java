@@ -1,7 +1,6 @@
 package dev.harnessj.cli;
 
 import dev.harnessj.ctx.Ctx;
-import dev.harnessj.engine.AgentEngine;
 import dev.harnessj.eval.BenchmarkRunner;
 import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
@@ -12,7 +11,6 @@ import dev.harnessj.store.SessionStore;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -67,27 +65,6 @@ public final class Main {
         app.onClose().run();
     }
 
-    private record Opts(String prompt, String session, java.nio.file.Path dir, boolean thinking, boolean plan,
-                        boolean yolo, int turns, String provider, String model, boolean mem, boolean noSnapshot) {
-        Assemble.Options toAssemble() {
-            Assemble.Options a = new Assemble.Options();
-            a.dir = dir;
-            a.session = session;
-            a.thinking = thinking;
-            a.plan = plan;
-            a.yolo = yolo;
-            a.turns = turns;
-            a.provider = provider;
-            a.memoryOnly = mem;
-            a.noSnapshot = noSnapshot;
-            if (model != null) {
-                a.model = model;
-                a.modelSet = true;
-            }
-            return a;
-        }
-    }
-
     private static Opts parse(String[] args) {
         String prompt = null, session = null, model = null, provider = "auto";
         Path dir = null;
@@ -121,7 +98,9 @@ public final class Main {
         return new Opts(prompt, session, dir, thinking, plan, yolo, turns, provider, model, mem, noSnap);
     }
 
-    /** headless 执行 + stdin 泵（审批口令即使在管道里也安全）。 */
+    /**
+     * headless 执行 + stdin 泵（审批口令即使在管道里也安全）。
+     */
     private static void runPumped(Assemble.App app, String prompt, Opts o) throws Exception {
         String sid = sessionId(app, o);
         RunLog.adoptSession(sid); // CLI 单会话：把启动文件并入 harness-<sid>.log
@@ -223,7 +202,9 @@ public final class Main {
         });
     }
 
-    /** 最后一条非 observation 的 user 是否新于最后一条 assistant。 */
+    /**
+     * 最后一条非 observation 的 user 是否新于最后一条 assistant。
+     */
     private static boolean hasUnanswered(dev.harnessj.store.SessionStore store, String sid) {
         String lastUser = null, lastAssistant = null;
         for (var m : store.messages(sid)) {
@@ -233,7 +214,9 @@ public final class Main {
         return lastUser != null && (lastAssistant == null || lastUser.compareTo(lastAssistant) > 0);
     }
 
-    /** 运行期间读取命令行（headless 用独立线程泵）；普通行注入会话实现运行中转向。 */
+    /**
+     * 运行期间读取命令行（headless 用独立线程泵）；普通行注入会话实现运行中转向。
+     */
     private static void pumpStdin(Assemble.App app, AtomicBoolean done, BufferedReader in, String sid) throws Exception {
         BufferedReader r = in != null ? in : new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String line;
@@ -303,7 +286,9 @@ public final class Main {
         System.out.println("总耗时 " + (System.currentTimeMillis() - t0) + "ms");
     }
 
-    /** 离线基准的确定性 agent 脚本（联网带 key 时 bench 走真实模型）。 */
+    /**
+     * 离线基准的确定性 agent 脚本（联网带 key 时 bench 走真实模型）。
+     */
     private static dev.harnessj.llm.MockLlmClient benchScript(String prompt) {
         String path = prompt.contains("NOTES") ? "NOTES.md" : "config.txt";
         String content = prompt.contains("NOTES") ? "# NOTES\nTODO: implement\n" : "line1\n  v = \"2.0.0\"\nline3\n";
@@ -352,7 +337,9 @@ public final class Main {
         }
     }
 
-    /** harness delete -s <session> —— 删会话（消息/事件/任务/待办一并清除，不可恢复）。 */
+    /**
+     * harness delete -s <session> —— 删会话（消息/事件/任务/待办一并清除，不可恢复）。
+     */
     private static void deleteSession(Opts o) {
         if (o.session == null) {
             System.err.println("用法: harness delete -s <session>   （先 harness sessions 看列表）");
@@ -404,5 +391,26 @@ public final class Main {
                   harness sessions
                   harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
                 provider=auto: 检测到 *_API_KEY 用真实模型，否则内置 mock 演示。""");
+    }
+
+    private record Opts(String prompt, String session, java.nio.file.Path dir, boolean thinking, boolean plan,
+                        boolean yolo, int turns, String provider, String model, boolean mem, boolean noSnapshot) {
+        Assemble.Options toAssemble() {
+            Assemble.Options a = new Assemble.Options();
+            a.dir = dir;
+            a.session = session;
+            a.thinking = thinking;
+            a.plan = plan;
+            a.yolo = yolo;
+            a.turns = turns;
+            a.provider = provider;
+            a.memoryOnly = mem;
+            a.noSnapshot = noSnapshot;
+            if (model != null) {
+                a.model = model;
+                a.modelSet = true;
+            }
+            return a;
+        }
     }
 }

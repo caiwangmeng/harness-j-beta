@@ -21,10 +21,17 @@ import java.nio.file.*;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** 13 项补齐功能的离线集成验证（联网 mvn test 后由 JUnit 接管同套断言）。 */
+/**
+ * 13 项补齐功能的离线集成验证（联网 mvn test 后由 JUnit 接管同套断言）。
+ */
 public class IntegrationCheck {
     static int fail = 0;
-    static void ok(boolean c, String m) { System.out.println((c ? "  PASS " : "  FAIL ") + m); if (!c) fail++; }
+    static ApprovalManager approvals7, approvals8;
+
+    static void ok(boolean c, String m) {
+        System.out.println((c ? "  PASS " : "  FAIL ") + m);
+        if (!c) fail++;
+    }
 
     public static void main(String[] a) throws Exception {
         Path tmp = Files.createTempDirectory("hic");
@@ -102,7 +109,9 @@ public class IntegrationCheck {
             asked7.incrementAndGet();
             bus7.getClass(); // no-op
             new Thread(() -> {
-                try { Thread.sleep(30); } catch (Exception ignored) {
+                try {
+                    Thread.sleep(30);
+                } catch (Exception ignored) {
                 }
             }).start();
             approvals7.resolve(e.requestId(), ApprovalManager.Reply.APPROVE_ALWAYS, null);
@@ -202,8 +211,8 @@ public class IntegrationCheck {
             String path = prompt.contains("NOTES") ? "NOTES.md" : "config.txt";
             String content = prompt.contains("NOTES") ? "# NOTES\\nTODO: implement\\n" : "line1\\n  v = \\\"2.0.0\\\"\\nline3\\n";
             MockLlmClient m = new MockLlmClient().then(
-                    new LlmEvent.ToolCallReady("b1", "write_file", "{\"path\":\"" + path + "\",\"content\":\"" + content + "\"}"),
-                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO))
+                            new LlmEvent.ToolCallReady("b1", "write_file", "{\"path\":\"" + path + "\",\"content\":\"" + content + "\"}"),
+                            new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO))
                     .then(new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO));
             new AgentEngine(m, baseReg(sandbox), st, new DefaultPermissionEngine(RuleSet.yolo(), null, null),
                     new ApprovalManager(b), b,
@@ -222,8 +231,6 @@ public class IntegrationCheck {
         System.out.println(fail == 0 ? "\nALL INTEGRATION PASS" : "\n" + fail + " FAILED");
         System.exit(fail == 0 ? 0 : 1);
     }
-
-    static ApprovalManager approvals7, approvals8;
 
     static ToolRegistry baseReg(Path dir) throws Exception {
         ToolRegistry r = new ToolRegistry(new Truncate(dir.resolve(".harness")));

@@ -15,14 +15,18 @@ public class LlmException extends RuntimeException {
         super(message, cause);
     }
 
-    /** 上下文溢出：永不重试，转压缩路径。[OC retry.ts:69] */
+    /**
+     * 上下文溢出：永不重试，转压缩路径。[OC retry.ts:69]
+     */
     public static final class ContextOverflowError extends LlmException {
         public ContextOverflowError(String message) {
             super(message);
         }
     }
 
-    /** 服务端 5xx：无条件可重试。 */
+    /**
+     * 服务端 5xx：无条件可重试。
+     */
     public static final class ServerErrorException extends LlmException {
         public final int status;
 
@@ -32,7 +36,9 @@ public class LlmException extends RuntimeException {
         }
     }
 
-    /** 限流：可重试，携带 retry-after（若响应头给出）。[OC retry.ts:35-66] */
+    /**
+     * 限流：可重试，携带 retry-after（若响应头给出）。[OC retry.ts:35-66]
+     */
     public static final class RateLimitedError extends LlmException {
         public final Duration retryAfter;
 
@@ -42,14 +48,18 @@ public class LlmException extends RuntimeException {
         }
     }
 
-    /** 认证/密钥问题：不可重试，直接终止本轮。 */
+    /**
+     * 认证/密钥问题：不可重试，直接终止本轮。
+     */
     public static final class AuthError extends LlmException {
         public AuthError(String message) {
             super(message);
         }
     }
 
-    /** 取消：context 已断开。 */
+    /**
+     * 取消：context 已断开。
+     */
     public static final class AbortedError extends LlmException {
         public AbortedError(String reason) {
             super("aborted: " + reason);

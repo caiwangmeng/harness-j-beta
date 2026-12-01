@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.engine.AgentEngine;
-import dev.harnessj.event.EventBus;
 import dev.harnessj.multiinput.AsrEngine;
 import dev.harnessj.multiinput.AsrFactory;
 import dev.harnessj.multiinput.Audio;
@@ -23,7 +22,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -62,12 +60,6 @@ public final class ServeCommand {
     private final java.util.Set<String> stopped = ConcurrentHashMap.newKeySet();
     private volatile AsrEngine asr;   // 懒建：首个语音请求到达时才决定后端
 
-    public static void main(String[] args) throws Exception {
-        int port = args.length > 0 ? Integer.parseInt(args[0]) : 48080;
-        String web = args.length > 1 ? args[1] : System.getenv("HARNESS_WEB_DIR");
-        new ServeCommand(port, web).start();
-    }
-
     public ServeCommand(int port, String webDirArg) {
         this.port = port;
         Assemble.Options o = new Assemble.Options();
@@ -79,6 +71,12 @@ public final class ServeCommand {
         this.webDir = resolveWebDir(webDirArg);
     }
 
+    public static void main(String[] args) throws Exception {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 48080;
+        String web = args.length > 1 ? args[1] : System.getenv("HARNESS_WEB_DIR");
+        new ServeCommand(port, web).start();
+    }
+
     private static Path resolveWebDir(String arg) {
         if (arg != null && !arg.isBlank()) return Path.of(arg);
         Path guess = Path.of(System.getProperty("user.dir"))
@@ -87,6 +85,75 @@ public final class ServeCommand {
         return Path.of("/Users/apple/soft/ai/harness-front/harness-h5");
     }
 
+    /**
+     * 子智能体会话（sub-*）是内部上下文，不在控制台列表里露出。
+     */
+    private static boolean isUserSession(Session s) {
+        return s.id() != null && !s.id().startsWith("sub-");
+    }
+
+    private static String suffix(Path f) {
+        String n = f.getFileName().toString();
+        int i = n.lastIndexOf('.');
+        return i < 0 ? "" : n.substring(i + 1);
+    }
+
+    private static String eventJson(Object e) {
+        try {
+            return M.writeValueAsString(Map.of("type", e.getClass().getSimpleName(), "data", e));
+        } catch (Exception bad) {
+            return "{\"type\":\"" + e.getClass().getSimpleName() + "\"}";
+        }
+    }
+
+    private static JsonNode body(com.sun.net.httpserver.HttpExchange ex) throws IOException {
+        try {
+            return M.readTree(ex.getRequestBody());
+        } catch (Exception e) {
+            return M.createObjectNode();
+        }
+    }
+
+    private static String query(com.sun.net.httpserver.HttpExchange ex, String key) {
+        String q = ex.getRequestURI().getQuery();
+        if (q == null) return null;
+        for (String kv : q.split("&")) {
+            String[] p = kv.split("=", 2);
+            if (p[0].equals(key)) return p.length > 1 ? URLDecoder.decode(p[1], StandardCharsets.UTF_8) : "";
+        }
+        return null;
+    }
+
+    private static void json(com.sun.net.httpserver.HttpExchange ex, int code, String body) throws IOException {
+        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(code, b.length);
+        ex.getResponseBody().write(b);
+        ex.close();
+    }
+
+    // ---------- static ----------
+
+    private static String esc(String s) {
+        return s == null ? "" : s.replace("\"", "'").replace("\n", " ");
+    }
+
+    /**
+     * 计量列：四档 token + 命中率 + 模型名（后端算好，页面只上色）。
+     */
+    private static String usageJson(Session s) {
+        return "\"turns\":" + (s == null ? 0 : s.turns())
+                + ",\"input\":" + (s == null ? 0 : s.inputTokens())
+                + ",\"cacheRead\":" + (s == null ? 0 : s.cacheRead())
+                + ",\"cacheWrite\":" + (s == null ? 0 : s.cacheWrite())
+                + ",\"output\":" + (s == null ? 0 : s.outputTokens())
+                + ",\"prompt\":" + (s == null ? 0 : s.promptTokens())
+                + ",\"hit\":" + (s == null ? -1 : Math.round(s.cacheHitRate()))
+                + ",\"model\":\"" + (s == null ? "" : esc(s.model())) + "\"";
+    }
+
+    // ---------- helpers ----------
+
     private String defaultSession() {
         return app.store().listSessions().stream().filter(ServeCommand::isUserSession).findFirst()
                 .map(Session::id).orElseGet(() -> {
@@ -94,11 +161,6 @@ public final class ServeCommand {
                     app.store().create(id, System.getProperty("user.dir"), "mock-model");
                     return id;
                 });
-    }
-
-    /** 子智能体会话（sub-*）是内部上下文，不在控制台列表里露出。 */
-    private static boolean isUserSession(Session s) {
-        return s.id() != null && !s.id().startsWith("sub-");
     }
 
     public void start() throws Exception {
@@ -301,7 +363,9 @@ public final class ServeCommand {
         return a;
     }
 
-    /** busy 跟踪 + EOF 兜底续跑（与 CLI startRun 同逻辑）。 */
+    /**
+     * busy 跟踪 + EOF 兜底续跑（与 CLI startRun 同逻辑）。
+     */
     private void startRun(String sid, String prompt, boolean think) {
         busy.put(sid, true);
         Ctx runCtx = Ctx.background();
@@ -332,8 +396,6 @@ public final class ServeCommand {
         return lastUser != null && (lastAssistant == null || lastUser.compareTo(lastAssistant) > 0);
     }
 
-    // ---------- static ----------
-
     private void handleStatic(com.sun.net.httpserver.HttpExchange ex) throws IOException {
         String p = URLDecoder.decode(ex.getRequestURI().getPath(), StandardCharsets.UTF_8);
         if (p.startsWith("/api/")) {
@@ -363,63 +425,5 @@ public final class ServeCommand {
         ex.sendResponseHeaders(200, b.length);
         ex.getResponseBody().write(b);
         ex.close();
-    }
-
-    private static String suffix(Path f) {
-        String n = f.getFileName().toString();
-        int i = n.lastIndexOf('.');
-        return i < 0 ? "" : n.substring(i + 1);
-    }
-
-    // ---------- helpers ----------
-
-    private static String eventJson(Object e) {
-        try {
-            return M.writeValueAsString(Map.of("type", e.getClass().getSimpleName(), "data", e));
-        } catch (Exception bad) {
-            return "{\"type\":\"" + e.getClass().getSimpleName() + "\"}";
-        }
-    }
-
-    private static JsonNode body(com.sun.net.httpserver.HttpExchange ex) throws IOException {
-        try {
-            return M.readTree(ex.getRequestBody());
-        } catch (Exception e) {
-            return M.createObjectNode();
-        }
-    }
-
-    private static String query(com.sun.net.httpserver.HttpExchange ex, String key) {
-        String q = ex.getRequestURI().getQuery();
-        if (q == null) return null;
-        for (String kv : q.split("&")) {
-            String[] p = kv.split("=", 2);
-            if (p[0].equals(key)) return p.length > 1 ? URLDecoder.decode(p[1], StandardCharsets.UTF_8) : "";
-        }
-        return null;
-    }
-
-    private static void json(com.sun.net.httpserver.HttpExchange ex, int code, String body) throws IOException {
-        byte[] b = body.getBytes(StandardCharsets.UTF_8);
-        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        ex.sendResponseHeaders(code, b.length);
-        ex.getResponseBody().write(b);
-        ex.close();
-    }
-
-    private static String esc(String s) {
-        return s == null ? "" : s.replace("\"", "'").replace("\n", " ");
-    }
-
-    /** 计量列：四档 token + 命中率 + 模型名（后端算好，页面只上色）。 */
-    private static String usageJson(Session s) {
-        return "\"turns\":" + (s == null ? 0 : s.turns())
-                + ",\"input\":" + (s == null ? 0 : s.inputTokens())
-                + ",\"cacheRead\":" + (s == null ? 0 : s.cacheRead())
-                + ",\"cacheWrite\":" + (s == null ? 0 : s.cacheWrite())
-                + ",\"output\":" + (s == null ? 0 : s.outputTokens())
-                + ",\"prompt\":" + (s == null ? 0 : s.promptTokens())
-                + ",\"hit\":" + (s == null ? -1 : Math.round(s.cacheHitRate()))
-                + ",\"model\":\"" + (s == null ? "" : esc(s.model())) + "\"";
     }
 }
