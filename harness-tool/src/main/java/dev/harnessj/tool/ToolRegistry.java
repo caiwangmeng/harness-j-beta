@@ -1,5 +1,6 @@
 package dev.harnessj.tool;
 
+import dev.harnessj.common.prompts.ToolPrompts;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.harnessj.ctx.Ctx;
@@ -78,8 +79,7 @@ public final class ToolRegistry {
                               BaseTool.AskGateway ask) {
         BaseTool tool = tools.get(name == null ? "" : name);
         if (tool == null) {
-            return ToolOutput.error("未知工具: '" + name + "'。可用工具: " + String.join(", ", tools.keySet())
-                    + "。请重写调用。");
+            return ToolOutput.error(String.format(ToolPrompts.REG_UNKNOWN_TOOL, name, String.join(", ", tools.keySet())));
         }
         JsonNode args;
         try {
@@ -87,8 +87,7 @@ public final class ToolRegistry {
                     : MAPPER.readTree(rawArguments);
         } catch (Exception bad) {
             // 参数校验失败是一等公民错误，文案自带"请重写"。[OC tool.ts:24-34]
-            return ToolOutput.error("参数不是合法 JSON: " + bad.getMessage()
-                    + "。请重写输入使其满足工具 schema。");
+            return ToolOutput.error(String.format(ToolPrompts.REG_BAD_ARGS, bad.getMessage()));
         }
         for (ToolMiddleware mw : middlewares) {
             Optional<ToolOutput> block = mw.before(name, args, workDir);
@@ -109,7 +108,7 @@ public final class ToolRegistry {
         } catch (Throwable t) {
             // panic 兜底 → isError（等价 Go recover）。[JC §2.3]
             String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
-            return ToolOutput.error("工具执行异常: " + msg);
+            return ToolOutput.error(String.format(ToolPrompts.REG_PANIC, msg));
         }
     }
 }

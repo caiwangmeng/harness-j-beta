@@ -1,5 +1,6 @@
 package dev.harnessj.llm;
 
+import dev.harnessj.common.LlmDefaults;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.schema.LlmEvent;
 import dev.harnessj.schema.Message;
@@ -45,7 +46,7 @@ public interface LlmClient {
          * maxOutputTokens = min(limit.output, 32k)，同时用于溢出预留。[OC transform.ts:18]
          */
         public int maxOutputTokens() {
-            return limit != null ? limit.maxOutputTokens() : 4_096;
+            return limit != null ? limit.maxOutputTokens() : LlmDefaults.DEF_MAX_OUTPUT_TOKENS;
         }
 
         public record Options(Double temperature, Integer topP, List<String> stop, String user) {

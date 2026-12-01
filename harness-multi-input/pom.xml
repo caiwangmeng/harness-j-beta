@@ -12,6 +12,11 @@
     <description>非文本输入通道：语音 → 文字（ASR）。只依赖 JDK + Jackson，不反向依赖 engine（保持分层单向）。</description>
     <dependencies>
         <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-common</artifactId>
+        </dependency>
+
+        <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
         </dependency>

@@ -1,5 +1,6 @@
 package dev.harnessj.multiinput;
 
+import dev.harnessj.common.AsrDefaults;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -19,13 +20,13 @@ public final class Audio {
     /**
      * 上限：60 秒 16k 单声道 16bit ≈ 1.9MB；这里给足余量防大文件灌爆内存。
      */
-    public static final int MAX_BYTES = 32 * 1024 * 1024;
+    public static final int MAX_BYTES = AsrDefaults.DEF_AUDIO_MAX_BYTES;
 
     private Audio() {
     }
 
     public static boolean hasFfmpeg() {
-        return run(List.of("ffmpeg", "-version"), null, 5) != null;
+        return run(List.of("ffmpeg", "-version"), null, AsrDefaults.DEF_FFMPEG_PROBE_TIMEOUT_SEC) != null;
     }
 
     /**
@@ -35,17 +36,19 @@ public final class Audio {
         if (src == null || src.length == 0 || src.length > MAX_BYTES) return src;
         if (looksLikeWav(src)) return src;
         byte[] out = run(List.of("ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"), src, 60);
-        return out != null && out.length > 44 ? out : src;
+                "-i", "pipe:0", "-vn", "-ac", String.valueOf(AsrDefaults.DEF_AUDIO_CHANNELS), "-ar",
+                String.valueOf(AsrDefaults.DEF_AUDIO_SAMPLE_RATE), "-f", "wav", "pipe:1"), src,
+                AsrDefaults.DEF_FFMPEG_CONVERT_TIMEOUT_SEC);
+        return out != null && out.length > AsrDefaults.DEF_WAV_HEADER_BYTES ? out : src;
     }
 
     /**
      * 粗略时长估算（仅 WAV 可信；其它格式返回 -1，交给上游按字节数兜底）。
      */
     public static double seconds(byte[] wav) {
-        if (!looksLikeWav(wav) || wav.length < 44) return -1;
+        if (!looksLikeWav(wav) || wav.length < AsrDefaults.DEF_WAV_HEADER_BYTES) return -1;
         int byteRate = (wav[28] & 0xff) | (wav[29] & 0xff) << 8 | (wav[30] & 0xff) << 16 | (wav[31] & 0xff) << 24;
-        return byteRate <= 0 ? -1 : (wav.length - 44) / (double) byteRate;
+        return byteRate <= 0 ? -1 : (wav.length - AsrDefaults.DEF_WAV_HEADER_BYTES) / (double) byteRate;
     }
 
     private static boolean looksLikeWav(byte[] b) {
@@ -82,7 +85,7 @@ public final class Audio {
                 } catch (Exception ignore) {
                     errBox[0] = new byte[0];
                 }
-            }, "harness-audio-stderr");
+            }, AsrDefaults.DEF_ASR_STDERR_THREAD);
             drainer.setDaemon(true);
             drainer.start();
             byte[] out = proc.getInputStream().readAllBytes();
@@ -90,7 +93,7 @@ public final class Audio {
                 proc.destroyForcibly();
                 return null;
             }
-            drainer.join(2000);
+            drainer.join(AsrDefaults.DEF_ASR_DRAIN_JOIN_MS);
             return proc.exitValue() == 0 ? out : null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -107,7 +110,7 @@ public final class Audio {
      */
     public static Path tempWav(byte[] wav) {
         try {
-            Path f = Files.createTempFile("harness-asr-", ".wav");
+            Path f = Files.createTempFile(AsrDefaults.DEF_TEMP_AUDIO_PREFIX, AsrDefaults.DEF_TEMP_AUDIO_SUFFIX);
             Files.write(f, wav);
             f.toFile().deleteOnExit();
             return f;

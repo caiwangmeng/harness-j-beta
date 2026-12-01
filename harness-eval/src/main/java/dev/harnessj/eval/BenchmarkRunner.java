@@ -1,5 +1,7 @@
 package dev.harnessj.eval;
 
+import dev.harnessj.common.EvalDefaults;
+import dev.harnessj.common.prompts.EvalPrompts;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -41,14 +43,14 @@ public final class BenchmarkRunner {
                 .redirectErrorStream(true);
         Process p = pb.start();
         p.getInputStream().readAllBytes();
-        return p.waitFor(30, TimeUnit.SECONDS) ? p.exitValue() : -1;
+        return p.waitFor(EvalDefaults.DEF_SCRIPT_TIMEOUT_SEC, TimeUnit.SECONDS) ? p.exitValue() : -1;
     }
 
     public static String report(List<TestResult> rs) {
         int ok = (int) rs.stream().filter(TestResult::passed).count();
         StringBuilder sb = new StringBuilder("Benchmark: " + ok + "/" + rs.size() + " 通过\n");
         for (TestResult r : rs) {
-            sb.append(String.format("  %s %-28s cost=%.4f %6dms%s%n", r.passed() ? "PASS" : "FAIL",
+            sb.append(String.format("  %s %-" + EvalDefaults.DEF_REPORT_NAME_WIDTH + "s cost=%.4f %6dms%s%n", r.passed() ? "PASS" : "FAIL",
                     r.name(), r.cost(), r.ms(), r.error() == null ? "" : " [" + r.error() + "]"));
         }
         return sb.toString();
@@ -61,12 +63,12 @@ public final class BenchmarkRunner {
         return List.of(
                 new TestCase("test_001_edit", "edit 模糊替换版本",
                         "printf 'line1\\n  v = \\\"1.0.0\\\"\\nline3\\n' > config.txt",
-                        "把 config.txt 中的 1.0.0 改成 2.0.0",
-                        "grep -q '\\\\\"2.0.0\\\\\"' config.txt || grep -q 'v = \"2.0.0\"' config.txt", 8),
+                        EvalPrompts.TASK_EDIT_VERSION,
+                        "grep -q '\\\\\"2.0.0\\\\\"' config.txt || grep -q 'v = \"2.0.0\"' config.txt", EvalDefaults.DEF_CASE_MAX_TURNS),
                 new TestCase("test_002_write", "读码写说明",
                         "echo 'func main(){}' > m.go",
-                        "创建 NOTES.md 内容包含 TODO",
-                        "test -f NOTES.md && grep -q TODO NOTES.md", 8));
+                        EvalPrompts.TASK_WRITE_NOTES,
+                        "test -f NOTES.md && grep -q TODO NOTES.md", EvalDefaults.DEF_CASE_MAX_TURNS));
     }
 
     /**

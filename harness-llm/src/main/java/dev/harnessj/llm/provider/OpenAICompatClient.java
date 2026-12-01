@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.harnessj.common.LlmDefaults;
+import dev.harnessj.common.prompts.LlmTexts;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.llm.HistoryFlattener;
 import dev.harnessj.llm.LlmClient;
@@ -49,7 +51,8 @@ public final class OpenAICompatClient implements LlmClient {
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.apiKey = apiKey;
         this.extraHeaders = extraHeaders;
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
+        this.http = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(LlmDefaults.DEF_HTTP_CONNECT_TIMEOUT_SEC)).build();
     }
 
     private static Duration retryAfter(HttpResponse<?> resp) {
@@ -72,7 +75,7 @@ public final class OpenAICompatClient implements LlmClient {
         if (s.isEmpty()) {
             var st = m.parts().isEmpty() ? null : m.parts().get(0);
             s = st instanceof Part.ToolCallPart tc && tc.state() instanceof Part.ToolState.Failed f
-                    ? "ERROR:" + f.error() : "(empty)";
+                    ? LlmTexts.ERROR_PREFIX + f.error() : LlmTexts.EMPTY_OBSERVATION;
         }
         return s;
     }
@@ -104,20 +107,20 @@ public final class OpenAICompatClient implements LlmClient {
         } catch (LlmException e) {
             throw e;
         } catch (java.net.http.HttpTimeoutException e) {
-            throw new LlmException.ServerErrorException(408, "header timeout: " + e.getMessage());
+            throw new LlmException.ServerErrorException(LlmDefaults.DEF_PSEUDO_STATUS_TIMEOUT, "header timeout: " + e.getMessage());
         } catch (Exception e) {
             if (ctx.isCancelled()) throw new LlmException.AbortedError(ctx.cancelReason());
             String m = String.valueOf(e.getMessage());
             if (m.contains("connection reset") || m.contains("ECONNRESET"))
-                throw new LlmException.ServerErrorException(599, "connection reset");
+                throw new LlmException.ServerErrorException(LlmDefaults.DEF_PSEUDO_STATUS_RESET, "connection reset");
             throw new LlmException(m);
         }
     }
 
     private HttpResponse<java.io.InputStream> send(Ctx ctx, Request req) throws Exception {
         ObjectNode body = buildBody(req);
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + "/chat/completions"))
-                .timeout(Duration.ofMinutes(10))
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + LlmDefaults.DEF_OPENAI_CHAT_COMPLETIONS))
+                .timeout(Duration.ofMinutes(LlmDefaults.DEF_HTTP_REQUEST_TIMEOUT_MIN))
                 .header("Content-Type", "application/json")
                 .header("Accept", "text/event-stream")
                 .header("Authorization", "Bearer " + apiKey)
@@ -162,7 +165,7 @@ public final class OpenAICompatClient implements LlmClient {
                         ObjectNode tn = tca.addObject();
                         tn.put("id", tc.callId()).put("type", "function");
                         tn.putObject("function").put("name", tc.name())
-                                .put("arguments", tc.arguments() == null ? "{}" : tc.arguments());
+                                .put("arguments", tc.arguments() == null ? LlmTexts.EMPTY_ARGS : tc.arguments());
                     }
                 }
             } else { // 普通 user（含 synthetic reminder/continue）
@@ -265,8 +268,8 @@ public final class OpenAICompatClient implements LlmClient {
         if (errored) throw ErrorClassifier.classify(0, null, errBody.toString());
         if (textOpen) handler.onEvent(new LlmEvent.TextEnd());
         for (String[] acc : callAcc.values()) {
-            handler.onEvent(new LlmEvent.ToolCallReady(acc[0].isEmpty() ? "call_" + System.nanoTime() : acc[0], acc[1],
-                    acc[2].isEmpty() ? "{}" : acc[2]));
+            handler.onEvent(new LlmEvent.ToolCallReady(acc[0].isEmpty() ? LlmDefaults.DEF_CALL_ID_PREFIX_OPENAI + System.nanoTime() : acc[0], acc[1],
+                    acc[2].isEmpty() ? LlmTexts.EMPTY_ARGS : acc[2]));
         }
         if (usage == null) usage = Message.Usage.ZERO;
         String reason = mapFinish(finishReason, !callAcc.isEmpty());

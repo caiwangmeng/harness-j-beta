@@ -1,5 +1,6 @@
 package dev.harnessj.snapshot;
 
+import dev.harnessj.common.SnapshotDefaults;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,7 +26,7 @@ public final class ShadowGit implements SnapshotHook {
     public ShadowGit(Path workDir, Path dataDir) {
         this.workTree = workDir.toAbsolutePath();
         String hash = Integer.toHexString(workTree.toString().hashCode());
-        this.gitDir = dataDir.resolve("snapshot").resolve(hash);
+        this.gitDir = dataDir.resolve(SnapshotDefaults.DEF_SNAPSHOT_SUBDIR).resolve(hash);
     }
 
     @Override
@@ -38,7 +39,7 @@ public final class ShadowGit implements SnapshotHook {
             return false;
         }
         try {
-            run(3, "git", "--version");
+            run(SnapshotDefaults.DEF_GIT_PROBE_TIMEOUT_SEC, "git", "--version");
             return Files.isDirectory(workTree);
         } catch (Exception e) {
             disabled = true;
@@ -51,11 +52,11 @@ public final class ShadowGit implements SnapshotHook {
         if (!available()) return null;
         try {
             ensureInit();
-            run(20, "git", "add", "-A", "--ignore-errors", "--");
-            String tree = run(15, "git", "write-tree").trim();
+            run(SnapshotDefaults.DEF_GIT_ADD_TIMEOUT_SEC, "git", "add", "-A", "--ignore-errors", "--");
+            String tree = run(SnapshotDefaults.DEF_GIT_WRITE_TREE_TIMEOUT_SEC, "git", "write-tree").trim();
             String commit = head == null
-                    ? run(60, "git", "commit-tree", tree, "-m", "snap").trim()
-                    : run(60, "git", "commit-tree", tree, "-p", head, "-m", "snap").trim();
+                    ? run(SnapshotDefaults.DEF_GIT_COMMIT_TREE_TIMEOUT_SEC, "git", "commit-tree", tree, "-m", SnapshotDefaults.DEF_SNAP_COMMIT_MSG).trim()
+                    : run(SnapshotDefaults.DEF_GIT_COMMIT_TREE_TIMEOUT_SEC, "git", "commit-tree", tree, "-p", head, "-m", SnapshotDefaults.DEF_SNAP_COMMIT_MSG).trim();
             head = commit;
             return commit;
         } catch (Exception e) {
@@ -89,7 +90,7 @@ public final class ShadowGit implements SnapshotHook {
         pb.redirectErrorStream(true);
         Process p = pb.start();
         String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+        if (!p.waitFor(SnapshotDefaults.DEF_GIT_INIT_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)) {
             p.destroyForcibly();
             throw new IOException("git init timeout");
         }
@@ -103,7 +104,7 @@ public final class ShadowGit implements SnapshotHook {
     @Override
     public List<String[]> filesChanged(String fromCommit, String toCommit) {
         try {
-            String out = run(30, "git", "diff", "--name-status", fromCommit, toCommit, "--");
+            String out = run(SnapshotDefaults.DEF_GIT_DIFF_TIMEOUT_SEC, "git", "diff", "--name-status", fromCommit, toCommit, "--");
             List<String[]> res = new ArrayList<>();
             for (String line : out.split("\n")) {
                 if (line.isBlank()) continue;
@@ -125,7 +126,7 @@ public final class ShadowGit implements SnapshotHook {
                 if (ch[0].equals("A")) {
                     Files.deleteIfExists(p);              // 快照之后新增的 → 删
                 } else {
-                    run(30, "git", "checkout", toCommit, "--", gitRel(p)); // 修改/删除的 → 还原
+                    run(SnapshotDefaults.DEF_GIT_CHECKOUT_TIMEOUT_SEC, "git", "checkout", toCommit, "--", gitRel(p)); // 修改/删除的 → 还原
                 }
             }
             head = toCommit;
@@ -137,7 +138,7 @@ public final class ShadowGit implements SnapshotHook {
     @Override
     public String contentAt(String commit, Path file) {
         try {
-            return run(15, "git", "show", commit + ":" + gitRel(file));
+            return run(SnapshotDefaults.DEF_GIT_SHOW_TIMEOUT_SEC, "git", "show", commit + ":" + gitRel(file));
         } catch (Exception e) {
             return null;
         }
@@ -147,7 +148,7 @@ public final class ShadowGit implements SnapshotHook {
         return workTree.relativize(abs).toString();
     }
 
-    private String run(int timeoutSec, String... cmd) throws IOException, InterruptedException {
+    private String run(long timeoutSec, String... cmd) throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.environment().put("GIT_DIR", gitDir.toString());
         pb.environment().put("GIT_WORK_TREE", workTree.toString());

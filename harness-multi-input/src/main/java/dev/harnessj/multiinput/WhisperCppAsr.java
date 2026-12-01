@@ -1,5 +1,7 @@
 package dev.harnessj.multiinput;
 
+import dev.harnessj.common.AsrDefaults;
+import dev.harnessj.common.prompts.AsrPrompts;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -18,7 +20,7 @@ import java.util.regex.Pattern;
  */
 public final class WhisperCppAsr implements AsrEngine {
 
-    public static final String DEFAULT_PROMPT = "以下是简体中文的普通话录音转写。";
+    public static final String DEFAULT_PROMPT = AsrPrompts.WHISPER_DEFAULT_PROMPT;
     private static final Pattern TS = Pattern.compile("^\\s*\\[\\d\\d:\\d\\d:\\d\\d\\.\\d{3}\\s*-->.*]\\s*");
     private static final List<String> BIN_CANDIDATES = List.of("whisper-cli", "whisper-cpp", "main");
     private static final List<String> MODEL_CANDIDATES = List.of(
@@ -79,7 +81,7 @@ public final class WhisperCppAsr implements AsrEngine {
 
     @Override
     public String name() {
-        return "whisper-cpp";
+        return AsrDefaults.DEF_NAME_WHISPER;
     }
 
     @Override
@@ -114,7 +116,7 @@ public final class WhisperCppAsr implements AsrEngine {
         byte[] wav = Audio.toWav16kMono(audio);
         Path f = Audio.tempWav(wav);
         try {
-            byte[] out = Audio.run(command(f, langHint), null, 300);
+            byte[] out = Audio.run(command(f, langHint), null, AsrDefaults.DEF_WHISPER_RUN_TIMEOUT_SEC);
             if (out == null) throw new AsrException("whisper 执行失败或超时（" + o.bin() + "）");
             return clean(new String(out));
         } finally {

@@ -1,5 +1,7 @@
 package dev.harnessj.tool.mcp;
 
+import dev.harnessj.common.ToolDefaults;
+import dev.harnessj.common.prompts.LlmTexts;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -35,9 +37,9 @@ public final class McpClient implements AutoCloseable {
         out = proc.getOutputStream();
         in = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
         ObjectNode params = M.createObjectNode();
-        params.put("protocolVersion", "2024-11-05");
+        params.put("protocolVersion", ToolDefaults.DEF_MCP_PROTOCOL_VERSION);
         params.set("capabilities", M.createObjectNode());
-        params.set("clientInfo", M.createObjectNode().put("name", "harness-j").put("version", "0.1"));
+        params.set("clientInfo", M.createObjectNode().put("name", ToolDefaults.DEF_MCP_CLIENT_NAME).put("version", ToolDefaults.DEF_MCP_CLIENT_VERSION));
         rpc("initialize", params);
         notify("notifications/initialized", M.createObjectNode());
     }
@@ -68,10 +70,10 @@ public final class McpClient implements AutoCloseable {
         StringBuilder sb = new StringBuilder();
         for (JsonNode c : r.path("content")) {
             if ("text".equals(c.path("type").asText())) sb.append(c.path("text").asText());
-            else if ("image".equals(c.path("type").asText())) sb.append("[image omitted]");
+            else if ("image".equals(c.path("type").asText())) sb.append(LlmTexts.IMAGE_OMITTED);
         }
-        if (r.path("isError").asBoolean(false)) return "ERROR: " + sb;
-        return sb.isEmpty() ? "(mcp 无文本输出)" : sb.toString();
+        if (r.path("isError").asBoolean(false)) return LlmTexts.ERROR_PREFIX + " " + sb;
+        return sb.isEmpty() ? LlmTexts.MCP_NO_TEXT : sb.toString();
     }
 
     private JsonNode rpc(String method, JsonNode params) throws Exception {
@@ -84,11 +86,11 @@ public final class McpClient implements AutoCloseable {
             if (line.isBlank()) continue;
             JsonNode n = M.readTree(line);
             if (n.has("id") && n.get("id").asInt() == rid) {
-                if (n.has("error")) throw new IllegalStateException("mcp error: " + n.get("error"));
+                if (n.has("error")) throw new IllegalStateException(LlmTexts.MCP_ERROR_PREFIX + n.get("error"));
                 return n.path("result");
             }
         }
-        throw new IllegalStateException("mcp: stream ended");
+        throw new IllegalStateException(LlmTexts.MCP_STREAM_END);
     }
 
     private void notify(String method, JsonNode params) throws Exception {
@@ -105,7 +107,7 @@ public final class McpClient implements AutoCloseable {
         try {
             proc.descendants().forEach(ProcessHandle::destroyForcibly);
             proc.destroy();
-            if (!proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly();
+            if (!proc.waitFor(ToolDefaults.DEF_MCP_CLOSE_GRACE_SEC, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly();
         } catch (Exception ignore) {
         }
     }

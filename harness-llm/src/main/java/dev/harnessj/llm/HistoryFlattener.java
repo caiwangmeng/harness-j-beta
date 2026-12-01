@@ -1,5 +1,6 @@
 package dev.harnessj.llm;
 
+import dev.harnessj.common.prompts.LlmTexts;
 import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
@@ -18,8 +19,8 @@ import java.util.*;
  */
 public final class HistoryFlattener {
 
-    public static final String INTERRUPTED = "[Tool execution was interrupted]";
-    public static final String PRUNED = "[Old tool result content cleared]";
+    public static final String INTERRUPTED = LlmTexts.INTERRUPTED;
+    public static final String PRUNED = LlmTexts.PRUNED;
 
     private HistoryFlattener() {
     }
@@ -60,7 +61,7 @@ public final class HistoryFlattener {
                         parts.add(tc);
                     } else {
                         parts.add(tc.withState(new Part.ToolState.Failed(System.currentTimeMillis(), INTERRUPTED, true)));
-                        synth.add(Message.observation(Ids.next(), tc.callId(), "ERROR:" + INTERRUPTED));
+                        synth.add(Message.observation(Ids.next(), tc.callId(), LlmTexts.ERROR_PREFIX + INTERRUPTED));
                     }
                 } else {
                     parts.add(p);

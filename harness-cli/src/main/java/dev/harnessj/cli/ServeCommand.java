@@ -1,5 +1,6 @@
 package dev.harnessj.cli;
 
+import dev.harnessj.common.CliDefaults;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -72,24 +73,24 @@ public final class ServeCommand {
     }
 
     public static void main(String[] args) throws Exception {
-        int port = args.length > 0 ? Integer.parseInt(args[0]) : 48080;
-        String web = args.length > 1 ? args[1] : System.getenv("HARNESS_WEB_DIR");
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : CliDefaults.DEF_SERVE_PORT;
+        String web = args.length > 1 ? args[1] : System.getenv(CliDefaults.DEF_WEB_DIR_ENV);
         new ServeCommand(port, web).start();
     }
 
     private static Path resolveWebDir(String arg) {
         if (arg != null && !arg.isBlank()) return Path.of(arg);
         Path guess = Path.of(System.getProperty("user.dir"))
-                .resolveSibling("harness-front/harness-h5").normalize();
+                .resolveSibling(CliDefaults.DEF_WEB_DIR_SIBLING).normalize();
         if (Files.isDirectory(guess)) return guess;
-        return Path.of("/Users/apple/soft/ai/harness-front/harness-h5");
+        return Path.of(CliDefaults.DEF_FALLBACK_WEB_DIR);
     }
 
     /**
      * 子智能体会话（sub-*）是内部上下文，不在控制台列表里露出。
      */
     private static boolean isUserSession(Session s) {
-        return s.id() != null && !s.id().startsWith("sub-");
+        return s.id() != null && !s.id().startsWith(CliDefaults.DEF_SUB_SESSION_PREFIX);
     }
 
     private static String suffix(Path f) {
@@ -157,8 +158,8 @@ public final class ServeCommand {
     private String defaultSession() {
         return app.store().listSessions().stream().filter(ServeCommand::isUserSession).findFirst()
                 .map(Session::id).orElseGet(() -> {
-                    String id = "web-" + System.currentTimeMillis();
-                    app.store().create(id, System.getProperty("user.dir"), "mock-model");
+                    String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
+                    app.store().create(id, System.getProperty("user.dir"), CliDefaults.DEF_MOCK_MODEL);
                     return id;
                 });
     }
@@ -172,10 +173,10 @@ public final class ServeCommand {
         server.createContext("/api/sessions", ex -> {
             if ("POST".equals(ex.getRequestMethod())) {
                 JsonNode b = body(ex);
-                String id = "web-" + System.currentTimeMillis();
+                String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
                 app.store().create(id, System.getProperty("user.dir"),
                         app.store().listSessions().stream().filter(ServeCommand::isUserSession)
-                                .findFirst().map(Session::model).orElse("mock-model"));
+                                .findFirst().map(Session::model).orElse(CliDefaults.DEF_MOCK_MODEL));
                 json(ex, 200, "{\"id\":\"" + id + "\"}");
                 return;
             }
@@ -288,7 +289,7 @@ public final class ServeCommand {
 
         server.createContext("/api/approve", ex -> {
             JsonNode b = body(ex);
-            ApprovalManager.Reply r = switch (b.path("decision").asText("reject")) {
+            ApprovalManager.Reply r = switch (b.path("decision").asText(CliDefaults.DEF_APPROVE_DECISION)) {
                 case "once" -> ApprovalManager.Reply.APPROVE_ONCE;
                 case "always" -> ApprovalManager.Reply.APPROVE_ALWAYS;
                 default -> ApprovalManager.Reply.REJECT;
@@ -318,23 +319,23 @@ public final class ServeCommand {
 
         server.createContext("/api/event", ex -> {
             String sid = query(ex, "session");
-            LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>(2000);
+            LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>(CliDefaults.DEF_SSE_QUEUE_SIZE);
             clients.put(queue, sid == null ? "" : sid);
             ex.getResponseHeaders().set("Content-Type", "text/event-stream");
             ex.getResponseHeaders().set("Cache-Control", "no-cache");
             ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
             ex.sendResponseHeaders(200, 0);
             try (OutputStream os = ex.getResponseBody()) {
-                os.write("data: {\"type\":\"Hello\"}\n\n".getBytes(StandardCharsets.UTF_8));
+                os.write(CliDefaults.DEF_SSE_HELLO.getBytes(StandardCharsets.UTF_8));
                 long lastBeat = System.currentTimeMillis();
-                while (System.currentTimeMillis() - lastBeat < 300_000) {
-                    String line = queue.poll(10, TimeUnit.SECONDS);
+                while (System.currentTimeMillis() - lastBeat < CliDefaults.DEF_SSE_IDLE_TIMEOUT_MS) {
+                    String line = queue.poll(CliDefaults.DEF_SSE_POLL_SEC, TimeUnit.SECONDS);
                     if (line != null) {
                         os.write(("data: " + line + "\n\n").getBytes(StandardCharsets.UTF_8));
                         os.flush();
                         lastBeat = System.currentTimeMillis();
                     } else {
-                        os.write(": beat\n\n".getBytes(StandardCharsets.UTF_8));
+                        os.write(CliDefaults.DEF_SSE_BEAT.getBytes(StandardCharsets.UTF_8));
                         os.flush();
                         lastBeat = System.currentTimeMillis();
                     }

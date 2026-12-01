@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import dev.harnessj.common.LlmDefaults;
+import dev.harnessj.common.prompts.LlmTexts;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.llm.HistoryFlattener;
 import dev.harnessj.llm.LlmClient;
@@ -32,8 +34,8 @@ public final class AnthropicClient implements LlmClient {
     /**
      * Anthropic 单请求最多 4 个 cache_control 断点：3 个给 system 段，1 个留给 tools 末项。
      */
-    private static final int SYSTEM_CACHE_POINTS = 3;
-    private static final int MAX_CACHE_POINTS = 4;
+    private static final int SYSTEM_CACHE_POINTS = LlmDefaults.DEF_SYSTEM_CACHE_POINTS;
+    private static final int MAX_CACHE_POINTS = LlmDefaults.DEF_MAX_CACHE_POINTS;
 
     private static final ObjectMapper M = new ObjectMapper();
 
@@ -53,7 +55,8 @@ public final class AnthropicClient implements LlmClient {
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.apiKey = apiKey;
         this.promptCache = promptCache;
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
+        this.http = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(LlmDefaults.DEF_HTTP_CONNECT_TIMEOUT_SEC)).build();
     }
 
     /**
@@ -91,7 +94,7 @@ public final class AnthropicClient implements LlmClient {
                 } else if (m.isObservation()) {
                     ObjectNode tr = M.createObjectNode();
                     tr.put("type", "tool_result").put("tool_use_id", m.toolCallId())
-                            .put("content", m.text().isEmpty() ? "(empty)" : m.text());
+                            .put("content", m.text().isEmpty() ? LlmTexts.EMPTY_OBSERVATION : m.text());
                     messages.addObject().put("role", "user").putArray("content").add(tr);
                 } else if (m.role() == Message.Role.ASSISTANT) {
                     ArrayNode blocks = messages.addObject().put("role", "assistant").putArray("content");
@@ -103,7 +106,7 @@ public final class AnthropicClient implements LlmClient {
                                     .set("input", M.readTree(tc.arguments()));
                         }
                     }
-                    if (blocks.isEmpty()) blocks.addObject().put("type", "text").put("text", "(no content)");
+                    if (blocks.isEmpty()) blocks.addObject().put("type", "text").put("text", LlmTexts.NO_CONTENT);
                 } else {
                     messages.addObject().put("role", "user").putArray("content").add(
                             M.createObjectNode().put("type", "text").put("text", m.text()));
@@ -126,11 +129,13 @@ public final class AnthropicClient implements LlmClient {
                 }
             }
 
-            HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create((baseUrl.endsWith("/v1") ? baseUrl : baseUrl + "/v1") + "/messages"))
-                    .timeout(Duration.ofMinutes(10))
+            HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(
+                            (baseUrl.endsWith(LlmDefaults.DEF_ANTHROPIC_PATH) ? baseUrl : baseUrl + LlmDefaults.DEF_ANTHROPIC_PATH)
+                                    + LlmDefaults.DEF_ANTHROPIC_MESSAGES))
+                    .timeout(Duration.ofMinutes(LlmDefaults.DEF_HTTP_REQUEST_TIMEOUT_MIN))
                     .header("Content-Type", "application/json")
                     .header("x-api-key", apiKey)
-                    .header("anthropic-version", "2023-06-01")
+                    .header("anthropic-version", LlmDefaults.DEF_ANTHROPIC_VERSION)
                     .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8));
             HttpResponse<java.io.InputStream> resp = http.send(rb.build(), HttpResponse.BodyHandlers.ofInputStream());
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
@@ -219,9 +224,9 @@ public final class AnthropicClient implements LlmClient {
                         int i = d.path("index").asInt(0);
                         if (blockType[i] == 1) {
                             StringBuilder acc = blockArgs.get(i);
-                            String args = acc == null || acc.isEmpty() ? "{}" : acc.toString();
+                            String args = acc == null || acc.isEmpty() ? LlmTexts.EMPTY_ARGS : acc.toString();
                             handler.onEvent(new LlmEvent.ToolCallReady(blockId[i].isEmpty()
-                                    ? "tu_" + System.nanoTime() : blockId[i], blockName[i], args));
+                                    ? LlmDefaults.DEF_CALL_ID_PREFIX_ANTHROPIC + System.nanoTime() : blockId[i], blockName[i], args));
                         } else if (blockType[i] == 0 && textOpen) {
                             handler.onEvent(new LlmEvent.TextEnd());
                             textOpen = false;

@@ -1,5 +1,7 @@
 package dev.harnessj.multiinput;
 
+import dev.harnessj.common.AsrDefaults;
+import dev.harnessj.common.prompts.AsrPrompts;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -34,32 +36,33 @@ public final class QwenAsr implements AsrEngine {
      * openai = /chat/completions + input_audio；dashscope = /services/aigc/multimodal-generation。
      */
     private final String style;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    private final HttpClient http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(AsrDefaults.DEF_ASR_CONNECT_TIMEOUT_SEC)).build();
 
     public QwenAsr(String baseUrl, String apiKey, String model) {
-        this(baseUrl, apiKey, model, "openai");
+        this(baseUrl, apiKey, model, AsrDefaults.DEF_ASR_STYLE);
     }
 
     public QwenAsr(String baseUrl, String apiKey, String model, String style) {
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.apiKey = apiKey;
-        this.model = model == null || model.isBlank() ? "qwen-audio-3.0-asr-flash" : model;
-        this.style = style == null || style.isBlank() ? "openai" : style.trim().toLowerCase();
+        this.model = model == null || model.isBlank() ? AsrDefaults.DEF_QWEN_ASR_MODEL : model;
+        this.style = style == null || style.isBlank() ? AsrDefaults.DEF_ASR_STYLE : style.trim().toLowerCase();
     }
 
     /**
      * 从主模型 base URL 推导 OpenAI 兼容端点（token-plan 网关两者同域）。
      */
     public static String deriveCompatibleBase(String from) {
-        if (from == null || from.isBlank()) return "https://dashscope.aliyuncs.com/compatible-mode/v1";
+        if (from == null || from.isBlank()) return AsrDefaults.DEF_DASHSCOPE_COMPAT_BASE;
         try {
             URI u = URI.create(from.trim());
             String scheme = u.getScheme() == null ? "https" : u.getScheme();
             return scheme + "://" + u.getHost()
                     + (u.getPort() > 0 && u.getPort() != 443 && u.getPort() != 80 ? ":" + u.getPort() : "")
-                    + "/compatible-mode/v1";
+                    + AsrDefaults.DEF_COMPAT_SUFFIX;
         } catch (Exception bad) {
-            return "https://dashscope.aliyuncs.com/compatible-mode/v1";
+            return AsrDefaults.DEF_DASHSCOPE_COMPAT_BASE;
         }
     }
 
@@ -99,7 +102,7 @@ public final class QwenAsr implements AsrEngine {
         ObjectNode sys = msgs.addObject();
         sys.put("role", "system");
         sys.putArray("content").addObject().put("text",
-                "你是语音转写器。只输出听到的原文，不要解释、不要标点推测、不要翻译。");
+                AsrPrompts.QWEN_ASR_SYSTEM);
         root.putObject("parameters").put("asr_options", lang == null || lang.isBlank() ? "auto" : lang);
         return root.toString();
     }
@@ -134,22 +137,23 @@ public final class QwenAsr implements AsrEngine {
     private static String brief(String s) {
         if (s == null) return "";
         String t = s.replaceAll("\\s+", " ").trim();
-        return t.length() <= 300 ? t : t.substring(0, 300) + "…";
+        int max = AsrDefaults.DEF_ASR_BRIEF_CHARS;
+        return t.length() <= max ? t : t.substring(0, max) + "…";
     }
 
     /**
      * dashscope 原生路径挂在 /api/v1 下，与 compatible-mode 不同根。
      */
     private String endpoint() {
-        if (!"dashscope".equals(style)) return baseUrl + "/chat/completions";
+        if (!"dashscope".equals(style)) return baseUrl + AsrDefaults.DEF_CHAT_COMPLETIONS_PATH;
         int i = baseUrl.indexOf("/compatible-mode");
         String root = i > 0 ? baseUrl.substring(0, i) : baseUrl;
-        return root + "/api/v1/services/aigc/multimodal-generation/generation";
+        return root + AsrDefaults.DEF_DASHSCOPE_NATIVE_PATH;
     }
 
     @Override
     public String name() {
-        return "qwen-asr";
+        return AsrDefaults.DEF_NAME_QWEN;
     }
 
     @Override
@@ -166,11 +170,11 @@ public final class QwenAsr implements AsrEngine {
         if (audio.length > Audio.MAX_BYTES) throw new AsrException("音频过大: " + audio.length + " 字节");
         byte[] wav = Audio.toWav16kMono(audio);
         double sec = Audio.seconds(wav);
-        if (sec > 120) throw new AsrException("单段录音请控制在 120 秒内（当前约 " + (int) sec + " 秒）");
+        if (sec > AsrDefaults.DEF_ASR_MAX_SECONDS) throw new AsrException("单段录音请控制在 " + AsrDefaults.DEF_ASR_MAX_SECONDS + " 秒内（当前约 " + (int) sec + " 秒）");
         String body = "dashscope".equals(style) ? buildDashBody(wav, lang, model) : buildBody(wav, lang, model);
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(endpoint()))
-                    .timeout(Duration.ofSeconds(60))
+                    .timeout(Duration.ofSeconds(AsrDefaults.DEF_ASR_REQUEST_TIMEOUT_SEC))
                     .header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + apiKey)
                     .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))

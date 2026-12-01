@@ -1,5 +1,7 @@
 package dev.harnessj.tool.mcp;
 
+import dev.harnessj.common.ToolDefaults;
+import dev.harnessj.common.prompts.LlmTexts;
 import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.tool.BaseTool;
 import dev.harnessj.tool.ToolOutput;
@@ -18,6 +20,7 @@ import java.util.Map;
  */
 public final class McpLoader {
 
+    private static final String MCP_DESC_PREFIX = " 提供: ";
     private static final List<McpClient> CLIENTS = new ArrayList<>();
 
     private McpLoader() {
@@ -27,7 +30,7 @@ public final class McpLoader {
      * 配置：{workDir}/.harness/mcp.json → {"servers":{"name":{"command":"npx","args":[...]}}}。无文件即空集，注册数返回。
      */
     public static synchronized int loadInto(ToolRegistry registry, Path workDir) {
-        Path cfg = workDir.resolve(".harness/mcp.json");
+        Path cfg = workDir.resolve(ToolDefaults.DEF_MCP_CONFIG_PATH);
         if (!Files.isRegularFile(cfg)) return 0;
         int count = 0;
         try {
@@ -46,7 +49,7 @@ public final class McpLoader {
                     for (McpClient.ToolInfo ti : client.listTools()) {
                         registry.register(new McpTool(
                                 McpClient.sanitize(server) + "_" + McpClient.sanitize(ti.name()),
-                                ti.name(), server + " 提供: " + ti.description(), ti.inputSchemaJson(), client));
+                                ti.name(), server + MCP_DESC_PREFIX + ti.description(), ti.inputSchemaJson(), client));
                         count++;
                     }
                 } catch (Exception serverFail) {
@@ -97,8 +100,8 @@ public final class McpLoader {
 
         @Override
         public ToolOutput execute(Context ctx) throws Exception {
-            String out = client.callTool(mcpName, ctx.args() == null ? "{}" : ctx.args().toString());
-            return out.startsWith("ERROR:") ? ToolOutput.error(out) : ToolOutput.ok(out);
+            String out = client.callTool(mcpName, ctx.args() == null ? LlmTexts.EMPTY_ARGS : ctx.args().toString());
+            return out.startsWith(LlmTexts.ERROR_PREFIX) ? ToolOutput.error(out) : ToolOutput.ok(out);
         }
     }
 }

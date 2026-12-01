@@ -1,5 +1,6 @@
 package dev.harnessj.llm;
 
+import dev.harnessj.common.LlmDefaults;
 import dev.harnessj.ctx.Ctx;
 
 /**
@@ -32,7 +33,7 @@ public final class RetryingLlmClient implements LlmClient {
                     Thread.sleep(policy.delay(e, attempt).toMillis());
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    throw new LlmException.AbortedError("interrupted-during-backoff");
+                    throw new LlmException.AbortedError(LlmDefaults.DEF_INTERRUPTED_BACKOFF_REASON);
                 }
                 attempt++;
             }

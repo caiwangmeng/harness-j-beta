@@ -20,6 +20,7 @@
     </properties>
 
     <modules>
+        <module>harness-common</module>
         <module>harness-schema</module>
         <module>harness-ctx</module>
         <module>harness-event</module>
@@ -52,6 +53,11 @@
                 <version>2.17.2</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>dev.harnessj</groupId>
+                <artifactId>harness-common</artifactId>
+                <version>${project.version}</version>
             </dependency>
             <dependency>
                 <groupId>dev.harnessj</groupId>

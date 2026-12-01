@@ -1,5 +1,6 @@
 package dev.harnessj.cli;
 
+import dev.harnessj.common.CliDefaults;
 import dev.harnessj.engine.AgentEngine;
 import dev.harnessj.engine.EngineConfig;
 import dev.harnessj.event.EventBus;
@@ -38,7 +39,7 @@ public final class Assemble {
     public static App build(Options o) {
         EventBus bus = new EventBus();
         Path workDir = o.dir != null ? o.dir : Path.of(System.getProperty("user.dir"));
-        Path dataDir = workDir.resolve(".harness");
+        Path dataDir = workDir.resolve(CliDefaults.DEF_DATA_DIR);
         try {
             Files.createDirectories(dataDir);
         } catch (Exception ignore) {
@@ -47,7 +48,7 @@ public final class Assemble {
         // 2. Session（记忆容器）：SQLite 持久化优先，--mem 用内存。
         SessionStore store = o.memoryOnly
                 ? new InMemorySessionStore()
-                : new SqliteSessionStore(dataDir.resolve("harness.db"));
+                : new SqliteSessionStore(dataDir.resolve(CliDefaults.DEF_DB_FILE));
 
         // 1. Provider（大脑）→ Retrying → CostTracker。
         String[] pa = resolveProvider(o);
@@ -75,7 +76,7 @@ public final class Assemble {
             }
         }));
         QuestionManager questions = new QuestionManager(bus);
-        registry.register(new QuestionTool((id, sid, qs) -> questions.ask(dev.harnessj.ctx.Ctx.background(), id, sid, qs, 120_000)));
+        registry.register(new QuestionTool((id, sid, qs) -> questions.ask(dev.harnessj.ctx.Ctx.background(), id, sid, qs, CliDefaults.DEF_QUESTION_TIMEOUT_MS)));
         registry.register(new ReadSkillTool());
         registry.register(new WebFetchTool());   // P0：网页抓取收口（替代 bash curl 试探）
         TaskTool taskTool = new TaskTool();
@@ -95,7 +96,7 @@ public final class Assemble {
         SnapshotHook snapshots = (o.noSnapshot || homeDir) ? SnapshotHook.noop() : new ShadowGit(workDir, dataDir);
 
         EngineConfig cfg = new EngineConfig(o.model, ModelLimits.of(o.model), workDir,
-                o.thinking, o.plan, o.turns, 120_000L, false);
+                o.thinking, o.plan, o.turns, CliDefaults.DEF_RUN_TIMEOUT_MS, false);
         dev.harnessj.context.SummaryCompactor.CompactionService compaction =
                 new dev.harnessj.context.SummaryCompactor.Llm(llm, store, cfg.limit(), o.model);
 
@@ -127,8 +128,8 @@ public final class Assemble {
      */
     private static String[] resolveProvider(Options o) {
         String p = o.provider;
-        if ("auto".equals(p) && env("HARNESS_PROVIDER") != null) p = env("HARNESS_PROVIDER");
-        if ("auto".equals(p)) {
+        if (CliDefaults.DEF_PROVIDER.equals(p) && env("HARNESS_PROVIDER") != null) p = env("HARNESS_PROVIDER");
+        if (CliDefaults.DEF_PROVIDER.equals(p)) {
             if (env("HARNESS_API_KEY") != null || env("OPENAI_API_KEY") != null || env("ZHIPU_API_KEY") != null
                     || env("DEEPSEEK_API_KEY") != null) {
                 p = "openai";
@@ -145,19 +146,19 @@ public final class Assemble {
             if (env("HARNESS_MODEL") != null) o.model = env("HARNESS_MODEL");
             return new String[]{"mock", "n/a", "n/a"};
         }
-        String base = "anthropic".equals(p) ? "https://api.anthropic.com" : "https://api.openai.com/v1";
+        String base = "anthropic".equals(p) ? CliDefaults.DEF_BASE_URL_ANTHROPIC : CliDefaults.DEF_BASE_URL_OPENAI;
         String key = switch (p) {
             case "anthropic" -> first(env("HARNESS_API_KEY"), env("ANTHROPIC_API_KEY"));
             default ->
                     first(env("HARNESS_API_KEY"), env("OPENAI_API_KEY"), env("ZHIPU_API_KEY"), env("DEEPSEEK_API_KEY"));
         };
-        if ("https://api.openai.com/v1".equals(base) && env("ZHIPU_API_KEY") != null) {
-            base = "https://open.bigmodel.cn/api/paas/v4"; // 智谱 OpenAI 兼容端点
+        if (CliDefaults.DEF_BASE_URL_OPENAI.equals(base) && env("ZHIPU_API_KEY") != null) {
+            base = CliDefaults.DEF_BASE_URL_ZHIPU; // 智谱 OpenAI 兼容端点
         }
         if (env("HARNESS_BASE_URL") != null) base = env("HARNESS_BASE_URL");
         if (o.baseUrl != null) base = o.baseUrl;
         String model = first(o.modelSet ? o.model : null, env("HARNESS_MODEL"),
-                "anthropic".equals(p) ? "claude-sonnet-4-5" : "glm-4-plus");
+                "anthropic".equals(p) ? CliDefaults.DEF_MODEL_ANTHROPIC : CliDefaults.DEF_MODEL_OPENAI_COMPAT);
         if (model != null) o.model = model;
         if (key == null)
             throw new IllegalStateException("provider=" + p + " 但无 API key（HARNESS_API_KEY/OPENAI_API_KEY/ZHIPU_API_KEY/ANTHROPIC_API_KEY）");
@@ -246,11 +247,11 @@ public final class Assemble {
         try {
             byte[] d = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(workDir.toRealPath().toString().getBytes());
-            StringBuilder sb = new StringBuilder("cli-");
-            for (int i = 0; i < 6; i++) sb.append(String.format("%02x", d[i]));
+            StringBuilder sb = new StringBuilder(CliDefaults.DEF_CLI_SESSION_PREFIX);
+            for (int i = 0; i < CliDefaults.DEF_CLI_SESSION_BYTES; i++) sb.append(String.format("%02x", d[i]));
             return sb.toString();
         } catch (Exception e) {
-            return "cli-" + Math.abs(workDir.toString().hashCode());
+            return CliDefaults.DEF_CLI_SESSION_PREFIX + Math.abs(workDir.toString().hashCode());
         }
     }
 
@@ -260,7 +261,7 @@ public final class Assemble {
     }
 
     public static class Options {
-        public String model = "mock-model";
+        public String model = CliDefaults.DEF_MOCK_MODEL;
         public boolean modelSet;
         public Path dir;
         public String session;
@@ -268,7 +269,7 @@ public final class Assemble {
         public boolean plan;
         public boolean yolo = true;
         public int turns = 0;
-        public String provider = "auto";       // auto|mock|openai|anthropic
+        public String provider = CliDefaults.DEF_PROVIDER;       // auto|mock|openai|anthropic
         public String baseUrl;
         public String apiKey;
         public boolean memoryOnly;              // --mem 用内存 store
@@ -282,11 +283,11 @@ public final class Assemble {
     static final class ModelLimits {
         static dev.harnessj.schema.ModelLimit of(String model) {
             String m = model == null ? "" : model.toLowerCase();
-            if (m.startsWith("claude")) return new dev.harnessj.schema.ModelLimit(200_000, 0, 8_192);
+            if (m.startsWith("claude")) return new dev.harnessj.schema.ModelLimit(CliDefaults.DEF_LIMIT_CLAUDE_CONTEXT, 0, CliDefaults.DEF_LIMIT_CLAUDE_OUTPUT);
             if (m.startsWith("gpt-4.1") || m.startsWith("o3"))
-                return new dev.harnessj.schema.ModelLimit(128_000, 0, 16_384);
-            if (m.startsWith("deepseek")) return new dev.harnessj.schema.ModelLimit(64_000, 0, 8_192);
-            return new dev.harnessj.schema.ModelLimit(128_000, 0, 8_192);
+                return new dev.harnessj.schema.ModelLimit(CliDefaults.DEF_LIMIT_GPT_CONTEXT, 0, CliDefaults.DEF_LIMIT_GPT_OUTPUT);
+            if (m.startsWith("deepseek")) return new dev.harnessj.schema.ModelLimit(CliDefaults.DEF_LIMIT_DEEPSEEK_CONTEXT, 0, CliDefaults.DEF_LIMIT_DEEPSEEK_OUTPUT);
+            return new dev.harnessj.schema.ModelLimit(CliDefaults.DEF_LIMIT_DEFAULT_CONTEXT, 0, CliDefaults.DEF_LIMIT_DEFAULT_OUTPUT);
         }
     }
 }

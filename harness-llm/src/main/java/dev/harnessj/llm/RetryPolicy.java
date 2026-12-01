@@ -1,5 +1,7 @@
 package dev.harnessj.llm;
 
+import dev.harnessj.common.LlmDefaults;
+
 import java.time.Duration;
 
 /**
@@ -14,7 +16,8 @@ import java.time.Duration;
 public record RetryPolicy(int maxAttempts, long baseDelayMs, long maxDelayMs) {
 
     public static RetryPolicy defaults() {
-        return new RetryPolicy(10, 500L, 30_000L);
+        return new RetryPolicy(LlmDefaults.DEF_RETRY_MAX_ATTEMPTS, LlmDefaults.DEF_RETRY_BASE_DELAY_MS,
+                LlmDefaults.DEF_RETRY_MAX_DELAY_MS);
     }
 
     public boolean retryable(LlmException e) {
@@ -35,7 +38,7 @@ public record RetryPolicy(int maxAttempts, long baseDelayMs, long maxDelayMs) {
         if (e instanceof LlmException.RateLimitedError rl && rl.retryAfter != null && !rl.retryAfter.isNegative()) {
             return rl.retryAfter;
         }
-        long ms = Math.min(maxDelayMs, baseDelayMs << Math.min(attempt, 16));
+        long ms = Math.min(maxDelayMs, baseDelayMs << Math.min(attempt, LlmDefaults.DEF_RETRY_BACKOFF_SHIFT_CAP));
         return Duration.ofMillis(ms);
     }
 

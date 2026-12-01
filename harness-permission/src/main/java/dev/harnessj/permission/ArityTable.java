@@ -1,5 +1,6 @@
 package dev.harnessj.permission;
 
+import dev.harnessj.common.PermissionDefaults;
 import java.util.List;
 import java.util.Map;
 
@@ -43,7 +44,7 @@ public final class ArityTable {
             String two = tok[0] + " " + tok[1];
             if (TWO_WORD.contains(two)) return two + " *";
         }
-        int n = ONE_WORD.getOrDefault(tok[0], 1);
+        int n = ONE_WORD.getOrDefault(tok[0], PermissionDefaults.DEF_ARITY_DEFAULT);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < Math.min(n, tok.length); i++) {
             if (i > 0) sb.append(' ');

@@ -1,5 +1,6 @@
 package dev.harnessj.engine;
 
+import dev.harnessj.common.EngineDefaults;
 import dev.harnessj.schema.ModelLimit;
 
 import java.nio.file.Path;
@@ -18,7 +19,8 @@ public record EngineConfig(
         boolean continueLoopOnDeny
 ) {
     public static EngineConfig defaults(Path workDir, String model) {
-        return new EngineConfig(model, new ModelLimit(200_000, 0, 8_192), workDir,
-                false, false, 0, 120_000L, false);
+        return new EngineConfig(model, new ModelLimit(EngineDefaults.DEF_CONTEXT_WINDOW, 0,
+                        EngineDefaults.DEF_MODEL_OUTPUT_LIMIT), workDir,
+                false, false, EngineDefaults.DEF_MAX_TURNS_UNLIMITED, EngineDefaults.DEF_APPROVAL_TIMEOUT_MS, false);
     }
 }

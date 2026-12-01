@@ -1,5 +1,6 @@
 package dev.harnessj.llm.provider;
 
+import dev.harnessj.common.LlmDefaults;
 import dev.harnessj.llm.LlmException;
 
 import java.time.Duration;
@@ -49,6 +50,7 @@ public final class ErrorClassifier {
 
     private static String truncate(String s) {
         s = s.replaceAll("\\s+", " ").trim();
-        return s.length() <= 400 ? s : s.substring(0, 400) + "…";
+        int max = LlmDefaults.DEF_ERROR_BODY_MAX_CHARS;
+        return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 }

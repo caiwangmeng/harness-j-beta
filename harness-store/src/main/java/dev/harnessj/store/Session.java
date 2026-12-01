@@ -1,5 +1,6 @@
 package dev.harnessj.store;
 
+import dev.harnessj.common.StoreDefaults;
 import java.time.Instant;
 
 /**
@@ -15,7 +16,7 @@ public record Session(String id, String workDir, String model, String title,
 
     public static Session create(String id, String workDir, String model) {
         Instant now = Instant.now();
-        return new Session(id, workDir, model, "new session", 0, 0d, 0, 0, 0, 0, now, now);
+        return new Session(id, workDir, model, StoreDefaults.DEF_SESSION_TITLE, 0, 0d, 0, 0, 0, 0, now, now);
     }
 
     /**

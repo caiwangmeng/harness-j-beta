@@ -2,6 +2,9 @@ package dev.harnessj.engine;
 
 import dev.harnessj.agent.Agent;
 import dev.harnessj.agent.AgentRunner;
+import dev.harnessj.common.EngineDefaults;
+import dev.harnessj.common.PermissionDefaults;
+import dev.harnessj.common.prompts.EnginePrompts;
 import dev.harnessj.context.*;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.ctx.Span;
@@ -112,7 +115,8 @@ public final class AgentEngine implements AgentRunner {
 
     private static String preview(String s) {
         if (s == null) return "";
-        return s.length() <= 150 ? s : s.substring(0, 150) + "…";
+        int max = EngineDefaults.DEF_PREVIEW_CHARS;
+        return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
     // ------------------------------------------------------------------
@@ -170,7 +174,7 @@ public final class AgentEngine implements AgentRunner {
     @Override
     public String runSubagent(Ctx ctx, Agent sub, String taskPrompt, Path workDir, String parentSessionId) {
         // 全新上下文、物理隔离；只读工具沙箱 + 受限轮数 + 关闭慢思考。[JC F-09]
-        String sid = "sub-" + Ids.next();
+        String sid = EngineDefaults.DEF_SUB_SESSION_PREFIX + Ids.next();
         store.create(sid, workDir.toString(), sub.model() != null ? sub.model() : config.model());
         EngineConfig subCfg = new EngineConfig(sub.model() != null ? sub.model() : config.model(), config.limit(), workDir,
                 sub.enableThinking(), sub.planMode(), sub.maxTurns(), config.approvalTimeoutMs(), false);
@@ -191,19 +195,19 @@ public final class AgentEngine implements AgentRunner {
                 return hist.get(i).text();
             }
         }
-        return "(子智能体无输出)";
+        return EnginePrompts.SUB_NO_OUTPUT;
     }
 
     private RunResult loop(Ctx ctx, String sessionId, Boolean thinkingOverride, RunState rs) {
         ReminderInjector reminders = new ReminderInjector();
         final boolean thinkOn = thinkingOverride != null ? thinkingOverride : config.enableThinking();
         int turn = 0;
-        String stopReason = "natural";
+        String stopReason = EngineDefaults.DEF_STOP_NATURAL;
         try {
             while (true) {
                 ctx.checkCancelled();
-                if (turn >= 5000) {
-                    stopReason = "safety_cap";
+                if (turn >= EngineDefaults.DEF_SAFETY_TURN_CAP) {
+                    stopReason = EngineDefaults.DEF_STOP_SAFETY_CAP;
                     break;
                 }
                 List<Message> history = buildHistory(sessionId);
@@ -221,7 +225,7 @@ public final class AgentEngine implements AgentRunner {
                 if (lastAssistant != null && !lastAssistant.hasUnresolvedTools()
                         && (lastUser == null || lastAssistant.id().compareTo(lastUser.id()) > 0)
                         && isFinishedText(lastAssistant)) {
-                    stopReason = "natural";
+                    stopReason = EngineDefaults.DEF_STOP_NATURAL;
                     break;
                 }
 
@@ -255,24 +259,24 @@ public final class AgentEngine implements AgentRunner {
                 if (ts != null) ts.end();
 
                 if (rs.blocked) {
-                    stopReason = "blocked";
+                    stopReason = EngineDefaults.DEF_STOP_BLOCKED;
                     break;
                 }
                 if (!hadCalls) {
                     // 不立即 break：回到循环顶部重新判定。若用户在本次运行期间注入了新消息
                     // （lastUser 新于 lastAssistant），三重退出条件不满足 → 自然进入下一轮响应之，
                     // 实现运行中转向（steering）。无新消息则正常退出。[OC prompt.ts 每轮重载的红利]
-                    stopReason = lastStep ? "max_turns" : "natural";
+                    stopReason = lastStep ? EngineDefaults.DEF_STOP_MAX_TURNS : EngineDefaults.DEF_STOP_NATURAL;
                     continue;
                 }
             }
         } catch (Ctx.CancelledException e) {
-            stopReason = "cancelled:" + e.getMessage();
+            stopReason = EngineDefaults.DEF_STOP_CANCELLED_PREFIX + e.getMessage();
         } catch (LlmException e) {
-            stopReason = "llm_error:" + e.getMessage();
+            stopReason = EngineDefaults.DEF_STOP_LLM_ERROR_PREFIX + e.getMessage();
             bus.publish(new Events.ErrorOccurred(sessionId, "loop", e.getMessage()));
         } catch (Exception e) {
-            stopReason = "error:" + e;
+            stopReason = EngineDefaults.DEF_STOP_ERROR_PREFIX + e;
             bus.publish(new Events.ErrorOccurred(sessionId, "loop", String.valueOf(e)));
         }
         // 循环退出后 prune（机械剪枝轨，免费常态化）。[OC prompt.ts:1337]
@@ -434,10 +438,10 @@ public final class AgentEngine implements AgentRunner {
             int n = rs.doom.merge(fp, 1, Integer::sum);
             if (n >= ReminderInjector.THRESHOLD) {
                 Rule.Decision dd = approvals.request(ctx, c.callId + "-doom", sessionId, "doom_loop",
-                        c.name, "同一调用已连续尝试 " + n + " 次，是否继续？", config.approvalTimeoutMs());
+                        c.name, String.format(EnginePrompts.DOOM_LOOP_ASK, n), config.approvalTimeoutMs());
                 if (!dd.allowed()) {
                     rs.blocked = !config.continueLoopOnDeny();
-                    return ToolOutput.error("操作被 doom_loop 拦截 (ERR_DOOM_LOOP): 已 " + n + " 次相同调用被叫停，请改变策略而非重试。");
+                    return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_BLOCKED, n));
                 }
             }
             // ② 权限决策：bash 走拆链 + arity；其余按工具键。工具内部可再细粒度 ask。
@@ -447,14 +451,14 @@ public final class AgentEngine implements AgentRunner {
                 Rule.Decision d = permission.decideCommand(cmd);
                 if (d.action() == Rule.Action.DENY) {
                     rs.blocked = !config.continueLoopOnDeny();
-                    return ToolOutput.error("命令被权限策略拒绝: " + d.reason());
+                    return ToolOutput.error(EnginePrompts.PERM_DENIED_PREFIX + d.reason());
                 }
                 if (d.action() == Rule.Action.ASK) {
                     Rule.Decision r = approvals.request(ctx, c.callId, sessionId, "bash", cmd, d.reason(),
                             config.approvalTimeoutMs());
                     if (!r.allowed()) {
                         rs.blocked = !config.continueLoopOnDeny();
-                        return ToolOutput.error("人工拒绝该命令: " + r.reason());
+                        return ToolOutput.error(EnginePrompts.HUMAN_REJECTED_PREFIX + r.reason());
                     }
                 }
             }
@@ -530,7 +534,7 @@ public final class AgentEngine implements AgentRunner {
 
     private ToolRegistry subRegistry() {
         // 子智能体只读沙箱：read + bash（task/todowrite 由权限继承默认 deny 挡在可见集外）。[JC F-09]
-        ToolRegistry r = new ToolRegistry(new dev.harnessj.tool.Truncate(config.workDir().resolve(".harness")));
+        ToolRegistry r = new ToolRegistry(new dev.harnessj.tool.Truncate(config.workDir().resolve(EngineDefaults.DEF_DATA_DIR)));
         r.register(new dev.harnessj.tool.builtin.ReadTool());
         r.register(new dev.harnessj.tool.builtin.BashTool());
         r.register(new dev.harnessj.tool.builtin.WebFetchTool());   // 探路者最常需要抓文档
@@ -542,11 +546,10 @@ public final class AgentEngine implements AgentRunner {
      */
     private PermissionEngine derivePermission() {
         PermissionEngine parent = permission;
-        RuleSet deny = new RuleSet()
-                .add(new Rule("task", "*", Rule.Action.DENY))
-                .add(new Rule("todowrite", "*", Rule.Action.DENY))
-                .add(new Rule("write_file", "*", Rule.Action.DENY))
-                .add(new Rule("edit_file", "*", Rule.Action.DENY));
+        RuleSet deny = new RuleSet();
+        for (String t : PermissionDefaults.DEF_SUBAGENT_DENY_TOOLS) {
+            deny.add(new Rule(t, PermissionDefaults.DEF_WILDCARD, Rule.Action.DENY));
+        }
         DefaultPermissionEngine derived = new DefaultPermissionEngine(RuleSet.yolo(), null, null);
         return new PermissionEngine() {
             @Override
@@ -600,7 +603,7 @@ public final class AgentEngine implements AgentRunner {
                 Agent sub = Agent.subagent(config.model());
                 String report = runSubagent(ctx, sub, st.prompt(), config.workDir(), sessionId);
                 store.appendMessage(sessionId, Message.user(Ids.next(),
-                        "<task id=\"" + st.taskId() + "\" state=\"completed\">\n" + report + "\n</task>"));
+                        String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report)));
             }
             store.completeTask(sessionId, taskIdOf(t));
         }
@@ -615,7 +618,7 @@ public final class AgentEngine implements AgentRunner {
                 System.currentTimeMillis());
         store.appendMessage(sessionId, marker);
         if (c.auto()) {
-            store.appendMessage(sessionId, Message.user(Ids.next(), "（上下文已压缩）Continue if you have next steps."));
+            store.appendMessage(sessionId, Message.user(Ids.next(), EnginePrompts.COMPACT_CONTINUE));
         }
     }
 

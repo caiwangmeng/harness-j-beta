@@ -1,5 +1,7 @@
 package dev.harnessj.context;
 
+import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.common.EngineDefaults;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.ModelLimit;
 
@@ -17,11 +19,17 @@ public final class Overflow {
      * usable = limit>0 ? context - reserved : ...; reserved 默认 min(20k, maxOutput)。
      */
     public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens) {
-        int reserved = Math.min(20_000, maxOutputTokens);
+        // 预留输出token大小。这里有个隐性含义：这个一般也是给模型提取摘要用的，所以不用太大，除非输出大文本场景。
+        int reserved = Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOutputTokens);
+
+        // 溢出阈值 = 上下文长度 - 预留输出token
         int usable = limit != null && limit.context() > 0
                 ? limit.context() - reserved
                 : Integer.MAX_VALUE;
+
+        // 已使用量
         int count = usage != null ? usage.total() : 0;
+
         return count >= usable;
     }
 
@@ -31,7 +39,7 @@ public final class Overflow {
     public static int estimateTokens(List<Message> msgs) {
         long chars = 0;
         for (Message m : msgs) chars += m.text().length();
-        return (int) (chars / 4);
+        return (int) (chars / ContextDefaults.DEF_CHARS_PER_TOKEN);
     }
 
 }

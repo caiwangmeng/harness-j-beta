@@ -11,6 +11,11 @@
     <name>harness-j :: schema</name>
     <dependencies>
         <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-common</artifactId>
+        </dependency>
+
+        <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
         </dependency>

@@ -1,5 +1,9 @@
 package dev.harnessj.context;
 
+import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.common.prompts.ReminderPrompts;
+import dev.harnessj.common.ToolNames;
+
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -12,7 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ReminderInjector {
 
-    public static final int THRESHOLD = 3;
+    public static final int THRESHOLD = ContextDefaults.DEF_DOOM_LOOP_THRESHOLD;
     /**
      * 命令动词：bash 里最该被识别的几类（网络/构建/解释器）。
      */
@@ -36,7 +40,7 @@ public final class ReminderInjector {
 
     static String normalize(String toolName, String args) {
         String raw = args == null ? "" : args.replaceAll("\\s+", " ").trim();
-        if (!"bash".equals(toolName)) return raw;
+        if (!ToolNames.BASH.equals(toolName)) return raw;
         java.util.regex.Matcher cm = CMD_FIELD.matcher(raw);
         String cmd = cm.find() ? cm.group(1) : raw;
         java.util.regex.Matcher v = VERB.matcher(cmd);
@@ -55,9 +59,7 @@ public final class ReminderInjector {
         }
         int c = consecutiveFailures.merge(fp, 1, Integer::sum);
         if (c >= THRESHOLD) {
-            return "[SYSTEM REMINDER] 你已连续 " + c + " 次以相同参数调用同一工具且都失败。立即停止无效重试："
-                    + "1) 跳出局部思维、停止猜测参数；2) 彻底改变策略；"
-                    + "3) 若确实无法解决，结束任务并向用户说明需要何种人工帮助。";
+            return String.format(ReminderPrompts.DOOM_LOOP_REMINDER, c);
         }
         return null;
     }

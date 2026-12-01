@@ -1,5 +1,6 @@
 package dev.harnessj.store;
 
+import dev.harnessj.common.StoreDefaults;
 import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.MessageJson;
@@ -32,7 +33,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             this.db = DriverManager.getConnection("jdbc:sqlite:" + file);
             try (Statement st = db.createStatement()) {
                 st.execute("PRAGMA journal_mode=WAL");
-                st.execute("PRAGMA busy_timeout=5000");
+                st.execute("PRAGMA busy_timeout=" + StoreDefaults.DEF_SQLITE_BUSY_TIMEOUT_MS);
                 st.execute("PRAGMA foreign_keys=ON");
                 st.execute("""
                         CREATE TABLE IF NOT EXISTS session(
@@ -122,7 +123,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             ps.setString(1, id);
             ps.setString(2, workDir);
             ps.setString(3, model);
-            ps.setString(4, "new session");
+            ps.setString(4, StoreDefaults.DEF_SESSION_TITLE);
             ps.setLong(5, now);
             ps.setLong(6, now);
             ps.executeUpdate();

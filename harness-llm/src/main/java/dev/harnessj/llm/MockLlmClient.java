@@ -1,5 +1,6 @@
 package dev.harnessj.llm;
 
+import dev.harnessj.common.prompts.LlmTexts;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.schema.LlmEvent;
 
@@ -53,7 +54,7 @@ public final class MockLlmClient implements LlmClient {
         if (turn == null) {
             // 脚本耗尽：以纯文本收尾，避免死循环。
             handler.onEvent(new LlmEvent.TextStart());
-            handler.onEvent(new LlmEvent.TextDelta("(mock 脚本耗尽，结束)"));
+            handler.onEvent(new LlmEvent.TextDelta(LlmTexts.MOCK_SCRIPT_EXHAUSTED));
             handler.onEvent(new LlmEvent.TextEnd());
             handler.onEvent(new LlmEvent.Finish(dev.harnessj.schema.Message.FINISH_STOP, dev.harnessj.schema.Message.Usage.ZERO));
             return;

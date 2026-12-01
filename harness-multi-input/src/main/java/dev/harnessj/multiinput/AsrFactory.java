@@ -1,5 +1,6 @@
 package dev.harnessj.multiinput;
 
+import dev.harnessj.common.AsrDefaults;
 import java.util.function.Function;
 
 /**
@@ -16,20 +17,20 @@ public final class AsrFactory {
     }
 
     public static AsrEngine fromEnv(Function<String, String> cfg) {
-        String pick = nz(cfg.apply("HARNESS_ASR"), "auto").toLowerCase();
+        String pick = nz(cfg.apply("HARNESS_ASR"), AsrDefaults.DEF_ASR_BACKEND).toLowerCase();
         String key = nz(cfg.apply("HARNESS_ASR_KEY"), cfg.apply("HARNESS_API_KEY"));
         String base = nz(cfg.apply("HARNESS_ASR_BASE_URL"),
                 QwenAsr.deriveCompatibleBase(cfg.apply("HARNESS_BASE_URL")));
-        String model = nz(cfg.apply("HARNESS_ASR_MODEL"), "qwen-audio-3.0-asr-flash");
-        String lang = nz(cfg.apply("HARNESS_ASR_LANG"), "auto");
+        String model = nz(cfg.apply("HARNESS_ASR_MODEL"), AsrDefaults.DEF_QWEN_ASR_MODEL);
+        String lang = nz(cfg.apply("HARNESS_ASR_LANG"), AsrDefaults.DEF_ASR_LANG);
 
-        String style = nz(cfg.apply("HARNESS_ASR_STYLE"), "openai");
+        String style = nz(cfg.apply("HARNESS_ASR_STYLE"), AsrDefaults.DEF_ASR_STYLE);
         AsrEngine qwen = new QwenAsr(base, key, model, style);
         AsrEngine whisper = new WhisperCppAsr(new WhisperCppAsr.Options(
                 nz(cfg.apply("HARNESS_WHISPER_BIN"), WhisperCppAsr.findBin()),
                 nz(cfg.apply("HARNESS_WHISPER_MODEL"), WhisperCppAsr.findModel()),
-                "auto".equals(lang) ? "zh" : lang,
-                num(nz(cfg.apply("HARNESS_WHISPER_THREADS"), "2"), 2),
+                AsrDefaults.DEF_ASR_LANG.equals(lang) ? AsrDefaults.DEF_WHISPER_LANG : lang,
+                num(nz(cfg.apply("HARNESS_WHISPER_THREADS"), String.valueOf(AsrDefaults.DEF_WHISPER_THREADS)), AsrDefaults.DEF_WHISPER_THREADS),
                 "1".equals(nz(cfg.apply("HARNESS_WHISPER_GPU"), "0")),
                 nz(cfg.apply("HARNESS_WHISPER_PROMPT"), WhisperCppAsr.DEFAULT_PROMPT)));
 

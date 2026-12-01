@@ -1,5 +1,9 @@
 package dev.harnessj.context;
 
+import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.common.EngineDefaults;
+import dev.harnessj.common.ToolNames;
+import dev.harnessj.common.prompts.SummaryPrompts;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.llm.LlmClient;
 import dev.harnessj.llm.LlmException;
@@ -18,18 +22,15 @@ import java.util.List;
  */
 public final class SummaryCompactor {
 
-    private static final String SYSTEM = """
-            你是上下文摘要引擎（anchored context summarization assistant）。把对话压缩为固定模板的进展纪要：
-            ## Goal / ## Constraints & Preferences / ## Progress(Done|In Progress|Blocked) /
-            ## Key Decisions / ## Next Steps / ## Critical Context / ## Relevant Files
-            不复述对话、不提及压缩本身；给出下一步行动所需的全部锚点。中文输出。""";
+    private static final String SYSTEM = SummaryPrompts.SYSTEM;
 
     /**
      * 压缩双轨之二：机械 Prune（免费而常态，正交于摘要）。循环退出后异步调用。
      * [OC compaction.ts:241-287]：倒序、跳过最近 2 个 user turn、保护最近 40k token、候选 >20k 才动手、只打标记。
      */
     public static void prune(SessionStore store, String sessionId) {
-        final int PROTECT_TOKENS = 40_000, MIN_TOKENS = 20_000, SKIP_TURNS = 2;
+        final int PROTECT_TOKENS = ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, MIN_TOKENS = ContextDefaults.DEF_PRUNE_MIN_TOKENS,
+                SKIP_TURNS = ContextDefaults.DEF_PRUNE_SKIP_TURNS;
         List<Message> all = store.messages(sessionId);
         int userTurns = 0, acc = 0;
         boolean hitSummary = false;
@@ -41,8 +42,8 @@ public final class SummaryCompactor {
             for (Part p : m.parts()) {
                 if (p instanceof Part.ToolCallPart tc
                         && tc.state() instanceof Part.ToolState.Completed c
-                        && c.compactedAt() == null && !tc.name().equals("read_skill") && c.output() != null) {
-                    int est = c.output().length() / 4;
+                        && c.compactedAt() == null && !tc.name().equals(ToolNames.READ_SKILL) && c.output() != null) {
+                    int est = c.output().length() / ContextDefaults.DEF_CHARS_PER_TOKEN;
                     acc += est;
                     if (acc > PROTECT_TOKENS) {
                         store.updateToolState(sessionId, m.id(), tc.callId(),
@@ -89,22 +90,24 @@ public final class SummaryCompactor {
 
         private static String tail(StringBuilder sb, int max) {
             int len = sb.length();
-            return len <= max ? sb.toString() : "…(前文过长已略)…" + sb.substring(len - max);
+            return len <= max ? sb.toString() : SummaryPrompts.OMITTED_PREFIX_MARK + sb.substring(len - max);
         }
 
         @Override
         public void compact(Ctx ctx, String sessionId, Task.Compaction task) throws Exception {
             List<Message> all = store.messages(sessionId);
-            int usable = Math.max(8_000, (limit.context() > 0 ? limit.context() : 128_000)
-                    - Math.min(20_000, limit.maxOutputTokens()));
-            int tailBudget = Math.max(2_000, Math.min(8_000, usable / 4));
+            int usable = Math.max(ContextDefaults.DEF_SUMMARY_USABLE_MIN_TOKENS,
+                    (limit.context() > 0 ? limit.context() : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW)
+                            - Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, limit.maxOutputTokens()));
+            int tailBudget = Math.max(ContextDefaults.DEF_TAIL_BUDGET_MIN,
+                    Math.min(ContextDefaults.DEF_TAIL_BUDGET_MAX, usable / ContextDefaults.DEF_TAIL_BUDGET_DIVISOR));
 
             // 1) 切 tail：以 user 消息为界，从新到旧累计不超预算。
             int tailStart = all.size();
             int acc = 0;
             for (int i = all.size() - 1; i >= 0; i--) {
                 Message m = all.get(i);
-                acc += m.text().length() / 4;
+                acc += m.text().length() / ContextDefaults.DEF_CHARS_PER_TOKEN;
                 if (m.role() == Message.Role.USER && !m.isObservation() && acc > tailBudget) {
                     tailStart = i + 1;
                     break;
@@ -124,16 +127,17 @@ public final class SummaryCompactor {
                         head.append("[").append(m.role()).append("] ").append(t.text()).append('\n');
                     else if (p instanceof Part.ToolCallPart tc) {
                         String out = tc.state() instanceof Part.ToolState.Completed c && c.output() != null
-                                ? c.output().substring(0, Math.min(2000, c.output().length())) : "";
+                                ? c.output().substring(0, Math.min(ContextDefaults.DEF_SUMMARY_TOOL_SAMPLE_CHARS, c.output().length())) : "";
                         head.append("[tool ").append(tc.name()).append("] ").append(out).append('\n');
                     }
                 }
             }
 
             // 2) 生成摘要（tools=null 的小黑屋；媒体/超长已在渲染里截断）。
+            int headMax = ContextDefaults.DEF_SUMMARY_HEAD_MAX_CHARS;
             String userPrompt = previousSummary != null
-                    ? "<previous-summary>\n" + previousSummary + "\n</previous-summary>\n\n以下是其后发生的对话，请增量合并出最新摘要（去除过时项）：\n" + tail(head, 60_000)
-                    : "请为以下对话生成摘要：\n" + tail(head, 60_000);
+                    ? SummaryPrompts.PREV_SUMMARY_OPEN + previousSummary + SummaryPrompts.PREV_SUMMARY_CLOSE_AND_instr + tail(head, headMax)
+                    : SummaryPrompts.FIRST_SUMMARY_INSTRUCTION + tail(head, headMax);
             StringBuilder sb = new StringBuilder();
             try {
                 llm.stream(ctx, new LlmClient.Request(model,
@@ -149,7 +153,7 @@ public final class SummaryCompactor {
             // 3) 落 [marker, summary]，把 marker 置 completed 并记 tailStartId。
             String tailStartId = tailStart < all.size() ? all.get(tailStart).id() : null;
             Message marker = new Message(Ids.next(), Message.Role.USER, null,
-                    List.of(new Part.Text("What did we do so far?", true),
+                    List.of(new Part.Text(SummaryPrompts.COMPACTION_MARKER, true),
                             new Part.CompactionTask(task.auto(), task.overflow(), false, tailStartId)),
                     null, null, false, System.currentTimeMillis());
             store.appendMessage(sessionId, marker);
@@ -160,7 +164,7 @@ public final class SummaryCompactor {
             // marker completed=true（投影据此重排 [marker, summary, tail...]）。
             store.replaceMessage(sessionId, withCompleted(store.messages(sessionId), marker.id()));
             if (task.auto()) {
-                store.appendMessage(sessionId, Message.user(Ids.next(), "（上下文已压缩）Continue if you have next steps."));
+                store.appendMessage(sessionId, Message.user(Ids.next(), SummaryPrompts.COMPACT_CONTINUE));
             }
         }
     }

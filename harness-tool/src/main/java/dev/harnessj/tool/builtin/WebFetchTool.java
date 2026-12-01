@@ -1,5 +1,8 @@
 package dev.harnessj.tool.builtin;
 
+import dev.harnessj.common.ToolDefaults;
+import dev.harnessj.common.ToolNames;
+import dev.harnessj.common.prompts.ToolPrompts;
 import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.tool.BaseTool;
 import dev.harnessj.tool.ToolOutput;
@@ -30,9 +33,9 @@ public final class WebFetchTool implements BaseTool {
     /**
      * 单次下载上限（防大文件把内存吃光）。
      */
-    private static final int MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024;
-    private static final int DEFAULT_MAX_CHARS = 8_000;
-    private static final int DEFAULT_TIMEOUT_MS = 15_000;
+    private static final int MAX_DOWNLOAD_BYTES = ToolDefaults.DEF_WEB_MAX_DOWNLOAD_BYTES;
+    private static final int DEFAULT_MAX_CHARS = ToolDefaults.DEF_WEB_DEFAULT_MAX_CHARS;
+    private static final int DEFAULT_TIMEOUT_MS = ToolDefaults.DEF_WEB_DEFAULT_TIMEOUT_MS;
     // ---- HTML → 纯文本 ----
     private static final Pattern DROP = Pattern.compile(
             "(?is)<(script|style|noscript|template|svg|iframe)\\b.*?</\\1>|<!--.*?-->");
@@ -43,12 +46,12 @@ public final class WebFetchTool implements BaseTool {
     private static final Pattern SPACES = Pattern.compile("[ \\t\\u00a0]{2,}");
     private final HttpClient http = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NORMAL)
-            .connectTimeout(Duration.ofSeconds(10))
+            .connectTimeout(Duration.ofSeconds(ToolDefaults.DEF_WEB_CONNECT_TIMEOUT_SEC))
             .build();
 
     private static byte[] readCapped(InputStream in, int max) throws Exception {
         try (in) {
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[ToolDefaults.DEF_WEB_READ_BUFFER_BYTES];
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             int n;
             while ((n = in.read(buf)) > 0) {
@@ -67,7 +70,7 @@ public final class WebFetchTool implements BaseTool {
         String cs = contentType(r);
         Matcher m = Pattern.compile("charset=([\\w\\-]+)", Pattern.CASE_INSENSITIVE).matcher(cs);
         if (!m.find()) m = Pattern.compile("<meta[^>]+charset=[\"']?([\\w\\-]+)", Pattern.CASE_INSENSITIVE)
-                .matcher(new String(raw, 0, Math.min(raw.length, 4096), StandardCharsets.ISO_8859_1));
+                .matcher(new String(raw, 0, Math.min(raw.length, ToolDefaults.DEF_WEB_CHARSET_SNIFF_BYTES), StandardCharsets.ISO_8859_1));
         Charset c = StandardCharsets.UTF_8;
         if (m.find()) {
             try {
@@ -110,17 +113,18 @@ public final class WebFetchTool implements BaseTool {
     private static String brief(String s) {
         if (s == null) return "";
         String t = s.replaceAll("\\s+", " ").trim();
-        return t.length() <= 400 ? t : t.substring(0, 400) + "…";
+        int max = ToolDefaults.DEF_WEB_BRIEF_CHARS;
+        return t.length() <= max ? t : t.substring(0, max) + "…";
     }
 
     @Override
     public String name() {
-        return "web_fetch";
+        return ToolNames.WEB_FETCH;
     }
 
     @Override
     public String permissionKey() {
-        return "web_fetch";
+        return ToolNames.WEB_FETCH;
     }
 
     @Override
@@ -130,49 +134,38 @@ public final class WebFetchTool implements BaseTool {
 
     @Override
     public ToolDefinition definition() {
-        String schema = """
-                {"type":"object","properties":{
-                  "url":{"type":"string","description":"http(s) 地址。禁止 file:// 等本地协议"},
-                  "max_chars":{"type":"integer","description":"正文最多保留字符数，默认 8000，上限 40000"},
-                  "timeout_ms":{"type":"integer","description":"超时毫秒，默认 15000，上限 60000"},
-                  "mode":{"type":"string","enum":["text","html","status"],"description":"text=抽取正文(默认)；html=原始HTML(截断)；status=只探可达性"}},
-                 "required":["url"]}""";
-        return new ToolDefinition("web_fetch",
-                "抓取网页/接口并返回可读正文（HTML 会自动去掉 script/style/标签，只留文本）。"
-                        + " 优先用它代替 `bash curl`：它会把 HTTP 状态码如实回传，域名不可达会直接报错而不是静默返回空。"
-                        + " 适合查文档、README、maven metadata、JSON 接口；正文过长会截断并提示。", schema);
+        return new ToolDefinition(name(), ToolPrompts.WEB_DESCRIPTION, ToolPrompts.WEB_SCHEMA);
     }
 
     @Override
     public ToolOutput execute(Context ctx) throws Exception {
         String url = ctx.str("url", null);
-        if (url == null || url.isBlank()) return ToolOutput.error("缺少 url 参数");
-        String mode = ctx.str("mode", "text").toLowerCase();
-        int maxChars = Math.min(40_000, Math.max(200, ctx.integer("max_chars", DEFAULT_MAX_CHARS)));
-        int timeoutMs = Math.min(60_000, Math.max(1_000, ctx.integer("timeout_ms", DEFAULT_TIMEOUT_MS)));
+        if (url == null || url.isBlank()) return ToolOutput.error(ToolPrompts.WEB_MISSING_URL);
+        String mode = ctx.str("mode", ToolDefaults.DEF_WEB_DEFAULT_MODE).toLowerCase();
+        int maxChars = Math.min(ToolDefaults.DEF_WEB_MAX_CHARS_UPPER, Math.max(ToolDefaults.DEF_WEB_MAX_CHARS_LOWER, ctx.integer("max_chars", DEFAULT_MAX_CHARS)));
+        int timeoutMs = Math.min(ToolDefaults.DEF_WEB_TIMEOUT_UPPER_MS, Math.max(ToolDefaults.DEF_WEB_TIMEOUT_LOWER_MS, ctx.integer("timeout_ms", DEFAULT_TIMEOUT_MS)));
         ctx.ctx().checkCancelled();
 
         URI uri;
         try {
             uri = URI.create(url.trim());
         } catch (Exception bad) {
-            return ToolOutput.error("URL 无法解析 (ERR_WEB_URL): " + url);
+            return ToolOutput.error(ToolPrompts.WEB_URL_UNPARSED + url);
         }
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
         if (!scheme.equals("http") && !scheme.equals("https")) {
-            return ToolOutput.error("只支持 http/https，拒绝 " + scheme + ":// (ERR_WEB_SCHEME)。读本地文件请用 read_file。");
+            return ToolOutput.error(String.format(ToolPrompts.WEB_SCHEME_DENIED, scheme));
         }
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
         if (ctx.ask() != null && ctx.ask().ask("web_fetch", url) == BaseTool.AskGateway.Verdict.DENY) {
-            return ToolOutput.error("该 URL 被权限策略拒绝 (ERR_WEB_DENIED)");
+            return ToolOutput.error(ToolPrompts.WEB_PERM_DENIED);
         }
 
         // 已知不可达的 host 在 TTL 内直接给结论，不再烧一轮等超时
         if ("status".equals(mode) || "text".equals(mode)) {
             String cached = NetReachability.recent(host);
             if (cached != null && cached.contains("不可达")) {
-                return ToolOutput.error("本机近期无法访问 " + host + " (ERR_WEB_UNREACHABLE) " + cached
-                        + "\n换用可达来源，或直接用你已有的知识回答。");
+                return ToolOutput.error(String.format(ToolPrompts.WEB_UNREACHABLE_CACHE, host, cached));
             }
         }
 
@@ -189,9 +182,7 @@ public final class WebFetchTool implements BaseTool {
         } catch (Exception e) {
             long ms = System.currentTimeMillis() - t0;
             NetReachability.put(host, false, 0, ms);
-            return ToolOutput.error("请求失败 (ERR_WEB_UNREACHABLE): " + e.getClass().getSimpleName()
-                    + " " + brief(e.getMessage()) + "\nhost=" + host + " 耗时 " + ms + "ms"
-                    + "。该域名在本机可能不可达——别再换 URL 反复试，改用可达来源或已有知识。");
+            return ToolOutput.error(String.format(ToolPrompts.WEB_UNREACHABLE_TMPL, e.getClass().getSimpleName(), brief(e.getMessage()), host, ms));
         }
 
         int status = res.statusCode();
@@ -200,25 +191,20 @@ public final class WebFetchTool implements BaseTool {
         NetReachability.put(host, status / 100 == 2, status, ms);
 
         if (status / 100 != 2) {
-            return ToolOutput.error("HTTP " + status + " (ERR_WEB_HTTP) " + uri
-                    + "\n响应片段: " + brief(decode(raw, res).strip())
-                    + "\n[提示] 4xx 多为路径/参数错，5xx 多为对方故障，都别再重试同一 URL。");
+            return ToolOutput.error(String.format(ToolPrompts.WEB_HTTP_ERR_TMPL, status, uri, brief(decode(raw, res).strip())));
         }
 
         if ("status".equals(mode)) {
-            return ToolOutput.ok(host + " 可达", "HTTP " + status + " · " + ms + "ms · "
-                    + raw.length + " 字节 · content-type=" + contentType(res));
+            return ToolOutput.ok(host + ToolPrompts.WEB_STATUS_REACHABLE, String.format(ToolPrompts.WEB_STATUS_DETAIL_TMPL, status, ms, raw.length, contentType(res)));
         }
 
         String text = "html".equals(mode) ? decode(raw, res) : toText(decode(raw, res));
-        String head = "HTTP " + status + " · " + ms + "ms · " + raw.length + "B · " + contentType(res);
+        String head = String.format(ToolPrompts.WEB_HEAD_TMPL, status, ms, raw.length, contentType(res));
         if (text.isBlank()) {
-            return ToolOutput.ok(head, "正文为空（可能是纯脚本页面或需要 JS 渲染）。原始字节 "
-                    + raw.length + "，可改用 mode=html 看结构。");
+            return ToolOutput.ok(head, String.format(ToolPrompts.WEB_EMPTY_BODY_TMPL, raw.length));
         }
         String body = text.length() <= maxChars ? text
-                : text.substring(0, maxChars) + "\n\n…（正文已截断，共 " + text.length()
-                + " 字符，保留前 " + maxChars + "；需要更多可加大 max_chars 或换更精确的 URL）";
+                : text.substring(0, maxChars) + "\n\n" + String.format(ToolPrompts.WEB_TRUNCATED_NOTE, text.length(), maxChars);
         return ToolOutput.ok(host + uri.getPath(), head + "\n\n" + body);
     }
 }

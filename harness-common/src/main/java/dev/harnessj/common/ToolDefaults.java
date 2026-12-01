@@ -1,0 +1,116 @@
+package dev.harnessj.common;
+
+/**
+ * 工具层默认值：输出截断大小、各内置工具超时/上限、MCP 协议版本等。
+ */
+public final class ToolDefaults {
+
+    // ---- 统一截断 (Truncate) ----
+    /** 全局统一输出截断行数（head/tail 共用）。 */
+    public static final int DEF_TRUNCATE_MAX_LINES = 2000;
+    /** 全局统一输出截断字节/字符数。 */
+    public static final int DEF_TRUNCATE_MAX_BYTES = 50 * 1024;
+    /** 超长输出落盘子目录名。 */
+    public static final String DEF_OUTPUT_STORE_DIR = "tool-output";
+
+    // ---- bash ----
+    /** bash 命令默认超时（毫秒）。 */
+    public static final long DEF_BASH_TIMEOUT_MS = 120_000L;
+    /** bash 输出滚动缓冲尾部保留上限（字节）。 */
+    public static final int DEF_BASH_MAX_CAPTURE_BYTES = 1_000_000;
+    /** 静默失败判定的最大输出长度（字符）。 */
+    public static final int DEF_BASH_SILENT_FAIL_MAX_CHARS = 4000;
+    /** bash 输出读线程收尾等待（毫秒）。 */
+    public static final long DEF_BASH_READER_JOIN_MS = 2000L;
+    /** bash 进程轮询间隔（毫秒）。 */
+    public static final long DEF_BASH_POLL_MS = 300L;
+    /** 强制注入的 pipefail 前缀。 */
+    public static final String DEF_BASH_PIPEFAIL_PREFIX = "set -o pipefail; ";
+
+    // ---- read_file ----
+    /** 默认读取行数。 */
+    public static final int DEF_READ_DEFAULT_LIMIT = 2000;
+    /** 单行字符上限。 */
+    public static final int DEF_READ_MAX_LINE_LENGTH = 2000;
+    /** 单次读取总量上限（字节）。 */
+    public static final int DEF_READ_MAX_BYTES = 50 * 1024;
+    /** 工作区外目录列举上限。 */
+    public static final int DEF_READ_OUTSIDE_DIR_LIMIT = 40;
+    /** 工作区内目录列举上限。 */
+    public static final int DEF_READ_INSIDE_DIR_LIMIT = 500;
+    /** 二进制嗅探窗口（字节）。 */
+    public static final int DEF_READ_SNIFF_BYTES = 4096;
+    /** 非可打印字符比例阈值（判二进制）。 */
+    public static final double DEF_BINARY_NONPRINTABLE_RATIO = 0.30;
+    /** 近似候选取前缀字符数。 */
+    public static final int DEF_SUGGEST_PREFIX_LEN = 3;
+    /** 近似候选最多条数。 */
+    public static final int DEF_SUGGEST_MAX = 3;
+
+    // ---- web_fetch ----
+    /** 单次下载上限（字节）。 */
+    public static final int DEF_WEB_MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024;
+    /** 正文默认字符数。 */
+    public static final int DEF_WEB_DEFAULT_MAX_CHARS = 8_000;
+    /** 正文字符数上限。 */
+    public static final int DEF_WEB_MAX_CHARS_UPPER = 40_000;
+    /** 正文字符数下限。 */
+    public static final int DEF_WEB_MAX_CHARS_LOWER = 200;
+    /** 默认请求超时（毫秒）。 */
+    public static final int DEF_WEB_DEFAULT_TIMEOUT_MS = 15_000;
+    /** 请求超时上限（毫秒）。 */
+    public static final int DEF_WEB_TIMEOUT_UPPER_MS = 60_000;
+    /** 请求超时下限（毫秒）。 */
+    public static final int DEF_WEB_TIMEOUT_LOWER_MS = 1_000;
+    /** HttpClient 连接超时（秒）。 */
+    public static final int DEF_WEB_CONNECT_TIMEOUT_SEC = 10;
+    /** 读取块大小（字节）。 */
+    public static final int DEF_WEB_READ_BUFFER_BYTES = 8192;
+    /** charset meta 嗅探窗口（字节）。 */
+    public static final int DEF_WEB_CHARSET_SNIFF_BYTES = 4096;
+    /** 错误摘要截断长度（字符）。 */
+    public static final int DEF_WEB_BRIEF_CHARS = 400;
+    /** User-Agent 默认值。 */
+    public static final String DEF_WEB_USER_AGENT = "harness-j/0.1 (agent web_fetch)";
+    /** Accept 头默认值。 */
+    public static final String DEF_WEB_ACCEPT = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8";
+    /** mode 默认值。 */
+    public static final String DEF_WEB_DEFAULT_MODE = "text";
+
+    // ---- 网络可达性缓存 ----
+    /** 探测结果缓存 TTL（毫秒）。 */
+    public static final long DEF_NET_TTL_MS = 120_000L;
+
+    // ---- task / 子智能体 ----
+    /** subagent_type 默认值。 */
+    public static final String DEF_TASK_TYPE_DEFAULT = "explore";
+    /** task 默认权限档。 */
+    public static final String DEF_TASK_PROFILE = "explore";
+
+    // ---- question ----
+    /** header 建议长度上限（提示语中的软限制）。 */
+    public static final int DEF_QUESTION_HEADER_MAX = 30;
+
+    // ---- read_skill ----
+    /** 技能扫描目录。 */
+    public static final String[] DEF_SKILL_DIRS = {".harness/skills", ".claude/skills"};
+    /** 技能扫描目录深度。 */
+    public static final int DEF_SKILL_WALK_DEPTH = 2;
+    /** frontmatter 定界符。 */
+    public static final String DEF_FRONTMATTER_DELIM = "---";
+
+    // ---- mcp ----
+    /** MCP 协议版本。 */
+    public static final String DEF_MCP_PROTOCOL_VERSION = "2024-11-05";
+    /** MCP client 名。 */
+    public static final String DEF_MCP_CLIENT_NAME = "harness-j";
+    /** MCP client 版本。 */
+    public static final String DEF_MCP_CLIENT_VERSION = "0.1";
+    /** 关闭进程宽限（秒）。 */
+    public static final long DEF_MCP_CLOSE_GRACE_SEC = 3L;
+    /** 配置文件路径（相对工作区）。 */
+    public static final String DEF_MCP_CONFIG_PATH = ".harness/mcp.json";
+
+    private ToolDefaults() {
+    }
+}

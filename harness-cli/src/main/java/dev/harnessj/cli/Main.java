@@ -1,5 +1,6 @@
 package dev.harnessj.cli;
 
+import dev.harnessj.common.CliDefaults;
 import dev.harnessj.ctx.Ctx;
 import dev.harnessj.eval.BenchmarkRunner;
 import dev.harnessj.schema.Ids;
@@ -66,7 +67,7 @@ public final class Main {
     }
 
     private static Opts parse(String[] args) {
-        String prompt = null, session = null, model = null, provider = "auto";
+        String prompt = null, session = null, model = null, provider = CliDefaults.DEF_PROVIDER;
         Path dir = null;
         boolean thinking = false, plan = false, yolo = true, mem = false, noSnap = false;
         int turns = 0;
@@ -175,7 +176,7 @@ public final class Main {
             startRun(app, sid, line, running, current);
         }
         // stdin EOF：等待在途任务收尾后再退出（管道场景不丢消息）。
-        while (running.get()) Thread.sleep(100);
+        while (running.get()) Thread.sleep(CliDefaults.DEF_STDIN_POLL_MS);
     }
 
     private static void startRun(Assemble.App app, String sid, String input,
@@ -222,7 +223,7 @@ public final class Main {
         String line;
         while (!done.get()) {
             if (!r.ready()) {
-                Thread.sleep(50);
+                Thread.sleep(CliDefaults.DEF_PUMP_POLL_MS);
                 continue;
             }
             if ((line = r.readLine()) == null) {
@@ -265,7 +266,7 @@ public final class Main {
             Assemble.Options bo = new Assemble.Options();
             bo.dir = sandbox;
             bo.session = sessionId;
-            bo.turns = turns > 0 ? turns : 8;
+            bo.turns = turns > 0 ? turns : CliDefaults.DEF_BENCH_TURNS;
             bo.memoryOnly = true;
             bo.noSnapshot = true;
             bo.yolo = true;
@@ -364,7 +365,7 @@ public final class Main {
 
     private static String sessionId(Assemble.App app, Opts o) {
         if (o.session != null) return o.session;
-        return app.store().listSessions().stream().findFirst().map(Session::id).orElse("default-" + Ids.next());
+        return app.store().listSessions().stream().findFirst().map(Session::id).orElse(CliDefaults.DEF_SESSION_ID_PREFIX + Ids.next());
     }
 
     private static void exportTrace(Assemble.App app, dev.harnessj.ctx.Span root, String sid) {

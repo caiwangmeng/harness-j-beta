@@ -1,5 +1,7 @@
 package dev.harnessj.context;
 
+import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.common.prompts.ContextPrompts;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
 
@@ -19,10 +21,10 @@ import java.util.List;
  */
 public final class Compactor {
 
-    private static final int TOOL_RESULT_MASK_THRESHOLD = 200; // 远期工具输出超此长度→掩码
-    private static final int PROTECT_TOOLCAP = 1000;           // 保护区单条工具输出超此→掐头去尾
-    private static final int HEAD = 500;
-    private static final int TAIL = 500;
+    private static final int TOOL_RESULT_MASK_THRESHOLD = ContextDefaults.DEF_TOOL_RESULT_MASK_THRESHOLD;
+    private static final int PROTECT_TOOLCAP = ContextDefaults.DEF_PROTECT_TOOLCAP;
+    private static final int HEAD = ContextDefaults.DEF_MASK_HEAD;
+    private static final int TAIL = ContextDefaults.DEF_MASK_TAIL;
 
     private final int maxChars;      // 水位线（生产按窗口换算）
     private final int retainLastMsgs; // 保护区条数
@@ -33,7 +35,7 @@ public final class Compactor {
     }
 
     public static Compactor defaults() {
-        return new Compactor(48_000, 6);
+        return new Compactor(ContextDefaults.DEF_COMPACT_WATERMARK_CHARS, ContextDefaults.DEF_COMPACT_RETAIN_LAST_MSGS);
     }
 
     /**
@@ -84,16 +86,16 @@ public final class Compactor {
                 String out = comp.output();
                 if (out != null) {
                     if (farHistory && out.length() > TOOL_RESULT_MASK_THRESHOLD) {
-                        out = "...[早期工具输出已强制清理，原始长度: " + out.length() + " 字节]...";
+                        out = String.format(ContextPrompts.TOOL_OUTPUT_MASKED, out.length());
                     } else if (out.length() > PROTECT_TOOLCAP) {
-                        out = out.substring(0, HEAD) + "\n...[掐头去尾]...\n" + out.substring(out.length() - TAIL);
+                        out = out.substring(0, HEAD) + ContextPrompts.HEAD_TAIL_MARK + out.substring(out.length() - TAIL);
                     }
                     if (!out.equals(comp.output())) {
                         ps.set(i, tc.withState(new Part.ToolState.Completed(comp.completedAt(), comp.compactedAt(), out)));
                     }
                 }
-            } else if (p instanceof Part.Reasoning r && farHistory && r.text().length() > 120) {
-                ps.set(i, new Part.Reasoning("...[早期推理已折叠]...", r.startMs(), r.endMs()));
+            } else if (p instanceof Part.Reasoning r && farHistory && r.text().length() > ContextDefaults.DEF_REASONING_FOLD_THRESHOLD) {
+                ps.set(i, new Part.Reasoning(ContextPrompts.REASONING_FOLDED, r.startMs(), r.endMs()));
             }
         }
         return ps;

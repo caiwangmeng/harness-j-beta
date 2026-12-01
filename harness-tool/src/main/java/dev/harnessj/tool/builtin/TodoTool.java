@@ -1,5 +1,7 @@
 package dev.harnessj.tool.builtin;
 
+import dev.harnessj.common.ToolNames;
+import dev.harnessj.common.prompts.ToolPrompts;
 import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.tool.BaseTool;
 import dev.harnessj.tool.ToolOutput;
@@ -18,7 +20,7 @@ public final class TodoTool implements BaseTool {
 
     @Override
     public String name() {
-        return "todowrite";
+        return ToolNames.TODOWRITE;
     }
 
     @Override
@@ -28,16 +30,12 @@ public final class TodoTool implements BaseTool {
 
     @Override
     public ToolDefinition definition() {
-        return new ToolDefinition("todowrite",
-                "创建/更新当前会话的结构化待办清单（全量替换）。content/status(pending|in_progress|completed)/priority。",
-                "{\"type\":\"object\",\"properties\":{\"todos\":{\"type\":\"array\",\"items\":{\"type\":\"object\","
-                        + "\"properties\":{\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},"
-                        + "\"priority\":{\"type\":\"string\"}},\"required\":[\"content\"]}}},\"required\":[\"todos\"]}");
+        return new ToolDefinition(name(), ToolPrompts.TODO_DESCRIPTION, ToolPrompts.TODO_SCHEMA);
     }
 
     @Override
     public ToolOutput execute(Context ctx) throws Exception {
-        if (sink == null) return ToolOutput.error("todo 存储未绑定");
+        if (sink == null) return ToolOutput.error(ToolPrompts.TODO_NO_SINK);
         String todosJson = ctx.args() != null && ctx.args().has("todos") ? ctx.args().get("todos").toString() : "[]";
         sink.save(ctx.sessionId(), todosJson);
         return ToolOutput.ok(todosJson);

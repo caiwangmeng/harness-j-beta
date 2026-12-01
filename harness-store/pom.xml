@@ -12,6 +12,11 @@
     <dependencies>
         <dependency>
             <groupId>dev.harnessj</groupId>
+            <artifactId>harness-common</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>dev.harnessj</groupId>
             <artifactId>harness-schema</artifactId>
         </dependency>
 

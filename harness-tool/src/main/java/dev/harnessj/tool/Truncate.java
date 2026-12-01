@@ -1,5 +1,7 @@
 package dev.harnessj.tool;
 
+import dev.harnessj.common.ToolDefaults;
+import dev.harnessj.common.prompts.ToolPrompts;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -11,12 +13,12 @@ import java.nio.file.Path;
  */
 public final class Truncate {
 
-    public static final int MAX_LINES = 2000;
-    public static final int MAX_BYTES = 50 * 1024;
+    public static final int MAX_LINES = ToolDefaults.DEF_TRUNCATE_MAX_LINES;
+    public static final int MAX_BYTES = ToolDefaults.DEF_TRUNCATE_MAX_BYTES;
     private final Path storeDir;
 
     public Truncate(Path dataDir) {
-        this.storeDir = dataDir.resolve("tool-output");
+        this.storeDir = dataDir.resolve(ToolDefaults.DEF_OUTPUT_STORE_DIR);
         try {
             Files.createDirectories(storeDir);
         } catch (IOException ignored) {
@@ -55,7 +57,7 @@ public final class Truncate {
                 bytes += ln.length() + 1;
                 n++;
             }
-            sb.append("\n...").append(lines.length - n).append(" 行已截断...");
+            sb.append(String.format(ToolPrompts.TRUNCATE_HEAD_MARK, lines.length - n));
         } else {
             // 尾部保留：日志价值在结尾错误。[OC shell.ts:439-450]
             int start = Math.max(0, lines.length - MAX_LINES);
@@ -63,8 +65,7 @@ public final class Truncate {
             sb.append(String.join("\n", java.util.Arrays.copyOfRange(lines, start, end)));
         }
         if (full != null) {
-            sb.append("\nFull output saved to: ").append(full)
-                    .append("\n用 Grep 搜索该文件 / Read offset 续读，勿整体读入以免膨胀上下文。");
+            sb.append(String.format(ToolPrompts.TRUNCATE_SAVED_TO, full));
         }
         return new Result(sb.toString(), true, full);
     }

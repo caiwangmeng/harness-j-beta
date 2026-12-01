@@ -1,5 +1,8 @@
 package dev.harnessj.context;
 
+import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.common.prompts.SystemPrompts;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -16,19 +19,8 @@ import java.util.stream.Stream;
  */
 public final class PromptComposer {
 
-    private static final String KERNEL = """
-            你是运行在 harness-j 中的自主软件工程 Agent。遵守：
-            1. 所有模型推理的输出必须使用中文。
-            2. 需要使用工具时，用最小工具集完成任务(read_file/write_file/edit_file/bash)，优先 edit_file 做局部修改。
-            3. 命令失败会原样回传，据此排障，不要重复同样的失败调用。
-            """;
-    private static final String PLAN_MODE_PROTOCOL = """
-            ## 计划模式协议
-            STEP1 环境嗅探：bash ls -la 检查 PLAN.md/TODO.md。不存在则先 write_file 建 PLAN.md(理解/架构/选型)，
-                  再建 TODO.md(checkbox 拆解)；已存在则 read 从断点继续，绝不覆盖。
-            STEP2 单步执行：每完成一个子任务立即 edit_file 把该行改 '- [x]'，禁止攒着补勾。
-            STEP3 迷失自救：报错/不知下一步时 read TODO.md 确认位置。
-            """;
+    private static final String KERNEL = SystemPrompts.KERNEL;
+    private static final String PLAN_MODE_PROTOCOL = SystemPrompts.PLAN_MODE_PROTOCOL;
 
     private static String readAll(Path p) {
         try {
@@ -49,17 +41,17 @@ public final class PromptComposer {
         out.add(KERNEL);
         String instructions = InstructionFinder.find(workDir);
         if (!instructions.isBlank()) {
-            out.add("\n\n## 工作区守则 (AGENTS.md)\n```markdown\n" + instructions + "\n```");
+            out.add(SystemPrompts.AGENTS_SECTION_HEADER + instructions + SystemPrompts.AGENTS_SECTION_FOOTER);
         }
         StringBuilder tail = new StringBuilder();
         if (planMode) {
-            tail.append("\n\n").append(PLAN_MODE_PROTOCOL);
+            tail.append(SystemPrompts.PLAN_SECTION_PREFIX).append(PLAN_MODE_PROTOCOL);
         }
         List<SkillLoader.Skill> skills = SkillLoader.discover(workDir);
         if (!skills.isEmpty()) {
-            tail.append("\n\n## 可用技能（用 read_skill 按需加载正文）\n");
+            tail.append(SystemPrompts.SKILLS_SECTION_HEADER);
             for (SkillLoader.Skill s : skills) {
-                tail.append("- ").append(s.name()).append(": ").append(s.description()).append('\n');
+                tail.append(String.format(SystemPrompts.SKILL_ITEM_FORMAT, s.name(), s.description()));
             }
         }
         if (tail.length() > 0) out.add(tail.toString());
@@ -78,9 +70,8 @@ public final class PromptComposer {
      */
     static final class InstructionFinder {
 
-        private static final List<Path> GLOBALS = List.of(
-                Path.of(System.getProperty("user.home"), ".config/harness/AGENTS.md"),
-                Path.of(System.getProperty("user.home"), ".claude/CLAUDE.md"));
+        private static final List<Path> GLOBALS = java.util.Arrays.stream(ContextDefaults.DEF_GLOBAL_INSTRUCTION_FILES)
+                .map(rel -> Path.of(System.getProperty("user.home"), rel)).toList();
 
         static String find(Path workDir) {
             StringBuilder out = new StringBuilder();
@@ -103,12 +94,12 @@ public final class PromptComposer {
          */
         static String findProject(Path workDir) {
             Path dir = workDir.toAbsolutePath();
-            String[] names = {"AGENTS.md", "CLAUDE.md", "CONTEXT.md"};
+            String[] names = ContextDefaults.DEF_AGENTS_FILE_NAMES;
             for (String name : names) {
                 Path cur = dir;
                 StringBuilder acc = new StringBuilder();
                 boolean hit = false;
-                for (int up = 0; up < 12 && cur != null; up++) {
+                for (int up = 0; up < ContextDefaults.DEF_AGENTS_MAX_UPWARD && cur != null; up++) {
                     Path f = cur.resolve(name);
                     if (Files.isRegularFile(f)) {
                         acc.append(readAll(f));
@@ -128,12 +119,12 @@ public final class PromptComposer {
     static final class SkillLoader {
         static List<Skill> discover(Path workDir) {
             List<Skill> out = new ArrayList<>();
-            for (String base : List.of(".harness/skills", ".claw/skills")) {
+            for (String base : ContextDefaults.DEF_SYSTEM_SKILL_DIRS) {
                 Path dir = workDir.resolve(base);
                 if (!Files.isDirectory(dir)) continue;
                 try (Stream<Path> s = Files.list(dir)) {
                     s.filter(Files::isDirectory).forEach(sub -> {
-                        Path sk = sub.resolve("SKILL.md");
+                        Path sk = sub.resolve(ContextDefaults.DEF_SKILL_FILE);
                         if (Files.isRegularFile(sk)) {
                             String[] md = parseFrontmatter(readAll(sk));
                             out.add(new Skill(md[0].isEmpty() ? sub.getFileName().toString() : md[0], md[1], sk));

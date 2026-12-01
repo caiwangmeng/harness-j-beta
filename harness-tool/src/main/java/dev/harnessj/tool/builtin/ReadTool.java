@@ -1,5 +1,7 @@
 package dev.harnessj.tool.builtin;
 
+import dev.harnessj.common.ToolDefaults;
+import dev.harnessj.common.prompts.ToolPrompts;
 import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.tool.BaseTool;
 import dev.harnessj.tool.ToolOutput;
@@ -19,13 +21,13 @@ import java.util.stream.Stream;
  */
 public final class ReadTool implements BaseTool {
 
-    static final int DEFAULT_LIMIT = 2000;
-    static final int MAX_LINE_LENGTH = 2000;
-    static final int MAX_BYTES = 50 * 1024;
+    static final int DEFAULT_LIMIT = ToolDefaults.DEF_READ_DEFAULT_LIMIT;
+    static final int MAX_LINE_LENGTH = ToolDefaults.DEF_READ_MAX_LINE_LENGTH;
+    static final int MAX_BYTES = ToolDefaults.DEF_READ_MAX_BYTES;
     /**
      * 工作区外目录的列举上限（家目录/根目录整列一次能灌进 5.9KB 噪音）。
      */
-    static final int OUTSIDE_DIR_LIMIT = 40;
+    static final int OUTSIDE_DIR_LIMIT = ToolDefaults.DEF_READ_OUTSIDE_DIR_LIMIT;
 
     private static ToolOutput ok(StringBuilder sb, Path resolved) {
         return ToolOutput.ok(resolved.getFileName().toString(), sb.toString());
@@ -36,7 +38,7 @@ public final class ReadTool implements BaseTool {
      */
     private static ToolOutput listDir(Path dir, Path workDir) throws IOException {
         boolean outside = workDir == null || !dir.toAbsolutePath().startsWith(workDir.toAbsolutePath());
-        int cap = outside ? OUTSIDE_DIR_LIMIT : 500;
+        int cap = outside ? OUTSIDE_DIR_LIMIT : ToolDefaults.DEF_READ_INSIDE_DIR_LIMIT;
         List<String> entries = new ArrayList<>();
         int[] total = {0};
         try (Stream<Path> s = Files.list(dir)) {
@@ -47,11 +49,10 @@ public final class ReadTool implements BaseTool {
         }
         String body = String.join("\n", entries);
         if (total[0] > entries.size()) {
-            body += "\n\n(共 " + total[0] + " 项，仅列前 " + entries.size() + " 项"
-                    + (outside ? "：该目录在工作区外" : "")
-                    + "。要精确找文件请用 bash `ls <dir> | grep <关键词>` 或 `find <dir> -maxdepth 2 -name '<glob>'`，别整目录读。)";
+            body += String.format(ToolPrompts.READ_DIR_CAP_TMPL, total[0], entries.size(),
+                    outside ? ToolPrompts.READ_DIR_OUTSIDE_MARK : "");
         }
-        return ToolOutput.ok(dir.getFileName() + "/ (directory)", body);
+        return ToolOutput.ok(dir.getFileName() + ToolPrompts.READ_DIR_SUFFIX, body);
     }
 
     private static boolean looksBinary(byte[] buf, int len) {
@@ -61,7 +62,7 @@ public final class ReadTool implements BaseTool {
             int b = buf[i] & 0xff;
             if (b < 9 || (b > 13 && b < 32)) nonPrint++;
         }
-        return len > 0 && (double) nonPrint / len > 0.30;
+        return len > 0 && (double) nonPrint / len > ToolDefaults.DEF_BINARY_NONPRINTABLE_RATIO;
     }
 
     /**
@@ -75,10 +76,10 @@ public final class ReadTool implements BaseTool {
             List<String> cands = new ArrayList<>();
             try (Stream<Path> s = Files.list(parent)) {
                 s.map(p -> p.getFileName().toString())
-                        .filter(n -> n.toLowerCase().startsWith(name.substring(0, Math.min(3, name.length()))))
-                        .limit(3).forEach(cands::add);
+                        .filter(n -> n.toLowerCase().startsWith(name.substring(0, Math.min(ToolDefaults.DEF_SUGGEST_PREFIX_LEN, name.length()))))
+                        .limit(ToolDefaults.DEF_SUGGEST_MAX).forEach(cands::add);
             }
-            return cands.isEmpty() ? "" : "\n[提示] 你是想找: " + String.join(", ", cands) + " ?";
+            return cands.isEmpty() ? "" : ToolPrompts.READ_SUGGEST_HINT + String.join(", ", cands) + ToolPrompts.READ_SUGGEST_SUFFIX;
         } catch (IOException e) {
             return "";
         }
@@ -101,32 +102,26 @@ public final class ReadTool implements BaseTool {
 
     @Override
     public ToolDefinition definition() {
-        String schema = """
-                {"type":"object","properties":{
-                  "path":{"type":"string","description":"相对工作区或绝对路径"},
-                  "offset":{"type":"integer","description":"起始行，1-indexed，默认 1"},
-                  "limit":{"type":"integer","description":"读取行数，默认 2000"}},
-                 "required":["path"]}""";
-        return new ToolDefinition("read_file", "读取文本文件（带行号 N: 前缀）。截断时用 offset 续读。勿凭空猜路径。", schema);
+        return new ToolDefinition(name(), ToolPrompts.READ_DESCRIPTION, ToolPrompts.READ_SCHEMA);
     }
 
     @Override
     public ToolOutput execute(Context ctx) throws Exception {
         Path resolved = Paths.resolveIn(ctx.workDir(), ctx.str("path", null));
-        if (resolved == null) return ToolOutput.error("缺少 path 参数");
+        if (resolved == null) return ToolOutput.error(ToolPrompts.READ_MISSING_PATH);
         if (!Files.exists(resolved)) {
-            return ToolOutput.error("文件不存在 (ERR_FILE_NOT_FOUND): " + resolved + suggestNearby(ctx.workDir(), resolved));
+            return ToolOutput.error(ToolPrompts.READ_FILE_NOT_FOUND_PREFIX + resolved + suggestNearby(ctx.workDir(), resolved));
         }
         if (Files.isDirectory(resolved)) {
             return listDir(resolved, ctx.workDir());
         }
-        byte[] head = new byte[4096];
+        byte[] head = new byte[ToolDefaults.DEF_READ_SNIFF_BYTES];
         int read;
         try (var in = Files.newInputStream(resolved)) {
             read = in.read(head);
         }
         if (read > 0 && looksBinary(head, read)) {
-            return ToolOutput.error("二进制文件，无法作为文本读取: " + resolved.getFileName());
+            return ToolOutput.error(ToolPrompts.READ_BINARY + resolved.getFileName());
         }
         int offset = Math.max(1, ctx.integer("offset", 1));
         int limit = ctx.integer("limit", DEFAULT_LIMIT);
@@ -140,20 +135,20 @@ public final class ReadTool implements BaseTool {
         for (int i = start; i < total && shown < limit; i++, shown++) {
             String ln = lines.get(i);
             if (ln.length() > MAX_LINE_LENGTH) {
-                ln = ln.substring(0, MAX_LINE_LENGTH) + "... (line truncated to 2000 chars)";
+                ln = ln.substring(0, MAX_LINE_LENGTH) + ToolPrompts.READ_LINE_TRUNCATED_SUFFIX;
             }
             String outLine = (i + 1) + ": " + ln;
             if (bytes + outLine.length() > MAX_BYTES) {
-                sb.append("\n(Output capped at 50 KB. Showing lines ").append(offset).append("-").append(i)
-                        .append(". Use offset=").append(i + 1).append(" to continue.)");
+                sb.append(ToolPrompts.READ_OUTPUT_CAPPED).append(offset).append("-").append(i)
+                        .append(ToolPrompts.READ_USE_OFFSET_CONTINUE).append(i + 1).append(ToolPrompts.READ_TO_CONTINUE);
                 return ok(sb, resolved);
             }
             sb.append(outLine).append('\n');
             bytes += outLine.length() + 1;
         }
         if (start + shown < total) {
-            sb.append("\n(Showing lines ").append(offset).append("-").append(start + shown).append(" of ").append(total)
-                    .append(". Use offset=").append(start + shown + 1).append(" to continue.)");
+            sb.append(ToolPrompts.READ_SHOWING_LINES).append(offset).append("-").append(start + shown).append(" of ").append(total)
+                    .append(ToolPrompts.READ_USE_OFFSET_CONTINUE).append(start + shown + 1).append(ToolPrompts.READ_TO_CONTINUE);
         }
         return ok(sb, resolved);
     }

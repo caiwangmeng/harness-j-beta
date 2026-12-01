@@ -1,5 +1,6 @@
 package dev.harnessj.tool.builtin;
 
+import dev.harnessj.common.ToolDefaults;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -11,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class NetReachability {
 
-    public static final long TTL_MS = 120_000L;
+    public static final long TTL_MS = ToolDefaults.DEF_NET_TTL_MS;
     private static final Map<String, Entry> CACHE = new ConcurrentHashMap<>();
 
     private NetReachability() {

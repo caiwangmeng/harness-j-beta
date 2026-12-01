@@ -1,5 +1,8 @@
 package dev.harnessj.multiinput;
 
+import dev.harnessj.common.AsrDefaults;
+import dev.harnessj.common.prompts.AsrPrompts;
+
 /**
  * 没配好任何后端时的占位：状态明确不可用，调用给出可操作的提示，而不是静默失败。
  */
@@ -8,7 +11,7 @@ public final class DisabledAsr implements AsrEngine {
     private final String reason;
 
     public DisabledAsr() {
-        this("未启用语音识别：设 HARNESS_ASR=qwen|whisper 并配好 key 或本地 whisper.cpp");
+        this(AsrPrompts.ASR_DISABLED_REASON);
     }
 
     public DisabledAsr(String reason) {
@@ -17,7 +20,7 @@ public final class DisabledAsr implements AsrEngine {
 
     @Override
     public String name() {
-        return "disabled";
+        return AsrDefaults.DEF_NAME_DISABLED;
     }
 
     @Override
