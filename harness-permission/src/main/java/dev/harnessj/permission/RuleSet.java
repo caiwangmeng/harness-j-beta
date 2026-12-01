@@ -1,0 +1,93 @@
+package dev.harnessj.permission;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 有序规则集，后写赢（findLast 遮蔽）。[OC permission/index.ts:28-38][详细设计 §6.1]
+ *
+ * <p>wildcard：{@code *}→{@code .*}，{@code ?}→{@code .}；尾缀 " X *" 特例匹配裸 X。
+ */
+public final class RuleSet {
+
+    private final List<Rule> rules = new ArrayList<>();
+
+    public static RuleSet defaults() {
+        RuleSet rs = new RuleSet();
+        rs.add(new Rule("*", "*", Rule.Action.ALLOW));                    // YOLO 底色
+        rs.add(new Rule("read", "*.env", Rule.Action.ASK));                // 敏感文件 [OC agent.ts]
+        rs.add(new Rule("read", "*.env.*", Rule.Action.ASK));
+        rs.add(new Rule("bash", "rm *", Rule.Action.ASK));
+        rs.add(new Rule("bash", "sudo *", Rule.Action.ASK));
+        rs.add(new Rule("bash", "kill *", Rule.Action.ASK));
+        rs.add(new Rule("bash", "systemctl *", Rule.Action.ASK));
+        rs.add(new Rule("web_fetch", "file://*", Rule.Action.DENY));  // 网页抓取不得读本地文件
+        rs.add(new Rule("web_fetch", "http://localhost*", Rule.Action.ASK));
+        rs.add(new Rule("web_fetch", "http://127.*", Rule.Action.ASK));
+        rs.add(new Rule("edit", "*", Rule.Action.ALLOW));                  // 本地 YOLO；生产改 ASK
+        return rs;
+    }
+
+    public static RuleSet yolo() {
+        RuleSet rs = new RuleSet();
+        rs.add(new Rule("*", "*", Rule.Action.ALLOW));
+        return rs;
+    }
+
+    public RuleSet add(Rule r) {
+        rules.add(r);
+        return this;
+    }
+
+    /** 追加一个 ruleset（其规则优先级更高，覆盖前面）。 */
+    public RuleSet merge(RuleSet other) {
+        rules.addAll(other.rules);
+        return this;
+    }
+
+    public List<Rule> rules() {
+        return List.copyOf(rules);
+    }
+
+    /** tool + resource 求值。默认 ALLOW。 */
+    public Rule.Decision evaluate(String tool, String resource) {
+        Rule hit = null;
+        for (Rule r : rules) {
+            if (matchTool(r.tool(), tool) && matchPattern(r.pattern(), resource)) {
+                hit = r; // findLast：继续遍历，最后命中者赢
+            }
+        }
+        if (hit == null) return Rule.Decision.allow();
+        return new Rule.Decision(hit.action(), "规则 " + hit.tool() + "/" + hit.pattern() + " → " + hit.action());
+    }
+
+    private static boolean matchTool(String pat, String tool) {
+        return pat.equals("*") || pat.equalsIgnoreCase(tool);
+    }
+
+    static boolean matchPattern(String pattern, String resource) {
+        if (resource == null) resource = "";
+        if (pattern.equals("*")) return true;
+        // 特例：尾缀 " *" → 也匹配裸前缀（"git *" 匹配 "git"）。[OC wildcard.ts:3-13]
+        String regex = wildcardToRegex(pattern);
+        return resource.matches(regex);
+    }
+
+    private static String wildcardToRegex(String glob) {
+        StringBuilder re = new StringBuilder();
+        boolean trailingSpaceStar = glob.endsWith(" *");
+        String base = trailingSpaceStar ? glob.substring(0, glob.length() - 2) : glob;
+        for (int i = 0; i < base.length(); i++) {
+            char c = base.charAt(i);
+            switch (c) {
+                case '*' -> re.append(".*");
+                case '?' -> re.append('.');
+                default -> re.append(java.util.regex.Pattern.quote(String.valueOf(c)));
+            }
+        }
+        if (trailingSpaceStar) {
+            re.append("( .*)?"); // 裸命令或带参数均可
+        }
+        return re.toString();
+    }
+}

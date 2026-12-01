@@ -1,0 +1,408 @@
+package dev.harnessj.cli;
+
+import dev.harnessj.ctx.Ctx;
+import dev.harnessj.engine.AgentEngine;
+import dev.harnessj.eval.BenchmarkRunner;
+import dev.harnessj.schema.Ids;
+import dev.harnessj.schema.Message;
+import dev.harnessj.schema.Part;
+import dev.harnessj.store.Session;
+import dev.harnessj.store.SessionStore;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * harness-j 入口。子命令：run(默认) | serve | bench | revert | sessions。
+ * 审批/提问不阻塞输入：引擎跑在虚拟线程，主线程泵 stdin（/approve /reject /answer）。[JC F-22/18][OC cli]
+ */
+public final class Main {
+
+    public static void main(String[] args) throws Exception {
+        String mode = args.length > 0 && (args[0].equals("serve") || args[0].equals("bench")
+                || args[0].equals("revert") || args[0].equals("sessions")
+                || args[0].equals("delete")) ? args[0] : "run";
+        Path logFile = RunLog.install(mode); // 运行日志 → <tmpdir>/harness/logs
+        if (logFile != null) System.err.println("[runlog] " + logFile);
+        if (args.length > 0) {
+            switch (args[0]) {
+                case "serve" -> {
+                    ServeCommand.main(slice(args));
+                    return;
+                }
+                case "bench" -> {
+                    bench(parse(slice(args)));
+                    return;
+                }
+                case "revert" -> {
+                    revert(parse(slice(args)));
+                    return;
+                }
+                case "sessions" -> {
+                    sessions(parse(slice(args)));
+                    return;
+                }
+                case "delete" -> {
+                    deleteSession(parse(slice(args)));
+                    return;
+                }
+                default -> {
+                }
+            }
+        }
+        Opts o = parse(args);
+        Assemble.App app = Assemble.build(o.toAssemble());
+        if (o.prompt != null) {
+            runPumped(app, o.prompt, o);
+        } else {
+            repl(app, o);
+        }
+        app.onClose().run();
+    }
+
+    private record Opts(String prompt, String session, java.nio.file.Path dir, boolean thinking, boolean plan,
+                        boolean yolo, int turns, String provider, String model, boolean mem, boolean noSnapshot) {
+        Assemble.Options toAssemble() {
+            Assemble.Options a = new Assemble.Options();
+            a.dir = dir;
+            a.session = session;
+            a.thinking = thinking;
+            a.plan = plan;
+            a.yolo = yolo;
+            a.turns = turns;
+            a.provider = provider;
+            a.memoryOnly = mem;
+            a.noSnapshot = noSnapshot;
+            if (model != null) {
+                a.model = model;
+                a.modelSet = true;
+            }
+            return a;
+        }
+    }
+
+    private static Opts parse(String[] args) {
+        String prompt = null, session = null, model = null, provider = "auto";
+        Path dir = null;
+        boolean thinking = false, plan = false, yolo = true, mem = false, noSnap = false;
+        int turns = 0;
+        for (int i = 0; i < args.length; i++) {
+            String a = args[i];
+            switch (a) {
+                case "run" -> {
+                }
+                case "-p", "--prompt" -> prompt = args[++i];
+                case "-d", "--dir" -> dir = Path.of(args[++i]);
+                case "-s", "--session" -> session = args[++i];
+                case "--model" -> model = args[++i];
+                case "--provider" -> provider = args[++i];
+                case "--turns" -> turns = Integer.parseInt(args[++i]);
+                case "--thinking" -> thinking = true;
+                case "--plan" -> plan = true;
+                case "--no-yolo" -> yolo = false;
+                case "--mem" -> mem = true;
+                case "--no-snapshot" -> noSnap = true;
+                case "-h", "--help" -> {
+                    help();
+                    System.exit(0);
+                }
+                default -> {
+                    if (!a.startsWith("-") && prompt == null) prompt = a;
+                }
+            }
+        }
+        return new Opts(prompt, session, dir, thinking, plan, yolo, turns, provider, model, mem, noSnap);
+    }
+
+    /** headless 执行 + stdin 泵（审批口令即使在管道里也安全）。 */
+    private static void runPumped(Assemble.App app, String prompt, Opts o) throws Exception {
+        String sid = sessionId(app, o);
+        RunLog.adoptSession(sid); // CLI 单会话：把启动文件并入 harness-<sid>.log
+        dev.harnessj.ctx.Ctx rootCtx = dev.harnessj.ctx.Span.start(Ctx.background(), "CLI.Root");
+        dev.harnessj.ctx.Span root = rootCtx.get(dev.harnessj.ctx.Ctx.SPAN_KEY, dev.harnessj.ctx.Span.class);
+        AtomicBoolean done = new AtomicBoolean();
+        CountDownLatch latch = new CountDownLatch(1);
+        Thread.ofVirtual().start(() -> {
+            try {
+                app.engine().run(rootCtx, sid, prompt);
+            } catch (Exception e) {
+                System.err.println("运行失败: " + e);
+            } finally {
+                if (root != null) root.end();
+                exportTrace(app, root, sid);
+                done.set(true);
+                latch.countDown();
+            }
+        });
+        pumpStdin(app, done, null, sid);
+        latch.await();
+    }
+
+    private static void repl(Assemble.App app, Opts o) throws Exception {
+        System.out.println("harness-j REPL — 多轮持久会话；运行中直接输入即注入(下一轮转向)；"
+                + "/stop 中断 | /approve|/reject <id> | /answer <id> <ans> | /sessions | /exit");
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        String sid = sessionId(app, o);
+        RunLog.adoptSession(sid); // CLI 单会话：把启动文件并入 harness-<sid>.log
+        AtomicBoolean running = new AtomicBoolean();
+        Ctx[] current = {null};
+        // Ctrl+C：运行中→取消当前任务(状态安全落库可续)；空闲→退出。
+        try {
+            sun.misc.Signal.handle(new sun.misc.Signal("INT"), sig -> {
+                if (running.get() && current[0] != null) {
+                    current[0].cancel("user-interrupt");
+                    System.out.println("\n(已发送中断，当前轮收尾中…再按 Ctrl+C 或输入 /exit 退出)");
+                } else {
+                    System.out.println("\nbye");
+                    System.exit(0);
+                }
+            });
+        } catch (Throwable noSignal) { /* 部分平台不支持，退回 /stop */ }
+
+        while (true) {
+            System.out.print(running.get() ? "harness[运行中·可注入]> " : "harness> ");
+            System.out.flush();
+            String line = in.readLine();
+            if (line == null) break;
+            line = line.trim();
+            if (line.isEmpty()) continue;
+            if (line.equals("/exit") || line.equals("/quit")) break;
+            if (line.equals("/stop")) {
+                if (current[0] != null && running.get()) {
+                    current[0].cancel("user-stop");
+                    System.out.println("(已中断，任务状态已落库——输入内容可继续)");
+                }
+                continue;
+            }
+            if (line.equals("/sessions")) {
+                printSessions(app.store());
+                continue;
+            }
+            if (handleCommand(app, line)) continue;
+
+            if (running.get()) {
+                // 运行中注入：直接落库为 user 消息，引擎每轮重载投影，下一轮即可看到并转向。
+                app.store().appendMessage(sid, dev.harnessj.schema.Message.user(dev.harnessj.schema.Ids.next(), line));
+                System.out.println("(已注入，引擎下一轮响应)");
+                continue;
+            }
+            startRun(app, sid, line, running, current);
+        }
+        // stdin EOF：等待在途任务收尾后再退出（管道场景不丢消息）。
+        while (running.get()) Thread.sleep(100);
+    }
+
+    private static void startRun(Assemble.App app, String sid, String input,
+                                 AtomicBoolean running, Ctx[] current) {
+        running.set(true);
+        Ctx rootCtx = dev.harnessj.ctx.Span.start(Ctx.background(), "CLI.Root");
+        current[0] = rootCtx;
+        dev.harnessj.ctx.Span root = rootCtx.get(dev.harnessj.ctx.Ctx.SPAN_KEY, dev.harnessj.ctx.Span.class);
+        Thread.ofVirtual().start(() -> {
+            try {
+                app.engine().run(rootCtx, sid, input);
+            } catch (Exception e) {
+                System.err.println("运行失败: " + e);
+            } finally {
+                if (root != null) root.end();
+                exportTrace(app, root, sid);
+                current[0] = null;
+                running.set(false);
+                // 竞态兜底：注入恰发生在引擎出口检查之后 → 自动续跑消费之。
+                if (hasUnanswered(app.store(), sid)) {
+                    startRun(app, sid, null, running, current);
+                }
+            }
+        });
+    }
+
+    /** 最后一条非 observation 的 user 是否新于最后一条 assistant。 */
+    private static boolean hasUnanswered(dev.harnessj.store.SessionStore store, String sid) {
+        String lastUser = null, lastAssistant = null;
+        for (var m : store.messages(sid)) {
+            if (m.role() == dev.harnessj.schema.Message.Role.USER && !m.isObservation()) lastUser = m.id();
+            if (m.role() == dev.harnessj.schema.Message.Role.ASSISTANT) lastAssistant = m.id();
+        }
+        return lastUser != null && (lastAssistant == null || lastUser.compareTo(lastAssistant) > 0);
+    }
+
+    /** 运行期间读取命令行（headless 用独立线程泵）；普通行注入会话实现运行中转向。 */
+    private static void pumpStdin(Assemble.App app, AtomicBoolean done, BufferedReader in, String sid) throws Exception {
+        BufferedReader r = in != null ? in : new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        String line;
+        while (!done.get()) {
+            if (!r.ready()) {
+                Thread.sleep(50);
+                continue;
+            }
+            if ((line = r.readLine()) == null) {
+                break;
+            }
+            if (!line.isBlank() && !handleCommand(app, line.trim())) {
+                app.store().appendMessage(sid, dev.harnessj.schema.Message.user(
+                        dev.harnessj.schema.Ids.next(), line.trim()));
+                System.out.println("(已注入，引擎下一轮响应)");
+            }
+        }
+    }
+
+    private static boolean handleCommand(Assemble.App app, String line) {
+        if (line.startsWith("/approve ")) {
+            String[] f = line.split("\\s+");
+            app.approvals().resolve(f[1],
+                    f.length > 2 && f[2].equals("always")
+                            ? dev.harnessj.permission.ApprovalManager.Reply.APPROVE_ALWAYS
+                            : dev.harnessj.permission.ApprovalManager.Reply.APPROVE_ONCE,
+                    null);
+            return true;
+        }
+        if (line.startsWith("/reject ")) {
+            app.approvals().resolve(line.split("\\s+")[1],
+                    dev.harnessj.permission.ApprovalManager.Reply.REJECT, null);
+            return true;
+        }
+        if (line.startsWith("/answer ")) {
+            String[] f = line.split("\\s+", 3);
+            app.questions().resolve(f[1], List.of(f.length > 2 ? f[2] : ""));
+            return true;
+        }
+        return false;
+    }
+
+    private static void bench(Opts o) {
+        Assemble.Options ao = o.toAssemble();
+        BenchmarkRunner.EngineFactory factory = (sandbox, turns) -> (sessionId, prompt) -> {
+            Assemble.Options bo = new Assemble.Options();
+            bo.dir = sandbox;
+            bo.session = sessionId;
+            bo.turns = turns > 0 ? turns : 8;
+            bo.memoryOnly = true;
+            bo.noSnapshot = true;
+            bo.yolo = true;
+            bo.scriptedClient = o.provider.equals("mock") || o.provider.equals("auto")
+                    ? benchScript(prompt) : null;
+            bo.provider = bo.scriptedClient != null ? "mock" : o.provider;
+            Assemble.App app = Assemble.build(bo);
+            try {
+                app.engine().run(Ctx.background(), sessionId, prompt);
+                return app.store().session(sessionId).map(Session::totalCost).orElse(0d);
+            } finally {
+                app.onClose().run();
+            }
+        };
+        long t0 = System.currentTimeMillis();
+        var results = BenchmarkRunner.run(BenchmarkRunner.builtinCases(), factory);
+        System.out.print(BenchmarkRunner.report(results));
+        System.out.println("总耗时 " + (System.currentTimeMillis() - t0) + "ms");
+    }
+
+    /** 离线基准的确定性 agent 脚本（联网带 key 时 bench 走真实模型）。 */
+    private static dev.harnessj.llm.MockLlmClient benchScript(String prompt) {
+        String path = prompt.contains("NOTES") ? "NOTES.md" : "config.txt";
+        String content = prompt.contains("NOTES") ? "# NOTES\nTODO: implement\n" : "line1\n  v = \"2.0.0\"\nline3\n";
+        return new dev.harnessj.llm.MockLlmClient()
+                .then(new dev.harnessj.schema.LlmEvent.ToolCallReady("b1", "write_file",
+                                "{\"path\":\"" + path + "\",\"content\":" + quote(content) + "}"),
+                        new dev.harnessj.schema.LlmEvent.Finish(Message.FINISH_TOOL_CALLS, new Message.Usage(10, 5, 0, 0, 0)))
+                .then(new dev.harnessj.schema.LlmEvent.Finish(Message.FINISH_STOP, new Message.Usage(10, 3, 0, 0, 0)));
+    }
+
+    private static String quote(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"") + "\"";
+    }
+
+    private static void revert(Opts o) {
+        Assemble.Options ao = o.toAssemble();
+        ao.yolo = true;
+        Assemble.App app = Assemble.build(ao);
+        try {
+            String sid = sessionId(app, o);
+            List<String> hashes = new ArrayList<>();
+            for (Message m : app.store().messages(sid)) {
+                for (Part p : m.parts()) {
+                    if (p instanceof Part.StepFinish sf && sf.snapshotHash() != null) hashes.add(sf.snapshotHash());
+                }
+            }
+            if (hashes.isEmpty()) {
+                System.out.println("该会话没有快照记录（可能 --no-snapshot 或无 git）");
+                return;
+            }
+            String to = hashes.get(hashes.size() - 1); // 最后一轮开始前的状态 = 撤销最后一轮
+            app.snapshots().revert(to);
+            System.out.println("已撤销到 " + to.substring(0, Math.min(8, to.length())) + "（最后一轮之前的工作区状态）");
+        } finally {
+            app.onClose().run();
+        }
+    }
+
+    private static void sessions(Opts o) {
+        Assemble.Options ao = o.toAssemble();
+        Assemble.App app = Assemble.build(ao);
+        try {
+            printSessions(app.store());
+        } finally {
+            app.onClose().run();
+        }
+    }
+
+    /** harness delete -s <session> —— 删会话（消息/事件/任务/待办一并清除，不可恢复）。 */
+    private static void deleteSession(Opts o) {
+        if (o.session == null) {
+            System.err.println("用法: harness delete -s <session>   （先 harness sessions 看列表）");
+            return;
+        }
+        Assemble.App app = Assemble.build(o.toAssemble());
+        try {
+            System.out.println(app.store().deleteSession(o.session)
+                    ? "已删除会话 " + o.session : "会话不存在 " + o.session);
+        } finally {
+            app.onClose().run();
+        }
+    }
+
+    private static void printSessions(SessionStore store) {
+        for (Session s : store.listSessions()) {
+            System.out.printf("%-28s %-40s turns=%-4d in=%-8d cache=%d/%d out=%-6d hit=%.0f%% updated=%s%n",
+                    s.id(), s.workDir(), s.turns(), s.inputTokens(), s.cacheRead(), s.cacheWrite(),
+                    s.outputTokens(), Math.max(0, s.cacheHitRate()), s.updatedAt());
+        }
+    }
+
+    private static String sessionId(Assemble.App app, Opts o) {
+        if (o.session != null) return o.session;
+        return app.store().listSessions().stream().findFirst().map(Session::id).orElse("default-" + Ids.next());
+    }
+
+    private static void exportTrace(Assemble.App app, dev.harnessj.ctx.Span root, String sid) {
+        if (root == null) return;
+        try {
+            Path f = dev.harnessj.observability.Tracer.export(root, app.dataDir(), sid);
+            System.out.println("[trace] " + f);
+        } catch (Exception ignore) {
+        }
+    }
+
+    private static String[] slice(String[] args) {
+        return java.util.Arrays.copyOfRange(args, 1, args.length);
+    }
+
+    private static void help() {
+        System.out.println("""
+                harness [run] -p "<指令>" [-d dir] [-s session] [--thinking] [--plan] [--turns N]
+                        [--no-yolo] [--provider openai|anthropic|mock] [--model m] [--mem] [--no-snapshot]
+                  harness -d <dir>           # 交互 REPL：多轮持久会话；运行中输入=注入转向；/stop 或 Ctrl+C 中断
+                  harness serve [port]       # HTTP + SSE (默认 48080)
+                  harness bench              # 基准跑分（离线用确定性脚本，带 key 走真模型）
+                  harness revert -s <sid>    # git 影子快照撤销最后一轮
+                  harness sessions
+                  harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
+                provider=auto: 检测到 *_API_KEY 用真实模型，否则内置 mock 演示。""");
+    }
+}

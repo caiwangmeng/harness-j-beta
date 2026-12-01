@@ -1,0 +1,72 @@
+#!/bin/bash
+# harness-j —— Agent Harness 启动器
+#   harness-j                启动 Web 控制台(后台)并自动打开浏览器；当前目录 = Agent 工作区
+#   harness-j <子命令...>    透传给 CLI，如: harness-j run -p "任务" / sessions / bench / serve 5000
+set -u
+
+HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j}"
+JAR="$HARNESS_J_HOME/harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar"
+CONF="$HARNESS_J_HOME/config/harness.conf"
+WEB_DIR="${HARNESS_WEB_DIR:-/Users/apple/soft/ai/harness-front/harness-h5}"
+PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
+LOG_FILE="${HARNESS_LOG_FILE:-$HOME/.harness-j.log}"
+PORT="${HARNESS_PORT:-48080}"
+
+# 载入配置（JAVA_HOME / HARNESS_API_KEY / HARNESS_MODEL ...，env 已设置的优先）
+if [ -f "$CONF" ]; then
+  set -a; . "$CONF"; set +a
+fi
+JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+
+# ---- 系统代理透传 ----
+# macOS 的系统代理（scutil --proxy）只有走 SystemConfiguration 的程序才会用：JVM 会用，
+# 但 bash 子进程里的 curl/git/mvn/npm 只认 http(s)_proxy 环境变量 → 直连被 RST，
+# 表现为「同一台机器终端里能访问、Agent 里 curl 静默失败」。这里把系统代理导出给子进程。
+if [ -z "${https_proxy:-}" ] && [ -z "${HTTPS_PROXY:-}" ] && command -v scutil >/dev/null 2>&1; then
+  PXY=$(scutil --proxy | awk '
+    /HTTPSEnable *: *1/ {he=1} /HTTPSProxy/ {hh=$3} /HTTPSPort/ {hp=$3}
+    /SOCKSEnable *: *1/ {se=1} /SOCKSProxy/ {sh=$3} /SOCKSPort/ {sp=$3}
+    END { if (he && hh && hp) print "http://" hh ":" hp;
+          else if (se && sh && sp) print "socks5h://" sh ":" sp }')
+  if [ -n "$PXY" ]; then
+    export http_proxy="$PXY" https_proxy="$PXY" all_proxy="$PXY"
+    export no_proxy="${no_proxy:-localhost,127.0.0.1,::1,.local,.internal}"
+    echo "[proxy] 子进程继承系统代理: $PXY"
+  fi
+fi
+
+# ---- 带参数：透传 CLI（前台） ----
+if [ "$#" -gt 0 ]; then
+  exec "$JAVA_BIN" -jar "$JAR" "$@"
+fi
+
+# ---- 无参数：启动/复用后台 Web 控制台 ----
+if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+  echo "harness-j 已在运行 (pid $(cat "$PID_FILE")) → http://localhost:$PORT"
+  open "http://localhost:$PORT"
+  exit 0
+fi
+if [ ! -f "$JAR" ]; then
+  echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && mvn -q package -DskipTests"; exit 1
+fi
+if command -v lsof >/dev/null && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "端口 $PORT 已被其它进程占用，可先执行 harness-j-stop 或用 HARNESS_PORT=5000 harness-j"; exit 1
+fi
+
+export HARNESS_WEB_DIR="$WEB_DIR"
+# 后台启动 serve；当前工作目录即 Agent 工作区
+nohup "$JAVA_BIN" -jar "$JAR" serve "$PORT" >>"$LOG_FILE" 2>&1 &
+echo $! > "$PID_FILE"
+
+# 等待就绪（最多 25s）
+for _ in $(seq 1 50); do
+  curl -s -m 1 "http://localhost:$PORT/" >/dev/null 2>&1 && break
+  sleep 0.5
+done
+if ! curl -s -m 1 "http://localhost:$PORT/" >/dev/null 2>&1; then
+  echo "启动失败，查看日志：tail -50 $LOG_FILE"; exit 1
+fi
+
+echo "harness-j 已启动  pid=$(cat "$PID_FILE")  工作区=${PWD}"
+echo "  →  http://localhost:$PORT   (日志: ${LOG_FILE}，停止: harness-j-stop)"
+open "http://localhost:$PORT"

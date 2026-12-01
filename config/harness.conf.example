@@ -1,0 +1,6 @@
+# 复制为 harness.conf 并填入真实值（chmod 600 harness.conf）
+JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
+HARNESS_PROVIDER=anthropic          # anthropic | openai | mock
+HARNESS_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1
+HARNESS_API_KEY=sk-xxxxxxxxxxxxxxxx
+HARNESS_MODEL=auto

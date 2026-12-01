@@ -1,0 +1,460 @@
+package dev.harnessj.store;
+
+import dev.harnessj.schema.Ids;
+import dev.harnessj.schema.Message;
+import dev.harnessj.schema.MessageJson;
+import dev.harnessj.schema.Part;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * SQLite(WAL) 事件溯源版 SessionStore —— 持久化优先的真身。[JC F-23][OC core/session/{sql,projector,event}.ts]
+ *
+ * <p>表：session/message(投影,data JSON)/event(append-only, per-session seq)/task/grant/todo。
+ * 写路径：改投影 + 同事务写 event 行；读路径全走投影。单连接 + synchronized 写者串行（等效单写者队列）。
+ */
+public final class SqliteSessionStore implements SessionStore, AutoCloseable {
+
+    private final Connection db;
+
+    public SqliteSessionStore(Path file) {
+        try {
+            Files.createDirectories(file.getParent());
+            try { Class.forName("org.sqlite.JDBC"); } catch (ClassNotFoundException ignore) {}
+            this.db = DriverManager.getConnection("jdbc:sqlite:" + file);
+            try (Statement st = db.createStatement()) {
+                st.execute("PRAGMA journal_mode=WAL");
+                st.execute("PRAGMA busy_timeout=5000");
+                st.execute("PRAGMA foreign_keys=ON");
+                st.execute("""
+                        CREATE TABLE IF NOT EXISTS session(
+                          id TEXT PRIMARY KEY, workdir TEXT, model TEXT, title TEXT,
+                          turns INTEGER DEFAULT 0,
+                          cost REAL DEFAULT 0, tin INTEGER DEFAULT 0, tout INTEGER DEFAULT 0,
+                          cache_r INTEGER DEFAULT 0, cache_w INTEGER DEFAULT 0,
+                          created INTEGER, updated INTEGER)""");
+                st.execute("""
+                        CREATE TABLE IF NOT EXISTS message(
+                          id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                          data TEXT NOT NULL)""");
+                st.execute("CREATE INDEX IF NOT EXISTS msg_sid ON message(session_id, seq)");
+                st.execute("""
+                        CREATE TABLE IF NOT EXISTS event(
+                          seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT,
+                          payload TEXT, ts INTEGER)""");
+                st.execute("""
+                        CREATE TABLE IF NOT EXISTS task(
+                          id TEXT PRIMARY KEY, session_id TEXT, data TEXT NOT NULL)""");
+                st.execute("CREATE TABLE IF NOT EXISTS grant_row(tool TEXT, pattern TEXT)");
+                st.execute("CREATE TABLE IF NOT EXISTS todo(session_id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+                migrate(st);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("sqlite init failed", e);
+        }
+    }
+
+    /** 老库补列：session.turns（轮次）+ cache_r/cache_w（缓存分档），并一次性回填历史值。 */
+    private static void migrate(Statement st) throws java.sql.SQLException {
+        List<String> cols = new ArrayList<>();
+        try (ResultSet rs = st.executeQuery("PRAGMA table_info(session)")) {
+            while (rs.next()) cols.add(rs.getString("name"));
+        }
+        boolean added = false;
+        for (String[] col : new String[][]{{"turns", "INTEGER DEFAULT 0"},
+                {"cache_r", "INTEGER DEFAULT 0"}, {"cache_w", "INTEGER DEFAULT 0"}}) {
+            if (!cols.contains(col[0])) {
+                st.execute("ALTER TABLE session ADD COLUMN " + col[0] + " " + col[1]);
+                added = true;
+            }
+        }
+        if (!added) return;
+        backfill(st);
+    }
+
+    /**
+     * 历史值回填（只在新列刚建出来时跑一次）：
+     * 轮次 = assistant 消息数（压缩摘要除外）；token 四档由 message.usage 求和重算——
+     * 旧 tin 把缓存读并进了输入，必须拆出来，口径才与「未缓存输入」一致。无 JSON1 即跳过，不阻断启动。
+     */
+    private static void backfill(Statement st) {
+        try {
+            st.execute("""
+                    UPDATE session SET turns = (
+                      SELECT COUNT(*) FROM message m
+                       WHERE m.session_id = session.id
+                         AND json_extract(m.data, '$.role') = 'ASSISTANT'
+                         AND COALESCE(json_extract(m.data, '$.summary'), 0) <> 1)""");
+            st.execute("""
+                    UPDATE session SET
+                      tin     = COALESCE((SELECT SUM(json_extract(m.data,'$.usage.input')) FROM message m WHERE m.session_id = session.id), 0),
+                      cache_r = COALESCE((SELECT SUM(json_extract(m.data,'$.usage.cacheRead')) FROM message m WHERE m.session_id = session.id), 0),
+                      cache_w = COALESCE((SELECT SUM(json_extract(m.data,'$.usage.cacheWrite')) FROM message m WHERE m.session_id = session.id), 0),
+                      tout    = COALESCE((SELECT SUM(json_extract(m.data,'$.usage.output') + COALESCE(json_extract(m.data,'$.usage.reasoning'), 0)) FROM message m WHERE m.session_id = session.id), 0)""");
+        } catch (Exception legacy) {
+            // 忽略：回填只是锦上添花
+        }
+    }
+
+    @Override
+    public synchronized Session create(String id, String workDir, String model) {
+        long now = System.currentTimeMillis();
+        // OR IGNORE：重复 create 不得清零已累计的 turns/cost/tin/tout。
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT OR IGNORE INTO session(id,workdir,model,title,created,updated) VALUES(?,?,?,?,?,?)")) {
+            ps.setString(1, id);
+            ps.setString(2, workDir);
+            ps.setString(3, model);
+            ps.setString(4, "new session");
+            ps.setLong(5, now);
+            ps.setLong(6, now);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        return Session.create(id, workDir, model);
+    }
+
+    @Override
+    public Optional<Session> session(String id) {
+        try (PreparedStatement ps = db.prepareStatement("SELECT * FROM session WHERE id=?")) {
+            ps.setString(1, id);
+            ResultSet rs = ps.executeQuery();
+            return rs.next() ? Optional.of(rowToSession(rs)) : Optional.empty();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public List<Session> listSessions() {
+        List<Session> out = new ArrayList<>();
+        try (Statement st = db.createStatement(); ResultSet rs = st.executeQuery(
+                "SELECT * FROM session ORDER BY updated DESC")) {
+            while (rs.next()) out.add(rowToSession(rs));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        return out;
+    }
+
+    private static Session rowToSession(ResultSet rs) throws java.sql.SQLException {
+        return new Session(rs.getString("id"), rs.getString("workdir"), rs.getString("model"),
+                rs.getString("title"), rs.getLong("turns"), rs.getDouble("cost"), rs.getLong("tin"),
+                rs.getLong("cache_r"), rs.getLong("cache_w"), rs.getLong("tout"),
+                java.time.Instant.ofEpochMilli(rs.getLong("created")), java.time.Instant.ofEpochMilli(rs.getLong("updated")));
+    }
+
+    @Override
+    public synchronized void updateSession(Session s) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE session SET title=?,turns=?,cost=?,tin=?,cache_r=?,cache_w=?,tout=?,model=?,updated=? WHERE id=?")) {
+            ps.setString(1, s.title());
+            ps.setLong(2, s.turns());
+            ps.setDouble(3, s.totalCost());
+            ps.setLong(4, s.inputTokens());
+            ps.setLong(5, s.cacheRead());
+            ps.setLong(6, s.cacheWrite());
+            ps.setLong(7, s.outputTokens());
+            ps.setString(8, s.model());
+            ps.setLong(9, System.currentTimeMillis());
+            ps.setString(10, s.id());
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized boolean deleteSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return false;
+        boolean removed = false;
+        try {
+            db.setAutoCommit(false);
+            try (PreparedStatement ps = db.prepareStatement("DELETE FROM session WHERE id=?")) {
+                ps.setString(1, sessionId);
+                removed = ps.executeUpdate() > 0;
+            }
+            for (String sql : new String[]{"DELETE FROM message WHERE session_id=?",
+                    "DELETE FROM event WHERE session_id=?", "DELETE FROM task WHERE session_id=?",
+                    "DELETE FROM todo WHERE session_id=?"}) {
+                try (PreparedStatement ps = db.prepareStatement(sql)) {
+                    ps.setString(1, sessionId);
+                    ps.executeUpdate();
+                }
+            }
+            db.commit();
+        } catch (Exception e) {
+            try {
+                db.rollback();
+            } catch (Exception ignore) {
+            }
+            throw new RuntimeException(e);
+        } finally {
+            try {
+                db.setAutoCommit(true);
+            } catch (Exception ignore) {
+            }
+        }
+        return removed;
+    }
+
+    @Override
+    public synchronized Message appendMessage(String sessionId, Message msg) {
+        Message stored = (msg.id() == null || msg.id().isBlank())
+                ? new Message(Ids.next(), msg.role(), msg.toolCallId(), msg.parts(), msg.usage(),
+                msg.finishReason(), msg.summary(), msg.createdAt())
+                : msg;
+        try {
+            long seq = nextSeq(sessionId);
+            try (PreparedStatement ps = db.prepareStatement("INSERT INTO message(id,session_id,seq,data) VALUES(?,?,?,?)")) {
+                ps.setString(1, stored.id());
+                ps.setString(2, sessionId);
+                ps.setLong(3, seq);
+                ps.setString(4, MessageJson.toJson(stored));
+                ps.executeUpdate();
+            }
+            logEvent(sessionId, "message.appended", "{\"id\":\"" + stored.id() + "\"}");
+            try (PreparedStatement ps = db.prepareStatement("UPDATE session SET updated=? WHERE id=?")) {
+                ps.setLong(1, System.currentTimeMillis());
+                ps.setString(2, sessionId);
+                ps.executeUpdate();
+            }
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        return stored;
+    }
+
+    private long nextSeq(String sessionId) throws java.sql.SQLException {
+        try (PreparedStatement ps = db.prepareStatement("SELECT COALESCE(MAX(seq),0)+1 FROM message WHERE session_id=?")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            return rs.next() ? rs.getLong(1) : 1;
+        }
+    }
+
+    @Override
+    public synchronized void replaceMessage(String sessionId, Message msg) {
+        try (PreparedStatement ps = db.prepareStatement("UPDATE message SET data=? WHERE id=? AND session_id=?")) {
+            ps.setString(1, MessageJson.toJson(msg));
+            ps.setString(2, msg.id());
+            ps.setString(3, sessionId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void appendPart(String sessionId, String messageId, Part part) {
+        messages(sessionId).stream().filter(m -> m.id().equals(messageId)).findFirst().ifPresent(m -> {
+            List<Part> ps = new ArrayList<>(m.parts());
+            ps.add(part);
+            replaceMessage(sessionId, m.withParts(ps));
+        });
+    }
+
+    @Override
+    public synchronized void updateToolState(String sessionId, String messageId, String callId, Part.ToolState state) {
+        messages(sessionId).stream().filter(m -> m.id().equals(messageId)).findFirst().ifPresent(m -> {
+            List<Part> ps = new ArrayList<>();
+            for (Part p : m.parts()) {
+                if (p instanceof Part.ToolCallPart tc && tc.callId().equals(callId)) ps.add(tc.withState(state));
+                else ps.add(p);
+            }
+            replaceMessage(sessionId, m.withParts(ps));
+        });
+    }
+
+    @Override
+    public List<Message> messages(String sessionId) {
+        List<Message> out = new ArrayList<>();
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT data FROM message WHERE session_id=? ORDER BY seq")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            while (rs.next()) out.add(MessageJson.fromJson(rs.getString(1)));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        return out;
+    }
+
+    @Override
+    public List<Message> workingMemory(String sessionId) {
+        return Projection.workingMemory(messages(sessionId));
+    }
+
+    @Override
+    public synchronized void enqueueTask(String sessionId, Task task) {
+        String id = switch (task) {
+            case Task.Compaction c -> c.taskId();
+            case Task.Subtask s -> s.taskId();
+        };
+        try (PreparedStatement ps = db.prepareStatement("INSERT OR REPLACE INTO task(id,session_id,data) VALUES(?,?,?)")) {
+            ps.setString(1, id);
+            ps.setString(2, sessionId);
+            ps.setString(3, task instanceof Task.Compaction c
+                    ? "c:" + c.auto() + ":" + c.overflow()
+                    : "s:" + ((Task.Subtask) task).subagentType());
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public List<Task> peekTasks(String sessionId) {
+        List<Task> out = new ArrayList<>();
+        try (PreparedStatement ps = db.prepareStatement("SELECT id,data FROM task WHERE session_id=?")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            while (rs.next()) {
+                String id = rs.getString("id");
+                String data = rs.getString("data");
+                if (data.startsWith("c:")) {
+                    String[] f = data.split(":");
+                    out.add(new Task.Compaction(id, Boolean.parseBoolean(f[1]), Boolean.parseBoolean(f[2])));
+                } else {
+                    out.add(new Task.Subtask(id, "", "", null));
+                }
+            }
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        return out;
+    }
+
+    @Override
+    public synchronized void completeTask(String sessionId, String taskId) {
+        try (PreparedStatement ps = db.prepareStatement("DELETE FROM task WHERE id=?")) {
+            ps.setString(1, taskId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void appendEvent(String sessionId, String type, String payloadJson) {
+        logEvent(sessionId, type, payloadJson);
+    }
+
+    private void logEvent(String sessionId, String type, String payload) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT INTO event(session_id,type,payload,ts) VALUES(?,?,?,?)")) {
+            ps.setString(1, sessionId);
+            ps.setString(2, type);
+            ps.setString(3, payload);
+            ps.setLong(4, System.currentTimeMillis());
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void addUsage(String sessionId, double cost, long in, long cacheRd, long cacheWr, long out) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE session SET cost=cost+?, tin=tin+?, cache_r=cache_r+?, cache_w=cache_w+?, tout=tout+?, updated=? WHERE id=?")) {
+            ps.setDouble(1, cost);
+            ps.setLong(2, in);
+            ps.setLong(3, cacheRd);
+            ps.setLong(4, cacheWr);
+            ps.setLong(5, out);
+            ps.setLong(6, System.currentTimeMillis());
+            ps.setString(7, sessionId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void addTurns(String sessionId, long n) {
+        if (n <= 0) return;
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE session SET turns=turns+?, updated=? WHERE id=?")) {
+            ps.setLong(1, n);
+            ps.setLong(2, System.currentTimeMillis());
+            ps.setString(3, sessionId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void setTitle(String sessionId, String title) {
+        try (PreparedStatement ps = db.prepareStatement("UPDATE session SET title=? WHERE id=?")) {
+            ps.setString(1, title);
+            ps.setString(2, sessionId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void saveGrant(String tool, String pattern) {
+        try (PreparedStatement ps = db.prepareStatement("INSERT INTO grant_row(tool,pattern) VALUES(?,?)")) {
+            ps.setString(1, tool);
+            ps.setString(2, pattern);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public List<String[]> loadGrants() {
+        List<String[]> out = new ArrayList<>();
+        try (Statement st = db.createStatement(); ResultSet rs = st.executeQuery("SELECT tool,pattern FROM grant_row")) {
+            while (rs.next()) out.add(new String[]{rs.getString(1), rs.getString(2)});
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        return out;
+    }
+
+    @Override
+    public synchronized void saveTodos(String sessionId, String todosJson) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT INTO todo(session_id,data) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET data=excluded.data")) {
+            ps.setString(1, sessionId);
+            ps.setString(2, todosJson);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public String loadTodos(String sessionId) {
+        try (PreparedStatement ps = db.prepareStatement("SELECT data FROM todo WHERE session_id=?")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            return rs.next() ? rs.getString(1) : "[]";
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        try {
+            db.close();
+        } catch (Exception ignore) {
+        }
+    }
+}

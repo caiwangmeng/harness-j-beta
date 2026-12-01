@@ -1,0 +1,29 @@
+#!/bin/bash
+# harness-j-stop —— 停止后台的 harness-j Web 控制台
+PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
+
+kill_tree() {  # 杀掉 java 进程及其子进程（MCP/bash 等）
+  local p="$1"
+  for c in $(pgrep -P "$p" 2>/dev/null); do kill_tree "$c"; done
+  kill "$p" 2>/dev/null
+}
+
+if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+  PID=$(cat "$PID_FILE")
+  kill_tree "$PID"
+  for _ in $(seq 1 20); do kill -0 "$PID" 2>/dev/null || break; sleep 0.25; done
+  kill -9 "$PID" 2>/dev/null
+  rm -f "$PID_FILE"
+  echo "harness-j 已停止 (pid $PID)"
+  exit 0
+fi
+
+rm -f "$PID_FILE"
+# pid 文件缺失的兜底：按命令行特征找残留进程
+PIDS=$(pgrep -f "harness-cli-0.1.0-SNAPSHOT.jar serve" 2>/dev/null)
+if [ -n "$PIDS" ]; then
+  echo "$PIDS" | xargs kill 2>/dev/null
+  echo "harness-j 已停止 (pgrep: $PIDS)"
+else
+  echo "harness-j 未在运行"
+fi

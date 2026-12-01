@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>dev.harnessj</groupId>
+  <artifactId>harness-j-parent</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+  <packaging>pom</packaging>
+  <name>harness-j :: Agent Harness for LLM (Java 21)</name>
+  <description>为大模型写的微型操作系统。分层即模块：schema/ctx/event/llm/store/permission/tool/context/agent/engine/cli。详见 Harness概要设计-v2.md / Harness详细设计-v2.md。</description>
+
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <junit.version>5.10.2</junit.version>
+  </properties>
+
+  <modules>
+    <module>harness-schema</module>
+    <module>harness-ctx</module>
+    <module>harness-event</module>
+    <module>harness-llm</module>
+    <module>harness-store</module>
+    <module>harness-permission</module>
+    <module>harness-tool</module>
+    <module>harness-context</module>
+    <module>harness-agent</module>
+    <module>harness-engine</module>
+    <module>harness-observability</module>
+    <module>harness-snapshot</module>
+    <module>harness-eval</module>
+    <module>harness-multi-input</module>
+    <module>harness-cli</module>
+  </modules>
+
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.junit</groupId>
+        <artifactId>junit-bom</artifactId>
+        <version>${junit.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>com.fasterxml.jackson</groupId>
+        <artifactId>jackson-bom</artifactId>
+        <version>2.17.2</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-schema</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-ctx</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-event</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-llm</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-store</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-permission</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-tool</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-context</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-agent</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-engine</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-observability</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-snapshot</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-eval</artifactId><version>${project.version}</version></dependency>
+      <dependency><groupId>dev.harnessj</groupId><artifactId>harness-multi-input</artifactId><version>${project.version}</version></dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
+        <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin>
+        <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-shade-plugin</artifactId><version>3.5.3</version></plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>

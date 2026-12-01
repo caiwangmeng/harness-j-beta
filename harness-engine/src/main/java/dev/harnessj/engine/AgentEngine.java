@@ -1,0 +1,645 @@
+package dev.harnessj.engine;
+
+import dev.harnessj.agent.Agent;
+import dev.harnessj.agent.AgentRunner;
+import dev.harnessj.context.Compactor;
+import dev.harnessj.context.Overflow;
+import dev.harnessj.context.PromptComposer;
+import dev.harnessj.context.Recovery;
+import dev.harnessj.context.ReminderInjector;
+import dev.harnessj.context.SummaryCompactor;
+import dev.harnessj.ctx.Ctx;
+import dev.harnessj.ctx.Span;
+import dev.harnessj.event.EventBus;
+import dev.harnessj.event.Events;
+import dev.harnessj.llm.LlmClient;
+import dev.harnessj.llm.LlmException;
+import dev.harnessj.permission.ApprovalManager;
+import dev.harnessj.permission.DefaultPermissionEngine;
+import dev.harnessj.permission.PermissionEngine;
+import dev.harnessj.permission.Rule;
+import dev.harnessj.permission.RuleSet;
+import dev.harnessj.snapshot.SnapshotHook;
+import dev.harnessj.schema.Ids;
+import dev.harnessj.schema.LlmEvent;
+import dev.harnessj.schema.Message;
+import dev.harnessj.schema.Part;
+import dev.harnessj.schema.ToolDefinition;
+import dev.harnessj.store.Session;
+import dev.harnessj.store.SessionStore;
+import dev.harnessj.store.Task;
+import dev.harnessj.tool.BaseTool;
+import dev.harnessj.tool.ToolOutput;
+import dev.harnessj.tool.ToolRegistry;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * 核心引擎：一个无限循环（ReAct）+ 事件驱动拦截器。[JC F-01][详细设计 §2][OC session/prompt.ts:1081]
+ *
+ * <p>实现要点全部对齐设计文档：持久化优先（每轮从 store 重载）、三重退出条件、任务队列优先处理、
+ * Thinking 小黑屋双阶段、Fork-Join 并行工具（只读并发/涉写串行）、溢出三触发、steps 软着陆、
+ * Recovery 救援、Reminders 防死循环 + doom_loop 前置审批、中断孤儿清理、快照 track/退出 prune。
+ */
+public final class AgentEngine implements AgentRunner {
+
+    private final LlmClient llm;
+    private final ToolRegistry registry;
+    private final SessionStore store;
+    private final PermissionEngine permission;
+    private final ApprovalManager approvals;
+    private final PromptComposer composer;
+    private final Compactor compactor;
+    private final EngineConfig config;
+    private final EventBus bus;
+    private final SnapshotHook snapshots;
+    private final SummaryCompactor.CompactionService compactionService;
+
+    /**
+     * 单次 run 的可变状态（执行前 doom_loop 计数 + 审批拒绝标志）。
+     * 必须是 per-run 而非实例字段：serve 全局共用一个引擎，一旦 blocked 跨 run 残留，
+     * 之后每个会话的每轮都会在第一次工具调用后立刻 break（表现为「模型说要核查，然后没下文」）。
+     */
+    private static final class RunState {
+        volatile boolean blocked;
+        final Map<String, Integer> doom = new ConcurrentHashMap<>();
+    }
+
+    public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
+                       PermissionEngine permission, ApprovalManager approvals, EventBus bus,
+                       EngineConfig config) {
+        this(llm, registry, store, permission, approvals, bus, config, SnapshotHook.noop(), null);
+    }
+
+    public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
+                       PermissionEngine permission, ApprovalManager approvals, EventBus bus,
+                       EngineConfig config, SnapshotHook snapshots,
+                       SummaryCompactor.CompactionService compactionService) {
+        this.llm = llm;
+        this.registry = registry;
+        this.store = store;
+        this.permission = permission;
+        this.approvals = approvals;
+        this.composer = new PromptComposer();
+        this.compactor = Compactor.defaults();
+        this.bus = bus;
+        this.config = config;
+        this.snapshots = snapshots;
+        this.compactionService = compactionService;
+    }
+
+    // ------------------------------------------------------------------
+    //  public entry
+    // ------------------------------------------------------------------
+
+    public RunResult run(Ctx ctx, String sessionId, String userText) {
+        return run(ctx, sessionId, userText, null);
+    }
+
+    /**
+     * @param thinkingOverride 运行期覆盖慢思考开关（null = 沿用 EngineConfig 装配值）。
+     *                         页面按钮走这条，避免改动共享装配。
+     */
+    public RunResult run(Ctx ctx, String sessionId, String userText, Boolean thinkingOverride) {
+        if (userText != null) {
+            store.appendMessage(sessionId, Message.user(Ids.next(), userText));
+        }
+        bus.publish(new Events.RunStarted(sessionId, config.workDir().toString(), userText));
+        Ctx runCtx = Span.start(ctx, "Agent.Run");
+        Span root = runCtx.get(Ctx.SPAN_KEY, Span.class);
+        if (root != null) {
+            root.attribute("session", sessionId);
+            root.attribute("workdir", config.workDir().toString());
+            if (thinkingOverride != null) root.attribute("thinking", String.valueOf(thinkingOverride));
+        }
+        try {
+            return loop(runCtx, sessionId, thinkingOverride, new RunState());
+        } finally {
+            if (root != null) root.end();
+        }
+    }
+
+    @Override
+    public String runSubagent(Ctx ctx, Agent sub, String taskPrompt, Path workDir, String parentSessionId) {
+        // 全新上下文、物理隔离；只读工具沙箱 + 受限轮数 + 关闭慢思考。[JC F-09]
+        String sid = "sub-" + Ids.next();
+        store.create(sid, workDir.toString(), sub.model() != null ? sub.model() : config.model());
+        EngineConfig subCfg = new EngineConfig(sub.model() != null ? sub.model() : config.model(), config.limit(), workDir,
+                sub.enableThinking(), sub.planMode(), sub.maxTurns(), config.approvalTimeoutMs(), false);
+        AgentEngine subEngine = new AgentEngine(llm, subRegistry(), store, derivePermission(),
+                approvals, bus, subCfg);
+        subEngine.run(ctx, sid, taskPrompt);
+        // 子智能体的模型用量回计父会话（token 是 API 回传的真实消耗，父会话计量保持单调增）。
+        store.session(sid).ifPresent(sm -> {
+            if (parentSessionId != null && !parentSessionId.equals(sid)) {
+                store.addUsage(parentSessionId, sm.totalCost(), sm.inputTokens(), sm.cacheRead(),
+                        sm.cacheWrite(), sm.outputTokens());
+            }
+        });
+        // 取子会话最后一个 assistant 的 text 作浓缩报告。[OC task.ts:199]
+        List<Message> hist = store.messages(sid);
+        for (int i = hist.size() - 1; i >= 0; i--) {
+            if (hist.get(i).role() == Message.Role.ASSISTANT && !hist.get(i).text().isBlank()) {
+                return hist.get(i).text();
+            }
+        }
+        return "(子智能体无输出)";
+    }
+
+    // ------------------------------------------------------------------
+    //  main loop
+    // ------------------------------------------------------------------
+
+    private RunResult loop(Ctx ctx, String sessionId, Boolean thinkingOverride, RunState rs) {
+        ReminderInjector reminders = new ReminderInjector();
+        final boolean thinkOn = thinkingOverride != null ? thinkingOverride : config.enableThinking();
+        int turn = 0;
+        String stopReason = "natural";
+        try {
+            while (true) {
+                ctx.checkCancelled();
+                if (turn >= 5000) {
+                    stopReason = "safety_cap";
+                    break;
+                }
+                List<Message> history = buildHistory(sessionId);
+                Message lastAssistant = last(history, Message.Role.ASSISTANT);
+                Message lastUser = lastNonObservation(history, Message.Role.USER);
+
+                // 任务队列优先（compaction/subtask 是持久化任务消息）。[OC prompt.ts:1144]
+                List<Task> tasks = store.peekTasks(sessionId);
+                if (!tasks.isEmpty()) {
+                    handleTasks(ctx, sessionId, tasks);
+                    continue;
+                }
+
+                // 三重退出条件。[OC prompt.ts:1111-1130]
+                if (lastAssistant != null && !lastAssistant.hasUnresolvedTools()
+                        && (lastUser == null || lastAssistant.id().compareTo(lastUser.id()) > 0)
+                        && isFinishedText(lastAssistant)) {
+                    stopReason = "natural";
+                    break;
+                }
+
+                // 溢出预检（发送前）。[OC prompt.ts:1161]
+                if (lastAssistant != null && Overflow.isOverflow(lastAssistant.usage(), config.limit(),
+                        config.limit().maxOutputTokens())) {
+                    enqueueCompaction(sessionId, true, false);
+                    continue;
+                }
+
+                // 走到这里才是一次真实 LLM 轮次（任务/退出/溢出分支已 continue，不计数）。
+                turn++;
+                store.addTurns(sessionId, 1);   // 轮次落库（服务端真源累加，页面刷新后仍可见）
+                Ctx turnCtx = Span.start(ctx, "Turn-" + turn);
+                Span ts = turnCtx.get(Ctx.SPAN_KEY, Span.class);
+                if (ts != null) ts.attribute("context_message_count", history.size());
+
+                // steps 软着陆：到最后一步强制小黑屋（无工具，只准文本）。[OC max-steps.ts]
+                boolean lastStep = config.maxTurns() > 0 && turn == config.maxTurns();
+                bus.publish(new Events.TurnStarted(sessionId, turn, history.size()));
+
+                Message assistant = store.appendMessage(sessionId, Message.assistant(Ids.next()));
+
+                // Phase 1 慢思考（无工具小黑屋）。[JC F-02]
+                if (thinkOn && !lastStep) {
+                    streamOnce(turnCtx, sessionId, assistant, List.of(), reminders, true, rs);
+                }
+                // Phase 2 行动。
+                List<ToolDefinition> tools = lastStep ? List.of() : visibleTools();
+                boolean hadCalls = streamOnce(turnCtx, sessionId, assistant, tools, reminders, false, rs);
+                if (ts != null) ts.end();
+
+                if (rs.blocked) {
+                    stopReason = "blocked";
+                    break;
+                }
+                if (!hadCalls) {
+                    // 不立即 break：回到循环顶部重新判定。若用户在本次运行期间注入了新消息
+                    // （lastUser 新于 lastAssistant），三重退出条件不满足 → 自然进入下一轮响应之，
+                    // 实现运行中转向（steering）。无新消息则正常退出。[OC prompt.ts 每轮重载的红利]
+                    stopReason = lastStep ? "max_turns" : "natural";
+                    continue;
+                }
+            }
+        } catch (Ctx.CancelledException e) {
+            stopReason = "cancelled:" + e.getMessage();
+        } catch (LlmException e) {
+            stopReason = "llm_error:" + e.getMessage();
+            bus.publish(new Events.ErrorOccurred(sessionId, "loop", e.getMessage()));
+        } catch (Exception e) {
+            stopReason = "error:" + e;
+            bus.publish(new Events.ErrorOccurred(sessionId, "loop", String.valueOf(e)));
+        }
+        // 循环退出后 prune（机械剪枝轨，免费常态化）。[OC prompt.ts:1337]
+        if (compactionService != null) {
+            try {
+                SummaryCompactor.prune(store, sessionId);
+            } catch (Exception ignore) {
+            }
+        }
+        RunResult r = summarize(store.session(sessionId).orElse(null), turn, stopReason);
+        bus.publish(new Events.RunDone(sessionId, r.stopReason(), r.turns(), r.totalCost(),
+                r.inputTokens(), r.outputTokens(), null));
+        return r;
+    }
+
+    // ------------------------------------------------------------------
+    //  one LLM round: stream → parts → tools
+    // ------------------------------------------------------------------
+
+    private boolean streamOnce(Ctx ctx, String sessionId, Message assistant,
+                               List<ToolDefinition> tools, ReminderInjector reminders, boolean thinking,
+                               RunState rs) throws LlmException {
+        List<Message> history = buildHistory(sessionId);
+        publishBudget(sessionId, history, tools);
+        List<Call> calls = new ArrayList<>();
+        StringBuilder textBuf = new StringBuilder();
+        StringBuilder reasonBuf = new StringBuilder();
+        List<Part> newParts = new ArrayList<>();
+        Map<String, StringBuilder> argAcc = new HashMap<>();   // ToolInputDelta 分片缓冲 [OC processor.ts:320]
+        Map<String, String> nameAcc = new HashMap<>();
+        AtomicBoolean needsCompaction = new AtomicBoolean();
+        AtomicReference<Message.Usage> usageRef = new AtomicReference<>();
+
+        // 快照预捕获：流开始前 track（防工具先于捕获改动被漏）。[OC processor.ts:99-102]
+        String snapHash = !thinking ? snapshots.track() : null;
+
+        LlmClient.Request req = new LlmClient.Request(config.model(), history, tools, config.limit(),
+                new LlmClient.Request.Options(null, null, null, sessionId));
+        llm.stream(ctx, req, event -> {
+            ctx.checkCancelled(); // 取消在流期间也生效
+            switch (event) {
+                case LlmEvent.TextDelta td -> {
+                    textBuf.append(td.delta());
+                    bus.publish(new Events.TextDelta(sessionId, td.delta()));
+                }
+                case LlmEvent.ReasoningDelta rd -> {
+                    reasonBuf.append(rd.delta());
+                    // 标明这段推理是引擎的规划轮，还是模型自带的 thinking（后者不受慢思考开关控制）。
+                    bus.publish(new Events.ThinkingDelta(sessionId, rd.delta(), thinking ? "plan" : "model"));
+                }
+                case LlmEvent.ToolInputStart tis -> {
+                    argAcc.put(tis.callId(), new StringBuilder());
+                    nameAcc.put(tis.callId(), tis.name());
+                    newParts.add(new Part.ToolCallPart(tis.callId(), tis.name(), null,
+                            new Part.ToolState.Pending()));
+                }
+                case LlmEvent.ToolInputDelta tid ->
+                        argAcc.computeIfAbsent(tid.callId(), k -> new StringBuilder()).append(tid.fragment());
+                case LlmEvent.ToolCallReady tcr -> {
+                    StringBuilder acc = argAcc.get(tcr.callId());
+                    String args = tcr.argumentsJson() != null && !tcr.argumentsJson().isBlank()
+                            ? tcr.argumentsJson()
+                            : (acc == null ? "{}" : acc.toString());
+                    boolean replaced = false;
+                    for (int i = 0; i < newParts.size(); i++) {
+                        if (newParts.get(i) instanceof Part.ToolCallPart tc
+                                && tc.callId().equals(tcr.callId())) {
+                            newParts.set(i, new Part.ToolCallPart(tcr.callId(), tcr.name(), args,
+                                    new Part.ToolState.Running(System.currentTimeMillis())));
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        newParts.add(new Part.ToolCallPart(tcr.callId(), tcr.name(), args,
+                                new Part.ToolState.Running(System.currentTimeMillis())));
+                    }
+                    calls.add(new Call(tcr.callId(), tcr.name(), args));
+                    bus.publish(new Events.ToolCallStarted(sessionId, tcr.callId(), tcr.name(), preview(args)));
+                }
+                case LlmEvent.StepFinish sf -> usageRef.set(sf.usage());
+                case LlmEvent.Finish f -> {
+                    if (f.usage() != null) usageRef.set(f.usage());
+                    boolean over = Overflow.isOverflow(f.usage(), config.limit(), config.limit().maxOutputTokens());
+                    needsCompaction.set(over);
+                }
+                default -> { /* TextStart/End 等：缓冲即可 */ }
+            }
+        });
+
+        // 组装本 assistant 消息 parts（顺序：推理 → 文本 → 工具 → StepFinish 结算）。
+        if (!reasonBuf.isEmpty()) newParts.add(0, new Part.Reasoning(reasonBuf.toString(), 0, 0));
+        if (!textBuf.isEmpty()) newParts.add(thinking ? 0 : countToolPrefix(newParts), new Part.Text(textBuf.toString(), false));
+        if (!thinking) newParts.add(new Part.StepFinish(usageRef.get(), snapHash));
+        String finish = calls.isEmpty() ? Message.FINISH_STOP : Message.FINISH_TOOL_CALLS;
+        store.replaceMessage(sessionId, assistant.withParts(List.copyOf(newParts)).withFinish(finish, usageRef.get()));
+
+        if (thinking) return false; // Phase1 不执行工具
+
+        if (!calls.isEmpty()) {
+            executeToolCalls(ctx, sessionId, calls, reminders, rs);
+        }
+        // 流内溢出：落一个压缩任务，下一轮循环顶部优先处理（三触发点之一）。[OC processor.ts:475]
+        if (needsCompaction.get()) {
+            enqueueCompaction(sessionId, true, true);
+        }
+        return !calls.isEmpty();
+    }
+
+    // ------------------------------------------------------------------
+    //  tool execution (Fork-Join)
+    // ------------------------------------------------------------------
+
+    private void executeToolCalls(Ctx ctx, String sessionId, List<Call> calls, ReminderInjector reminders, RunState rs) {
+        Path workDir = config.workDir();
+        List<Message> history = buildHistory(sessionId);
+        boolean allReadOnly = calls.stream().allMatch(c -> registry.readOnly(c.name));
+        ToolOutput[] results = new ToolOutput[calls.size()];
+
+        if (allReadOnly && calls.size() > 1) {
+            try (ExecutorService ex = Executors.newVirtualThreadPerTaskExecutor()) {
+                List<CompletableFuture<Void>> fs = new ArrayList<>();
+                for (int i = 0; i < calls.size(); i++) {
+                    int idx = i;
+                    fs.add(CompletableFuture.runAsync(
+                            () -> results[idx] = runOneTool(ctx, sessionId, calls.get(idx), workDir, history, rs), ex));
+                }
+                CompletableFuture.allOf(fs.toArray(CompletableFuture[]::new)).join();
+            }
+        } else {
+            for (int i = 0; i < calls.size(); i++) {
+                results[i] = runOneTool(ctx, sessionId, calls.get(i), workDir, history, rs);
+            }
+        }
+        // 按发出顺序回填 observations（成对连续是 API 硬约束）。[JC 约束3]
+        for (int i = 0; i < calls.size(); i++) {
+            Call c = calls.get(i);
+            ToolOutput out = results[i];
+            Message updated = withToolState(sessionId, c, out);
+            if (updated != null) store.replaceMessage(sessionId, updated);
+            store.appendMessage(sessionId, Message.observation(Ids.next(), c.callId(), out.output()));
+            bus.publish(new Events.ToolCallDone(sessionId, c.callId(), c.name, out.isError(), preview(out.output()), false));
+            // 死循环探测：先写结果、后注入提醒。[JC F-15]
+            String warn = reminders.record(ReminderInjector.fingerprint(c.name, c.args), out.isError());
+            if (warn != null) {
+                store.appendMessage(sessionId, Message.user(Ids.next(), warn));
+                bus.publish(new Events.ReminderInjected(sessionId, warn));
+            }
+        }
+    }
+
+    private ToolOutput runOneTool(Ctx ctx, String sessionId, Call c, Path workDir, List<Message> history, RunState rs) {
+        Ctx toolCtx = Span.start(ctx, "Tool.Execute");
+        Span sp = toolCtx.get(Ctx.SPAN_KEY, Span.class);
+        if (sp != null) {
+            sp.attribute("tool", c.name);
+            sp.attribute("args", preview(c.args));
+        }
+        try {
+            // ① doom_loop 前置审批（执行前卡点，比事后警告更早拦截）。[OC shell.ts:352-377]
+            String fp = ReminderInjector.fingerprint(c.name, c.args);
+            int n = rs.doom.merge(fp, 1, Integer::sum);
+            if (n >= ReminderInjector.THRESHOLD) {
+                Rule.Decision dd = approvals.request(ctx, c.callId + "-doom", sessionId, "doom_loop",
+                        c.name, "同一调用已连续尝试 " + n + " 次，是否继续？", config.approvalTimeoutMs());
+                if (!dd.allowed()) {
+                    rs.blocked = !config.continueLoopOnDeny();
+                    return ToolOutput.error("操作被 doom_loop 拦截 (ERR_DOOM_LOOP): 已 " + n + " 次相同调用被叫停，请改变策略而非重试。");
+                }
+            }
+            // ② 权限决策：bash 走拆链 + arity；其余按工具键。工具内部可再细粒度 ask。
+            BaseTool.AskGateway ask = (tool, resource) -> gateFor(ctx, sessionId, c.callId, tool, resource, rs);
+            if ("bash".equals(c.name)) {
+                String cmd = extractCommand(c.args);
+                Rule.Decision d = permission.decideCommand(cmd);
+                if (d.action() == Rule.Action.DENY) {
+                    rs.blocked = !config.continueLoopOnDeny();
+                    return ToolOutput.error("命令被权限策略拒绝: " + d.reason());
+                }
+                if (d.action() == Rule.Action.ASK) {
+                    Rule.Decision r = approvals.request(ctx, c.callId, sessionId, "bash", cmd, d.reason(),
+                            config.approvalTimeoutMs());
+                    if (!r.allowed()) {
+                        rs.blocked = !config.continueLoopOnDeny();
+                        return ToolOutput.error("人工拒绝该命令: " + r.reason());
+                    }
+                }
+            }
+            ToolOutput out = registry.execute(toolCtx, sessionId, c.callId, workDir, c.name, c.args, history, ask);
+            if (!out.isError()) rs.doom.remove(fp);
+            else if (out.isError()) {
+                // Recovery 注入：错误码 → 救援指南。[JC F-14]
+                out = ToolOutput.error(Recovery.enhance(c.name, out.output()));
+            }
+            if (sp != null) sp.attribute("is_error", out.isError());
+            return out;
+        } finally {
+            if (sp != null) sp.end();
+        }
+    }
+
+    /** prompt 三段体积（字符）→ 事件 + event 表，供"该砍哪块"排障。 */
+    private void publishBudget(String sessionId, List<Message> history, List<ToolDefinition> tools) {
+        try {
+            int sys = 0, hist = 0;
+            for (Message m : history) {
+                int chars = m.text().length();
+                for (Part p : m.parts()) {
+                    if (p instanceof Part.ToolCallPart tc) {
+                        chars += tc.name().length() + (tc.arguments() == null ? 0 : tc.arguments().length());
+                    } else if (p instanceof Part.Reasoning r) {
+                        chars += r.text().length();
+                    }
+                }
+                if (m.role() == Message.Role.SYSTEM) sys += chars;
+                else hist += chars;
+            }
+            int tl = 0;
+            for (ToolDefinition d : tools) {
+                tl += d.name().length() + (d.description() == null ? 0 : d.description().length())
+                        + (d.inputSchemaJson() == null ? 0 : d.inputSchemaJson().length());
+            }
+            Events.PromptBudget b = new Events.PromptBudget(sessionId, sys, tl, hist, history.size());
+            bus.publish(b);
+            store.appendEvent(sessionId, "prompt_budget", "{\"system\":" + sys + ",\"tools\":" + tl
+                    + ",\"history\":" + hist + ",\"messages\":" + history.size() + "}");
+        } catch (Exception ignore) {
+            // 观测失败绝不阻断主循环
+        }
+    }
+
+    private BaseTool.AskGateway.Verdict gateFor(Ctx ctx, String sessionId, String callId, String tool, String resource,
+                                               RunState rs) {
+        Rule.Decision d = permission.decide(tool, resource);
+        if (d.allowed()) return BaseTool.AskGateway.Verdict.ALLOW;
+        if (d.action() == Rule.Action.DENY) return BaseTool.AskGateway.Verdict.DENY;
+        Rule.Decision r = approvals.request(ctx, callId + ":" + tool, sessionId, tool, resource, d.reason(),
+                config.approvalTimeoutMs());
+        if (!r.allowed()) rs.blocked = !config.continueLoopOnDeny();
+        return r.allowed() ? BaseTool.AskGateway.Verdict.ALLOW : BaseTool.AskGateway.Verdict.DENY;
+    }
+
+    private static String extractCommand(String argsJson) {
+        try {
+            var node = dev.harnessj.tool.ToolRegistry.mapper()
+                    .readTree(argsJson == null || argsJson.isBlank() ? "{}" : argsJson);
+            return node.path("command").asText(argsJson == null ? "" : argsJson);
+        } catch (Exception e) {
+            return argsJson == null ? "" : argsJson;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  helpers
+    // ------------------------------------------------------------------
+
+    private List<Message> buildHistory(String sessionId) {
+        List<Message> msgs = new ArrayList<>();
+        // system 按静态段分多条：Provider 据此在段尾打 cache_control（拼接结果与单条一致）。
+        for (String seg : composer.segments(config.workDir(), config.planMode())) {
+            msgs.add(Message.system(Ids.next(), seg));
+        }
+        msgs.addAll(store.workingMemory(sessionId));
+        return compactor.compact(msgs); // 发送前最终整形。[JC F-12]
+    }
+
+    private List<ToolDefinition> visibleTools() {
+        return permission.filterVisible(registry.getAvailableTools());
+    }
+
+    private ToolRegistry subRegistry() {
+        // 子智能体只读沙箱：read + bash（task/todowrite 由权限继承默认 deny 挡在可见集外）。[JC F-09]
+        ToolRegistry r = new ToolRegistry(new dev.harnessj.tool.Truncate(config.workDir().resolve(".harness")));
+        r.register(new dev.harnessj.tool.builtin.ReadTool());
+        r.register(new dev.harnessj.tool.builtin.BashTool());
+        r.register(new dev.harnessj.tool.builtin.WebFetchTool());   // 探路者最常需要抓文档
+        return r;
+    }
+
+    /** 权限继承：父 deny 集 + 防递归默认 deny(task/todowrite)。[OC subagent-permissions.ts:14-27] */
+    private PermissionEngine derivePermission() {
+        PermissionEngine parent = permission;
+        RuleSet deny = new RuleSet()
+                .add(new Rule("task", "*", Rule.Action.DENY))
+                .add(new Rule("todowrite", "*", Rule.Action.DENY))
+                .add(new Rule("write_file", "*", Rule.Action.DENY))
+                .add(new Rule("edit_file", "*", Rule.Action.DENY));
+        DefaultPermissionEngine derived = new DefaultPermissionEngine(RuleSet.yolo(), null, null);
+        return new PermissionEngine() {
+            @Override
+            public Rule.Decision decide(String tool, String resource) {
+                Rule.Decision p = parent.decide(tool, resource);
+                if (p.action() != Rule.Action.ALLOW) return p;
+                return derived.decide(tool, resource);
+            }
+
+            @Override
+            public void grant(String tool, String pattern, boolean persist) {
+                parent.grant(tool, pattern, persist);
+            }
+        };
+    }
+
+    private Message withToolState(String sessionId, Call c, ToolOutput out) {
+        List<Message> all = store.messages(sessionId);
+        for (Message m : all) {
+            if (m.toolCalls().stream().anyMatch(t -> t.callId().equals(c.callId))) {
+                List<Part> ps = new ArrayList<>();
+                for (Part p : m.parts()) {
+                    if (p instanceof Part.ToolCallPart tc && tc.callId().equals(c.callId)) {
+                        Part.ToolState st = out.isError()
+                                ? new Part.ToolState.Failed(System.currentTimeMillis(), out.output(), false)
+                                : new Part.ToolState.Completed(System.currentTimeMillis(), null, out.output());
+                        ps.add(tc.withState(st));
+                    } else {
+                        ps.add(p);
+                    }
+                }
+                return m.withParts(List.copyOf(ps));
+            }
+        }
+        return null;
+    }
+
+    private void enqueueCompaction(String sessionId, boolean auto, boolean overflow) {
+        store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow));
+    }
+
+    private void handleTasks(Ctx ctx, String sessionId, List<Task> tasks) throws Exception {
+        for (Task t : tasks) {
+            if (t instanceof Task.Compaction c) {
+                if (compactionService != null) {
+                    compactionService.compact(ctx, sessionId, c); // LLM 语义摘要轨。[F-24]
+                } else {
+                    runCompactionMarker(sessionId, c);
+                }
+            } else if (t instanceof Task.Subtask st) {
+                Agent sub = Agent.subagent(config.model());
+                String report = runSubagent(ctx, sub, st.prompt(), config.workDir(), sessionId);
+                store.appendMessage(sessionId, Message.user(Ids.next(),
+                        "<task id=\"" + st.taskId() + "\" state=\"completed\">\n" + report + "\n</task>"));
+            }
+            store.completeTask(sessionId, taskIdOf(t));
+        }
+    }
+
+    /** 无摘要服务时的降级：仅落已完成标记 + 续跑提示（机械视图压缩仍每轮生效）。 */
+    private void runCompactionMarker(String sessionId, Task.Compaction c) {
+        Message marker = new Message(Ids.next(), Message.Role.USER, null,
+                List.of(new Part.CompactionTask(c.auto(), c.overflow(), true, null)), null, null, false,
+                System.currentTimeMillis());
+        store.appendMessage(sessionId, marker);
+        if (c.auto()) {
+            store.appendMessage(sessionId, Message.user(Ids.next(), "（上下文已压缩）Continue if you have next steps."));
+        }
+    }
+
+    private static String taskIdOf(Task t) {
+        return t instanceof Task.Compaction c ? c.taskId() : ((Task.Subtask) t).taskId();
+    }
+
+    private static boolean isFinishedText(Message m) {
+        return Message.FINISH_STOP.equals(m.finishReason());
+    }
+
+    private static int countToolPrefix(List<Part> ps) {
+        int i = 0;
+        for (Part p : ps) {
+            if (p instanceof Part.Reasoning) i++;
+            else break;
+        }
+        return i;
+    }
+
+    private static String preview(String s) {
+        if (s == null) return "";
+        return s.length() <= 150 ? s : s.substring(0, 150) + "…";
+    }
+
+    private static Message last(List<Message> msgs, Message.Role role) {
+        Message found = null;
+        for (Message m : msgs) {
+            if (m.role() == role && (found == null || m.id().compareTo(found.id()) > 0)) found = m;
+        }
+        return found;
+    }
+
+    private static Message lastNonObservation(List<Message> msgs, Message.Role role) {
+        Message found = null;
+        for (Message m : msgs) {
+            if (m.role() == role && !m.isObservation() && (found == null || m.id().compareTo(found.id()) > 0)) found = m;
+        }
+        return found;
+    }
+
+    private RunResult summarize(Session s, int turns, String stopReason) {
+        return new RunResult(turns, stopReason,
+                s == null ? 0 : s.totalCost(), s == null ? 0 : s.inputTokens(), s == null ? 0 : s.outputTokens());
+    }
+
+    private record Call(String callId, String name, String args) {}
+
+    public record RunResult(int turns, String stopReason, double totalCost, long inputTokens, long outputTokens) {}
+}

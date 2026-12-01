@@ -1,0 +1,236 @@
+package dev.harnessj.store;
+
+import dev.harnessj.schema.Ids;
+import dev.harnessj.schema.Message;
+import dev.harnessj.schema.Part;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+/**
+ * 内存版会话存储：让引擎可即时冒烟跑通。SQLite(WAL) 事件溯源版是正式实现，
+ * 接口一致，替换装配即可（详细设计 §8.1）。并发用 per-session RWMutex + 深拷贝视图。[JC F-11]
+ */
+public final class InMemorySessionStore implements SessionStore {
+
+    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private final Map<String, List<Message>> history = new ConcurrentHashMap<>();
+    private final Map<String, List<Task>> tasks = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> events = new ConcurrentHashMap<>();
+    private final Map<String, ReentrantReadWriteLock> locks = new ConcurrentHashMap<>();
+    private final List<String[]> grants = new CopyOnWriteArrayList<>();
+    private final Map<String, String> todos = new ConcurrentHashMap<>();
+
+    private ReentrantReadWriteLock lock(String id) {
+        return locks.computeIfAbsent(id, k -> new ReentrantReadWriteLock());
+    }
+
+    @Override
+    public Session create(String id, String workDir, String model) {
+        Session s = Session.create(id, workDir, model);
+        sessions.put(id, s);
+        history.put(id, new ArrayList<>());
+        tasks.put(id, new ArrayList<>());
+        return s;
+    }
+
+    @Override
+    public Optional<Session> session(String id) {
+        return Optional.ofNullable(sessions.get(id));
+    }
+
+    @Override
+    public List<Session> listSessions() {
+        return List.copyOf(sessions.values());
+    }
+
+    @Override
+    public void updateSession(Session session) {
+        sessions.put(session.id(), session);
+    }
+
+    @Override
+    public boolean deleteSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return false;
+        boolean removed = sessions.remove(sessionId) != null;
+        history.remove(sessionId);
+        tasks.remove(sessionId);
+        events.remove(sessionId);
+        todos.remove(sessionId);
+        locks.remove(sessionId);
+        return removed;
+    }
+
+    @Override
+    public Message appendMessage(String sessionId, Message msg) {
+        Message stored = (msg.id() == null || msg.id().isBlank())
+                ? new Message(Ids.next(), msg.role(), msg.toolCallId(), msg.parts(), msg.usage(),
+                msg.finishReason(), msg.summary(), msg.createdAt())
+                : msg;
+        var lock = lock(sessionId);
+        lock.writeLock().lock();
+        try {
+            history.computeIfAbsent(sessionId, k -> new ArrayList<>()).add(stored);
+        } finally {
+            lock.writeLock().unlock();
+        }
+        return stored;
+    }
+
+    @Override
+    public void replaceMessage(String sessionId, Message msg) {
+        var lock = lock(sessionId);
+        lock.writeLock().lock();
+        try {
+            List<Message> list = history.get(sessionId);
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i).id().equals(msg.id())) {
+                    list.set(i, msg);
+                    return;
+                }
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public void appendPart(String sessionId, String messageId, Part part) {
+        var lock = lock(sessionId);
+        lock.writeLock().lock();
+        try {
+            for (Message m : history.getOrDefault(sessionId, List.of())) {
+                if (m.id().equals(messageId)) {
+                    List<Part> ps = new ArrayList<>(m.parts());
+                    ps.add(part);
+                    replaceInternal(sessionId, m.withParts(Collections.unmodifiableList(ps)));
+                    return;
+                }
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public void updateToolState(String sessionId, String messageId, String callId, Part.ToolState state) {
+        var lock = lock(sessionId);
+        lock.writeLock().lock();
+        try {
+            for (Message m : history.getOrDefault(sessionId, List.of())) {
+                if (m.id().equals(messageId)) {
+                    List<Part> ps = new ArrayList<>();
+                    for (Part p : m.parts()) {
+                        if (p instanceof Part.ToolCallPart tc && tc.callId().equals(callId)) {
+                            ps.add(tc.withState(state));
+                        } else {
+                            ps.add(p);
+                        }
+                    }
+                    replaceInternal(sessionId, m.withParts(Collections.unmodifiableList(ps)));
+                    return;
+                }
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private void replaceInternal(String sessionId, Message msg) {
+        List<Message> list = history.get(sessionId);
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).id().equals(msg.id())) {
+                list.set(i, msg);
+                return;
+            }
+        }
+    }
+
+    @Override
+    public List<Message> messages(String sessionId) {
+        var lock = lock(sessionId);
+        lock.readLock().lock();
+        try {
+            return List.copyOf(history.getOrDefault(sessionId, List.of()));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<Message> workingMemory(String sessionId) {
+        return Projection.workingMemory(messages(sessionId));
+    }
+
+    @Override
+    public void enqueueTask(String sessionId, Task task) {
+        tasks.computeIfAbsent(sessionId, k -> Collections.synchronizedList(new ArrayList<>())).add(task);
+    }
+
+    @Override
+    public List<Task> peekTasks(String sessionId) {
+        return List.copyOf(tasks.getOrDefault(sessionId, List.of()));
+    }
+
+    @Override
+    public void completeTask(String sessionId, String taskId) {
+        tasks.getOrDefault(sessionId, List.of()).removeIf(t -> taskId.equals(taskIdOf(t)));
+    }
+
+    private static String taskIdOf(Task t) {
+        return switch (t) {
+            case Task.Compaction c -> c.taskId();
+            case Task.Subtask s -> s.taskId();
+        };
+    }
+
+    @Override
+    public void appendEvent(String sessionId, String type, String payloadJson) {
+        events.computeIfAbsent(sessionId, k -> Collections.synchronizedList(new ArrayList<>()))
+                .add(type + "\t" + payloadJson);
+    }
+
+    @Override
+    public void addUsage(String sessionId, double cost, long in, long cacheRd, long cacheWr, long out) {
+        Session s = sessions.get(sessionId);
+        if (s != null) sessions.put(sessionId, s.addUsage(cost, in, cacheRd, cacheWr, out));
+    }
+
+    @Override
+    public void addTurns(String sessionId, long n) {
+        Session s = sessions.get(sessionId);
+        if (s != null && n > 0) sessions.put(sessionId, s.addTurns(n));
+    }
+
+    @Override
+    public void setTitle(String sessionId, String title) {
+        Session s = sessions.get(sessionId);
+        if (s != null) sessions.put(sessionId, s.withTitle(title));
+    }
+
+    @Override
+    public void saveGrant(String tool, String pattern) {
+        grants.add(new String[]{tool, pattern});
+    }
+
+    @Override
+    public List<String[]> loadGrants() {
+        return List.copyOf(grants);
+    }
+
+    @Override
+    public void saveTodos(String sessionId, String todosJson) {
+        todos.put(sessionId, todosJson);
+    }
+
+    @Override
+    public String loadTodos(String sessionId) {
+        return todos.getOrDefault(sessionId, "[]");
+    }
+}

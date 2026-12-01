@@ -1,0 +1,425 @@
+package dev.harnessj.cli;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import dev.harnessj.ctx.Ctx;
+import dev.harnessj.engine.AgentEngine;
+import dev.harnessj.event.EventBus;
+import dev.harnessj.multiinput.AsrEngine;
+import dev.harnessj.multiinput.AsrFactory;
+import dev.harnessj.multiinput.Audio;
+import dev.harnessj.permission.ApprovalManager;
+import dev.harnessj.schema.Message;
+import dev.harnessj.schema.MessageJson;
+import dev.harnessj.store.Session;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * harness serve —— 浏览器端后端：静态页面托管 + REST + SSE 事件流。
+ * 对应前端 harness-front/harness-h5（opencode 风格聊天 UI）。
+ *
+ * <pre>
+ * GET  /                    前端页面（webDir 默认 ../harness-h5 或 $HARNESS_WEB_DIR）
+ * GET  /sessions            会话列表（含 turns/input/cacheRead/cacheWrite/output/hit）
+ * GET  /stats?session=      会话累计计量（轮次 + 四档 token + 缓存命中率，服务端持久化）
+ * POST /delete {session}    删除会话（连消息/事件/任务/待办一起清；运行中的会话拒绝删）
+ * GET  /api/asr-status      当前 ASR 后端可用性 {ready,engine,model,reason}
+ * POST /api/asr             音频裸字节 → {text}（识别结果只回填输入框，不进消息历史）
+ * POST /sessions {title?}   新建会话
+ * GET  /history?session=    全量消息（parts 结构化 JSON，首屏渲染）
+ * POST /run {session,prompt,thinking?} 空闲→开跑 started:true；运行中→落库注入 injected:true（引擎下一轮转向）
+ * GET  /status?session=      {busy, thinking} —— 页面刷新后恢复按钮状态
+ * POST /stop {session}      取消当前 run（状态安全落库）
+ * POST /approve {id,decision:once|always|reject,tool?}
+ * POST /answer {id,answers:[..]}
+ * GET  /event[?session=]    SSE 流（TextDelta/ThinkingDelta/ToolCallStarted/Done、PermissionAsked/RunDone...）
+ * </pre>
+ */
+public final class ServeCommand {
+
+    private static final ObjectMapper M = new ObjectMapper();
+
+    private final int port;
+    private final Assemble.App app;
+    private final Path webDir;
+    private final Map<String, Ctx> active = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> busy = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> thinking = new ConcurrentHashMap<>();
+    private final java.util.Set<String> stopped = ConcurrentHashMap.newKeySet();
+    private volatile AsrEngine asr;   // 懒建：首个语音请求到达时才决定后端
+
+    public static void main(String[] args) throws Exception {
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : 48080;
+        String web = args.length > 1 ? args[1] : System.getenv("HARNESS_WEB_DIR");
+        new ServeCommand(port, web).start();
+    }
+
+    public ServeCommand(int port, String webDirArg) {
+        this.port = port;
+        Assemble.Options o = new Assemble.Options();
+        o.yolo = false; // 浏览器端展示完整审批卡片体验
+        if (webDirArg != null && !webDirArg.isBlank()) {
+            // webDir 只是静态资源目录；工作区默认 user.dir
+        }
+        this.app = Assemble.build(o);
+        this.webDir = resolveWebDir(webDirArg);
+    }
+
+    private static Path resolveWebDir(String arg) {
+        if (arg != null && !arg.isBlank()) return Path.of(arg);
+        Path guess = Path.of(System.getProperty("user.dir"))
+                .resolveSibling("harness-front/harness-h5").normalize();
+        if (Files.isDirectory(guess)) return guess;
+        return Path.of("/Users/apple/soft/ai/harness-front/harness-h5");
+    }
+
+    private String defaultSession() {
+        return app.store().listSessions().stream().filter(ServeCommand::isUserSession).findFirst()
+                .map(Session::id).orElseGet(() -> {
+                    String id = "web-" + System.currentTimeMillis();
+                    app.store().create(id, System.getProperty("user.dir"), "mock-model");
+                    return id;
+                });
+    }
+
+    /** 子智能体会话（sub-*）是内部上下文，不在控制台列表里露出。 */
+    private static boolean isUserSession(Session s) {
+        return s.id() != null && !s.id().startsWith("sub-");
+    }
+
+    public void start() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+
+        server.createContext("/", this::handleStatic);
+
+        server.createContext("/api/sessions", ex -> {
+            if ("POST".equals(ex.getRequestMethod())) {
+                JsonNode b = body(ex);
+                String id = "web-" + System.currentTimeMillis();
+                app.store().create(id, System.getProperty("user.dir"),
+                        app.store().listSessions().stream().filter(ServeCommand::isUserSession)
+                                .findFirst().map(Session::model).orElse("mock-model"));
+                json(ex, 200, "{\"id\":\"" + id + "\"}");
+                return;
+            }
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (Session s : app.store().listSessions()) {
+                if (!isUserSession(s)) continue;
+                if (!first) sb.append(',');
+                first = false;
+                sb.append("{\"id\":\"").append(s.id()).append("\",\"title\":\"").append(esc(s.title()))
+                        .append("\",").append(usageJson(s))
+                        .append(",\"updated\":\"").append(s.updatedAt()).append("\"}");
+            }
+            json(ex, 200, sb.append(']').toString());
+        });
+
+        server.createContext("/api/stats", ex -> {
+            String sid = query(ex, "session");
+            Session s = sid == null ? null : app.store().session(sid).orElse(null);
+            json(ex, 200, "{\"session\":\"" + esc(sid) + "\"," + usageJson(s) + "}");
+        });
+
+        server.createContext("/api/delete", ex -> {
+            JsonNode b = body(ex);
+            String sid = b.path("session").asText("");
+            if (Boolean.TRUE.equals(busy.get(sid))) {
+                json(ex, 409, "{\"deleted\":false,\"error\":\"会话正在运行，请先停止\"}");
+                return;
+            }
+            thinking.remove(sid);
+            stopped.remove(sid);
+            json(ex, 200, "{\"deleted\":" + app.store().deleteSession(sid) + ",\"session\":\"" + esc(sid) + "\"}");
+        });
+
+        server.createContext("/api/asr-status", ex -> {
+            AsrEngine.Status st = asr().status();
+            json(ex, 200, "{\"ready\":" + st.ready() + ",\"engine\":\"" + esc(st.engine())
+                    + "\",\"model\":\"" + esc(st.model()) + "\",\"reason\":\"" + esc(st.reason()) + "\"}");
+        });
+
+        // 语音 → 文字：请求体就是音频裸字节（MediaRecorder 的 webm/opus 或 wav），识别结果只回填输入框
+        server.createContext("/api/asr", ex -> {
+            byte[] audio = ex.getRequestBody().readAllBytes();
+            String mime = ex.getRequestHeaders().getFirst("Content-Type");
+            String lang = query(ex, "lang");
+            if (audio.length == 0) {
+                json(ex, 400, "{\"error\":\"空音频\"}");
+                return;
+            }
+            if (audio.length > Audio.MAX_BYTES) {
+                json(ex, 413, "{\"error\":\"音频过大（上限 " + (Audio.MAX_BYTES / 1024 / 1024) + "MB）\"}");
+                return;
+            }
+            long t0 = System.currentTimeMillis();
+            try {
+                String text = asr().transcribe(audio, mime, lang);
+                json(ex, 200, "{\"text\":" + M.writeValueAsString(text)
+                        + ",\"engine\":\"" + esc(asr().name()) + "\""
+                        + ",\"ms\":" + (System.currentTimeMillis() - t0)
+                        + ",\"bytes\":" + audio.length + "}");
+            } catch (Exception e) {
+                json(ex, 502, "{\"error\":" + M.writeValueAsString(String.valueOf(e.getMessage()))
+                        + ",\"engine\":\"" + esc(asr().name()) + "\"}");
+            }
+        });
+
+        server.createContext("/api/history", ex -> {
+            String sid = query(ex, "session");
+            var msgs = app.store().messages(sid);
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < msgs.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(MessageJson.toJson(msgs.get(i)));
+            }
+            json(ex, 200, sb.append(']').toString());
+        });
+
+        server.createContext("/api/run", ex -> {
+            JsonNode b = body(ex);
+            String sid = b.path("session").asText(defaultSession());
+            String prompt = b.path("prompt").asText("");
+            // 慢思考开关：显式传参则记住；未传一律默认关闭（Web 端不跟随 CLI 的 --thinking）。
+            if (b.has("thinking")) thinking.put(sid, b.get("thinking").asBoolean());
+            boolean think = thinking.getOrDefault(sid, false);
+            if (Boolean.TRUE.equals(busy.get(sid))) {
+                // 运行中 → 注入（等价 CLI 的"已注入，引擎下一轮转向"）
+                app.store().appendMessage(sid, Message.user(dev.harnessj.schema.Ids.next(), prompt));
+                json(ex, 200, "{\"injected\":true,\"session\":\"" + sid + "\",\"thinking\":" + think + "}");
+                return;
+            }
+            startRun(sid, prompt, think);
+            json(ex, 200, "{\"started\":true,\"session\":\"" + sid + "\",\"thinking\":" + think + "}");
+        });
+
+        server.createContext("/api/stop", ex -> {
+            JsonNode b = body(ex);
+            String sid = b.path("session").asText("");
+            stopped.add(sid);                     // 抑制"注入消息自动续跑"
+            Ctx c = active.remove(sid);
+            if (c != null) c.cancel("ui-stop");
+            app.approvals().cancelSession(sid, "任务已停止");
+            json(ex, 200, "{\"stopped\":" + (c != null) + "}");
+        });
+
+        server.createContext("/api/status", ex -> {
+            String sid = query(ex, "session");
+            boolean t = sid != null && thinking.getOrDefault(sid, false);
+            json(ex, 200, "{\"busy\":" + Boolean.TRUE.equals(busy.get(sid)) + ",\"thinking\":" + t + "}");
+        });
+
+        server.createContext("/api/approve", ex -> {
+            JsonNode b = body(ex);
+            ApprovalManager.Reply r = switch (b.path("decision").asText("reject")) {
+                case "once" -> ApprovalManager.Reply.APPROVE_ONCE;
+                case "always" -> ApprovalManager.Reply.APPROVE_ALWAYS;
+                default -> ApprovalManager.Reply.REJECT;
+            };
+            app.approvals().resolve(b.path("id").asText(), r,
+                    b.hasNonNull("tool") ? b.get("tool").asText() : null);
+            json(ex, 200, "{\"resolved\":true}");
+        });
+
+        server.createContext("/api/answer", ex -> {
+            JsonNode b = body(ex);
+            var answers = new java.util.ArrayList<String>();
+            b.path("answers").forEach(a -> answers.add(a.asText()));
+            app.questions().resolve(b.path("id").asText(), answers);
+            json(ex, 200, "{\"answered\":true}");
+        });
+
+        Map<LinkedBlockingQueue<String>, String> clients = new ConcurrentHashMap<>();
+        app.bus().subscribeAll(e -> {
+            String line = eventJson(e);
+            clients.forEach((q, filter) -> {
+                if (filter.isEmpty() || line.contains("\"" + filter + "\"")) {
+                    q.offer(line);
+                }
+            });
+        });
+
+        server.createContext("/api/event", ex -> {
+            String sid = query(ex, "session");
+            LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>(2000);
+            clients.put(queue, sid == null ? "" : sid);
+            ex.getResponseHeaders().set("Content-Type", "text/event-stream");
+            ex.getResponseHeaders().set("Cache-Control", "no-cache");
+            ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            ex.sendResponseHeaders(200, 0);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write("data: {\"type\":\"Hello\"}\n\n".getBytes(StandardCharsets.UTF_8));
+                long lastBeat = System.currentTimeMillis();
+                while (System.currentTimeMillis() - lastBeat < 300_000) {
+                    String line = queue.poll(10, TimeUnit.SECONDS);
+                    if (line != null) {
+                        os.write(("data: " + line + "\n\n").getBytes(StandardCharsets.UTF_8));
+                        os.flush();
+                        lastBeat = System.currentTimeMillis();
+                    } else {
+                        os.write(": beat\n\n".getBytes(StandardCharsets.UTF_8));
+                        os.flush();
+                        lastBeat = System.currentTimeMillis();
+                    }
+                }
+            } catch (Exception clientGone) {
+                /* 浏览器断开即清理 */
+            } finally {
+                clients.remove(queue);
+            }
+        });
+
+        server.start();
+        System.out.println("harness-j serve: http://localhost:" + port);
+        System.out.println("  web:  " + webDir);
+        System.out.println("  work: " + System.getProperty("user.dir"));
+    }
+
+    private AsrEngine asr() {
+        AsrEngine a = asr;
+        if (a == null) {
+            synchronized (this) {
+                if (asr == null) asr = AsrFactory.fromEnv(Assemble::conf);
+                a = asr;
+            }
+        }
+        return a;
+    }
+
+    /** busy 跟踪 + EOF 兜底续跑（与 CLI startRun 同逻辑）。 */
+    private void startRun(String sid, String prompt, boolean think) {
+        busy.put(sid, true);
+        Ctx runCtx = Ctx.background();
+        active.put(sid, runCtx);
+        Thread.ofVirtual().start(() -> {
+            RunLog.setSession(sid); // serve 多会话：本线程输出落到 harness-<sid>.log
+            try {
+                AgentEngine.RunResult r = app.engine().run(runCtx, sid, prompt, think);
+                System.out.println("[serve] done " + sid + " " + r.stopReason() + " turns=" + r.turns());
+            } catch (Exception e) {
+                System.err.println("[serve] run error " + e);
+            } finally {
+                RunLog.clearSession();
+                active.remove(sid);
+                busy.put(sid, false);
+                // 用户主动停止 → 不自动续跑；否则若注入消息未被消费 → 续跑
+                if (!stopped.remove(sid) && hasUnanswered(sid)) startRun(sid, null, think);
+            }
+        });
+    }
+
+    private boolean hasUnanswered(String sid) {
+        String lastUser = null, lastAssistant = null;
+        for (Message m : app.store().messages(sid)) {
+            if (m.role() == Message.Role.USER && !m.isObservation()) lastUser = m.id();
+            if (m.role() == Message.Role.ASSISTANT) lastAssistant = m.id();
+        }
+        return lastUser != null && (lastAssistant == null || lastUser.compareTo(lastAssistant) > 0);
+    }
+
+    // ---------- static ----------
+
+    private void handleStatic(com.sun.net.httpserver.HttpExchange ex) throws IOException {
+        String p = URLDecoder.decode(ex.getRequestURI().getPath(), StandardCharsets.UTF_8);
+        if (p.startsWith("/api/")) {
+            json(ex, 404, "{\"error\":\"no such api\"}");
+            return;
+        }
+        if ("/".equals(p)) p = "/index.html";
+        Path f = webDir.resolve(p.substring(1)).normalize();
+        if (!f.startsWith(webDir) || !Files.isRegularFile(f)) {
+            byte[] b = ("404: 前端页面未找到。webDir=" + webDir + "，请用 HARNESS_WEB_DIR 指定。").getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(404, b.length);
+            ex.getResponseBody().write(b);
+            ex.close();
+            return;
+        }
+        String ct = switch (suffix(f)) {
+            case "html" -> "text/html; charset=utf-8";
+            case "js" -> "text/javascript; charset=utf-8";
+            case "css" -> "text/css; charset=utf-8";
+            case "svg" -> "image/svg+xml";
+            default -> "application/octet-stream";
+        };
+        byte[] b = Files.readAllBytes(f);
+        ex.getResponseHeaders().set("Content-Type", ct);
+        // 前端是本地迭代中的静态文件：禁止启发式缓存，避免刷新拿到旧 app.js。
+        ex.getResponseHeaders().set("Cache-Control", "no-cache");
+        ex.sendResponseHeaders(200, b.length);
+        ex.getResponseBody().write(b);
+        ex.close();
+    }
+
+    private static String suffix(Path f) {
+        String n = f.getFileName().toString();
+        int i = n.lastIndexOf('.');
+        return i < 0 ? "" : n.substring(i + 1);
+    }
+
+    // ---------- helpers ----------
+
+    private static String eventJson(Object e) {
+        try {
+            return M.writeValueAsString(Map.of("type", e.getClass().getSimpleName(), "data", e));
+        } catch (Exception bad) {
+            return "{\"type\":\"" + e.getClass().getSimpleName() + "\"}";
+        }
+    }
+
+    private static JsonNode body(com.sun.net.httpserver.HttpExchange ex) throws IOException {
+        try {
+            return M.readTree(ex.getRequestBody());
+        } catch (Exception e) {
+            return M.createObjectNode();
+        }
+    }
+
+    private static String query(com.sun.net.httpserver.HttpExchange ex, String key) {
+        String q = ex.getRequestURI().getQuery();
+        if (q == null) return null;
+        for (String kv : q.split("&")) {
+            String[] p = kv.split("=", 2);
+            if (p[0].equals(key)) return p.length > 1 ? URLDecoder.decode(p[1], StandardCharsets.UTF_8) : "";
+        }
+        return null;
+    }
+
+    private static void json(com.sun.net.httpserver.HttpExchange ex, int code, String body) throws IOException {
+        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(code, b.length);
+        ex.getResponseBody().write(b);
+        ex.close();
+    }
+
+    private static String esc(String s) {
+        return s == null ? "" : s.replace("\"", "'").replace("\n", " ");
+    }
+
+    /** 计量列：四档 token + 命中率 + 模型名（后端算好，页面只上色）。 */
+    private static String usageJson(Session s) {
+        return "\"turns\":" + (s == null ? 0 : s.turns())
+                + ",\"input\":" + (s == null ? 0 : s.inputTokens())
+                + ",\"cacheRead\":" + (s == null ? 0 : s.cacheRead())
+                + ",\"cacheWrite\":" + (s == null ? 0 : s.cacheWrite())
+                + ",\"output\":" + (s == null ? 0 : s.outputTokens())
+                + ",\"prompt\":" + (s == null ? 0 : s.promptTokens())
+                + ",\"hit\":" + (s == null ? -1 : Math.round(s.cacheHitRate()))
+                + ",\"model\":\"" + (s == null ? "" : esc(s.model())) + "\"";
+    }
+}

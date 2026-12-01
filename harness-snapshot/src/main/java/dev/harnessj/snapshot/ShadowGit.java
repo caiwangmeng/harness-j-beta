@@ -1,0 +1,161 @@
+package dev.harnessj.snapshot;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * git 影子目录快照：`--git-dir` 指数据目录下的独立仓库，`--work-tree` 指真实工作区——
+ * 不污染用户仓库即可拥有 checkpoint/undo（YOLO 底气的产品化）。[JC 演进→F-30][OC snapshot/index.ts]
+ *
+ * <p>track = add -A + write-tree + commit-tree(父链)；revert = diff 目标 commit 与当前，
+ * 逐文件 checkout，快照后新增的文件删除。
+ */
+public final class ShadowGit implements SnapshotHook {
+
+    private final Path workTree;
+    private final Path gitDir;
+    private volatile String head;
+    private volatile boolean inited;
+    private volatile boolean disabled;
+
+    public ShadowGit(Path workDir, Path dataDir) {
+        this.workTree = workDir.toAbsolutePath();
+        String hash = Integer.toHexString(workTree.toString().hashCode());
+        this.gitDir = dataDir.resolve("snapshot").resolve(hash);
+    }
+
+    @Override
+    public boolean available() {
+        if (disabled) return false;
+        // 家目录/根级大目录禁止影子快照：git add -A 会全盘扫描阻塞主循环。
+        Path home = Path.of(System.getProperty("user.home"));
+        if (workTree.equals(home) || workTree.getParent() == null) {
+            disabled = true;
+            return false;
+        }
+        try {
+            run(3, "git", "--version");
+            return Files.isDirectory(workTree);
+        } catch (Exception e) {
+            disabled = true;
+            return false;
+        }
+    }
+
+    @Override
+    public synchronized String track() {
+        if (!available()) return null;
+        try {
+            ensureInit();
+            run(20, "git", "add", "-A", "--ignore-errors", "--");
+            String tree = run(15, "git", "write-tree").trim();
+            String commit = head == null
+                    ? run(60, "git", "commit-tree", tree, "-m", "snap").trim()
+                    : run(60, "git", "commit-tree", tree, "-p", head, "-m", "snap").trim();
+            head = commit;
+            return commit;
+        } catch (Exception e) {
+            disabled = true; // 一次超时/失败即熔断，避免每轮重复卡主循环
+            return null;
+        }
+    }
+
+    private void ensureInit() throws Exception {
+        if (inited) return;
+        Files.createDirectories(gitDir.getParent());
+        if (!Files.exists(gitDir.resolve("HEAD"))) {
+            runRaw(gitDir.getParent(), "git", "init", "-q", "--bare", gitDir.toString());
+            // 大仓友好：若用户仓库存在，objects alternates 指向它以复用对象
+            Path userObjects = workTree.resolve(".git/objects");
+            if (Files.isDirectory(userObjects)) {
+                Path info = gitDir.resolve("objects/info");
+                Files.createDirectories(info);
+                Files.writeString(info.resolve("alternates"), userObjects.toString() + "\n", StandardCharsets.UTF_8);
+            }
+        }
+        inited = true;
+    }
+
+    /** 不带 GIT_DIR/GIT_WORK_TREE 运行（用于 init）。 */
+    private String runRaw(Path cwd, String... cmd) throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(cwd.toFile());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+            p.destroyForcibly();
+            throw new IOException("git init timeout");
+        }
+        if (p.exitValue() != 0) throw new IOException("git init fail: " + out);
+        return out;
+    }
+
+    /** a→b 的文件级变化（name-status）。 */
+    @Override
+    public List<String[]> filesChanged(String fromCommit, String toCommit) {
+        try {
+            String out = run(30, "git", "diff", "--name-status", fromCommit, toCommit, "--");
+            List<String[]> res = new ArrayList<>();
+            for (String line : out.split("\n")) {
+                if (line.isBlank()) continue;
+                String[] f = line.split("\t");
+                res.add(new String[]{f[0].substring(0, 1), f.length > 1 ? workTree.resolve(f[f.length - 1]).toString() : ""});
+            }
+            return res;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    @Override
+    public synchronized void revert(String toCommit) {
+        if (toCommit == null || head == null) return;
+        try {
+            for (String[] ch : filesChanged(toCommit, head)) {
+                Path p = Path.of(ch[1]);
+                if (ch[0].equals("A")) {
+                    Files.deleteIfExists(p);              // 快照之后新增的 → 删
+                } else {
+                    run(30, "git", "checkout", toCommit, "--", gitRel(p)); // 修改/删除的 → 还原
+                }
+            }
+            head = toCommit;
+        } catch (Exception ignore) {
+            /* best effort */
+        }
+    }
+
+    @Override
+    public String contentAt(String commit, Path file) {
+        try {
+            return run(15, "git", "show", commit + ":" + gitRel(file));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String gitRel(Path abs) {
+        return workTree.relativize(abs).toString();
+    }
+
+    private String run(int timeoutSec, String... cmd) throws IOException, InterruptedException {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.environment().put("GIT_DIR", gitDir.toString());
+        pb.environment().put("GIT_WORK_TREE", workTree.toString());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (!p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)) {
+            p.descendants().forEach(ProcessHandle::destroyForcibly);
+            p.destroyForcibly();
+            throw new IOException("git timeout: " + String.join(" ", cmd));
+        }
+        if (p.exitValue() != 0) throw new IOException("git fail(" + p.exitValue() + "): " + out);
+        return out;
+    }
+}

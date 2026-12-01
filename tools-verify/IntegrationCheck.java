@@ -1,0 +1,244 @@
+import dev.harnessj.context.SummaryCompactor;
+import dev.harnessj.ctx.Ctx;
+import dev.harnessj.engine.AgentEngine;
+import dev.harnessj.engine.EngineConfig;
+import dev.harnessj.eval.BenchmarkRunner;
+import dev.harnessj.event.EventBus;
+import dev.harnessj.event.Events;
+import dev.harnessj.llm.HistoryFlattener;
+import dev.harnessj.llm.MockLlmClient;
+import dev.harnessj.llm.provider.ErrorClassifier;
+import dev.harnessj.llm.LlmException;
+import dev.harnessj.permission.*;
+import dev.harnessj.schema.*;
+import dev.harnessj.snapshot.ShadowGit;
+import dev.harnessj.store.*;
+import dev.harnessj.tool.*;
+import dev.harnessj.tool.builtin.*;
+import dev.harnessj.tool.mcp.McpClient;
+
+import java.nio.file.*;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** 13 项补齐功能的离线集成验证（联网 mvn test 后由 JUnit 接管同套断言）。 */
+public class IntegrationCheck {
+    static int fail = 0;
+    static void ok(boolean c, String m) { System.out.println((c ? "  PASS " : "  FAIL ") + m); if (!c) fail++; }
+
+    public static void main(String[] a) throws Exception {
+        Path tmp = Files.createTempDirectory("hic");
+
+        // 1. SQLite 持久化 + 跨进程 resume 语义（重开连接即等价进程重启）
+        Path db = tmp.resolve("h.db");
+        try (var s1 = new SqliteSessionStore(db)) {
+            s1.create("r", tmp.toString(), "mock");
+            s1.appendMessage("r", Message.user("m1", "hello"));
+            s1.appendMessage("r", Message.assistant("m2").withFinish(Message.FINISH_STOP, null));
+        }
+        try (var s2 = new SqliteSessionStore(db)) {
+            ok(s2.messages("r").size() == 2, "SQLite 重开后会话完整（持久化优先）");
+            ok(!s2.workingMemory("r").isEmpty(), "投影可读");
+        }
+
+        // 2. 中断孤儿合成（HistoryFlattener 三件套）
+        Message assist = new Message("a1", Message.Role.ASSISTANT, null,
+                List.of(new Part.ToolCallPart("c1", "bash", "{}", new Part.ToolState.Running(1))), null, null, false, 1);
+        var flat = HistoryFlattener.normalize(List.of(assist));
+        ok(flat.size() == 2 && flat.get(1).isObservation()
+                && flat.get(1).text().contains("interrupted"), "pending/running 工具合成 interrupted 结果");
+
+        // 3. prune 标记渲染
+        Message marked = new Message("a2", Message.Role.ASSISTANT, null,
+                List.of(new Part.ToolCallPart("c2", "bash", "{}", new Part.ToolState.Completed(1, 99L, "huge"))),
+                null, null, false, 2);
+        var flat2 = HistoryFlattener.normalize(List.of(marked, Message.observation("o2", "c2", "huge")));
+        ok(flat2.stream().filter(Message::isObservation).anyMatch(m -> m.text().equals(HistoryFlattener.PRUNED)),
+                "compactedAt 标记 → 读取侧替换占位");
+
+        // 4. 错误分类
+        ok(ErrorClassifier.classify(200, null, "This model's maximum context length is 8192 tokens")
+                instanceof LlmException.ContextOverflowError, "溢出文本→ContextOverflowError");
+        ok(ErrorClassifier.classify(429, null, "{}") instanceof LlmException.RateLimitedError, "429→RateLimited");
+        ok(!(new dev.harnessj.llm.RetryPolicy(5, 500, 30000)).retryable(new LlmException.ContextOverflowError("x")),
+                "溢出永不重试");
+
+        // 5. MessageJson 全类型 round-trip
+        Message rich = new Message("z", Message.Role.ASSISTANT, null,
+                List.of(new Part.Text("hi", false), new Part.Reasoning("r", 1, 2),
+                        new Part.ToolCallPart("c", "bash", "{}", new Part.ToolState.Completed(1, null, "out")),
+                        new Part.StepFinish(new Message.Usage(1, 2, 0, 0, 0), "abc"),
+                        new Part.CompactionTask(true, false, true, "t1")),
+                new Message.Usage(3, 4, 5, 6, 7), "tool-calls", false, 9);
+        ok(MessageJson.fromJson(MessageJson.toJson(rich)).parts().size() == 5, "JSON 编解码五类 part 无损");
+
+        // 6. 压缩双轨（溢出→任务→LLM 摘要→投影重排）
+        EventBus bus6 = new EventBus();
+        SessionStore st6 = new InMemorySessionStore();
+        st6.create("s6", tmp.toString(), "mock");
+        MockLlmClient m6 = new MockLlmClient()
+                .then(new LlmEvent.ToolCallReady("t1", "bash", "{\"command\":\"echo hi\"}"),
+                        new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, new Message.Usage(9000, 10, 0, 0, 0)))
+                .then(new LlmEvent.TextStart(), new LlmEvent.TextDelta("SUMMARY-OK"), new LlmEvent.TextEnd(),
+                        new LlmEvent.Finish(Message.FINISH_STOP, new Message.Usage(10, 5, 0, 0, 0)));
+        var reg6 = baseReg(tmp);
+        var llm6 = m6;
+        EngineConfig cfg6 = new EngineConfig("mock", new ModelLimit(10_000, 0, 2_500), tmp, false, false, 0, 1000, false);
+        var eng6 = new AgentEngine(llm6, reg6, st6, new DefaultPermissionEngine(RuleSet.yolo(), null, null),
+                new ApprovalManager(bus6), bus6, cfg6, dev.harnessj.snapshot.SnapshotHook.noop(),
+                new SummaryCompactor.Llm(llm6, st6, cfg6.limit(), "mock"));
+        eng6.run(Ctx.background(), "s6", "任务");
+        boolean hasMarker = st6.messages("s6").stream().anyMatch(m -> m.parts().stream()
+                .anyMatch(p -> p instanceof Part.CompactionTask ct && ct.completed()));
+        boolean hasSummary = st6.messages("s6").stream().anyMatch(m -> m.summary() && m.text().contains("SUMMARY-OK"));
+        ok(hasMarker && hasSummary, "溢出触发 LLM 摘要压缩（双轨之一）");
+
+        // 7. bash 拆链 + arity 记忆（一次 always 后同类不再弹）
+        EventBus bus7 = new EventBus();
+        SessionStore st7 = new InMemorySessionStore();
+        st7.create("s7", tmp.toString(), "mock");
+        AtomicInteger asked7 = new AtomicInteger();
+        bus7.subscribe(Events.PermissionAsked.class, e -> {
+            asked7.incrementAndGet();
+            bus7.getClass(); // no-op
+            new Thread(() -> {
+                try { Thread.sleep(30); } catch (Exception ignored) {
+                }
+            }).start();
+            approvals7.resolve(e.requestId(), ApprovalManager.Reply.APPROVE_ALWAYS, null);
+        });
+        var ap7 = new ApprovalManager(bus7);
+        approvals7 = ap7;
+        var pm7 = new DefaultPermissionEngine(RuleSet.defaults(), st7.loadGrants(), st7::saveGrant);
+        ap7.bindGrant(pm7);
+        MockLlmClient m7 = new MockLlmClient()
+                .then(new LlmEvent.ToolCallReady("r1", "bash", "{\"command\":\"rm /tmp/hic-nonexistent\"}"),
+                        new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO))
+                .then(new LlmEvent.ToolCallReady("r2", "bash", "{\"command\":\"rm -f x\"}"),
+                        new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO))
+                .then(new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO));
+        var eng7 = new AgentEngine(m7, baseReg(tmp), st7, pm7, ap7, bus7,
+                new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), tmp, false, false, 0, 5_000, false));
+        eng7.run(Ctx.background(), "s7", "删两个文件");
+        ok(asked7.get() == 1, "rm 首个弹审批、always 后 arity 记忆免弹（实际 asked=" + asked7.get() + "）");
+        ok(st7.loadGrants().size() == 1 && st7.loadGrants().get(0)[1].startsWith("rm"),
+                "grant 落库 pattern=" + (st7.loadGrants().isEmpty() ? "?" : st7.loadGrants().get(0)[1]));
+
+        // 8. doom_loop 前置审批 → reject 断循环
+        EventBus bus8 = new EventBus();
+        SessionStore st8 = new InMemorySessionStore();
+        st8.create("s8", tmp.toString(), "mock");
+        AtomicInteger doom8 = new AtomicInteger();
+        bus8.subscribe(Events.PermissionAsked.class, e -> {
+            if (e.tool().equals("doom_loop")) {
+                doom8.incrementAndGet();
+                approvals8.resolve(e.requestId(), ApprovalManager.Reply.REJECT, null);
+            }
+        });
+        var ap8 = new ApprovalManager(bus8);
+        approvals8 = ap8;
+        MockLlmClient m8 = new MockLlmClient();
+        for (int i = 1; i <= 6; i++) {
+            final String cid = "d" + i;
+            m8.then(new LlmEvent.ToolCallReady(cid, "bash", "{\"command\":\"sh /tmp/definitely-missing.sh\"}"),
+                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
+        }
+        var eng8 = new AgentEngine(m8, baseReg(tmp), st8, new DefaultPermissionEngine(RuleSet.yolo(), null, null),
+                ap8, bus8, new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), tmp, false, false, 0, 5_000, false));
+        var r8 = eng8.run(Ctx.background(), "s8", "重复失败");
+        ok(doom8.get() >= 1 && r8.stopReason().startsWith("blocked"),
+                "doom_loop 执行前拦截+reject 断循环（" + r8.stopReason() + "）");
+
+        // 9. question 挂起-唤醒
+        EventBus bus9 = new EventBus();
+        var qm9 = new QuestionManager(bus9);
+        bus9.subscribe(Events.QuestionAsked.class, e -> qm9.resolve(e.requestId(), List.of("方案A")));
+        SessionStore st9 = new InMemorySessionStore();
+        st9.create("s9", tmp.toString(), "mock");
+        var reg9 = baseReg(tmp);
+        reg9.register(new QuestionTool((id, sid, qs) -> qm9.ask(Ctx.background(), id, sid, qs, 5_000)));
+        MockLlmClient m9 = new MockLlmClient()
+                .then(new LlmEvent.ToolCallReady("q1", "question", "{\"questions\":[{\"question\":\"选哪个\"}]}"),
+                        new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO))
+                .then(new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO));
+        new AgentEngine(m9, reg9, st9, new DefaultPermissionEngine(RuleSet.yolo(), null, null),
+                new ApprovalManager(bus9), bus9,
+                new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), tmp, false, false, 0, 5_000, false))
+                .run(Ctx.background(), "s9", "问一下");
+        ok(st9.messages("s9").stream().anyMatch(m -> m.isObservation() && m.text().contains("方案A")),
+                "question 工具挂起-唤醒回灌答案");
+
+        // 10. snapshot track + revert（撤销最后一轮）
+        Path repo = Files.createTempDirectory("snap");
+        ShadowGit git = new ShadowGit(repo, tmp.resolve("snapdata"));
+        if (git.available()) {
+            EventBus bus10 = new EventBus();
+            SessionStore st10 = new InMemorySessionStore();
+            st10.create("s10", repo.toString(), "mock");
+            MockLlmClient m10 = new MockLlmClient()
+                    .then(new LlmEvent.ToolCallReady("w1", "bash", "{\"command\":\"echo hi > f.txt\"}"),
+                            new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO))
+                    .then(new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO));
+            new AgentEngine(m10, baseReg(repo), st10, new DefaultPermissionEngine(RuleSet.yolo(), null, null),
+                    new ApprovalManager(bus10), bus10,
+                    new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), repo, false, false, 0, 5_000, false),
+                    git, null).run(Ctx.background(), "s10", "写文件");
+            boolean existed = Files.exists(repo.resolve("f.txt"));
+            String h0 = st10.messages("s10").stream().flatMap(m -> m.parts().stream())
+                    .filter(p -> p instanceof Part.StepFinish).map(p -> ((Part.StepFinish) p).snapshotHash())
+                    .filter(java.util.Objects::nonNull).findFirst().orElse(null);
+            git.revert(h0);
+            ok(existed && h0 != null && !Files.exists(repo.resolve("f.txt")),
+                    "影子 git 快照 + revert 撤销文件（existed=" + existed + "）");
+        } else {
+            ok(false, "snapshot：git 不可用");
+        }
+
+        // 11. eval 基准（Fail-to-Pass 管线离线验证）
+        var results = BenchmarkRunner.run(BenchmarkRunner.builtinCases(), (sandbox, turns) -> (sessionId, prompt) -> {
+            EventBus b = new EventBus();
+            SessionStore st = new InMemorySessionStore();
+            st.create(sessionId, sandbox.toString(), "mock");
+            String path = prompt.contains("NOTES") ? "NOTES.md" : "config.txt";
+            String content = prompt.contains("NOTES") ? "# NOTES\\nTODO: implement\\n" : "line1\\n  v = \\\"2.0.0\\\"\\nline3\\n";
+            MockLlmClient m = new MockLlmClient().then(
+                    new LlmEvent.ToolCallReady("b1", "write_file", "{\"path\":\"" + path + "\",\"content\":\"" + content + "\"}"),
+                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO))
+                    .then(new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO));
+            new AgentEngine(m, baseReg(sandbox), st, new DefaultPermissionEngine(RuleSet.yolo(), null, null),
+                    new ApprovalManager(b), b,
+                    new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), sandbox, false, false,
+                            turns > 0 ? turns : 8, 5_000, false)).run(Ctx.background(), sessionId, prompt);
+            return 0d;
+        });
+        ok(results.stream().allMatch(BenchmarkRunner.TestResult::passed), "Benchmark 全部通过\n"
+                + BenchmarkRunner.report(results));
+
+        // 12. MCP 命名净化 + ShellParser 拆链 + 溢出正则等单元点
+        ok(McpClient.sanitize("server a/b").equals("server_a_b"), "MCP 命名净化");
+        ok(ShellParser.split("git add . && rm -f x | grep y").size() == 3, "bash 拆链 3 段");
+        ok(ArityTable.prefix("git checkout main").equals("git checkout *"), "arity 前缀 git checkout *");
+
+        System.out.println(fail == 0 ? "\nALL INTEGRATION PASS" : "\n" + fail + " FAILED");
+        System.exit(fail == 0 ? 0 : 1);
+    }
+
+    static ApprovalManager approvals7, approvals8;
+
+    static ToolRegistry baseReg(Path dir) throws Exception {
+        ToolRegistry r = new ToolRegistry(new Truncate(dir.resolve(".harness")));
+        r.register(new ReadTool());
+        r.register(new WriteTool());
+        r.register(new EditTool());
+        r.register(new BashTool());
+        r.register(new TodoTool(new dev.harnessj.tool.gateway.TodoSink() {
+            public void save(String s, String j) {
+            }
+
+            public String load(String s) {
+                return "[]";
+            }
+        }));
+        return r;
+    }
+}
