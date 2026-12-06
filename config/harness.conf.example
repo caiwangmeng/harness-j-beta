@@ -1,6 +1,32 @@
-# 复制为 harness.conf 并填入真实值（chmod 600 harness.conf）
+# harness-j 运行配置（cli 的 Assemble 自动加载；也是 shell 可直接 source 的格式）
+# ⚠ 含密钥：本目录 .gitignore 已排除 harness.conf / harness.json；勿提交、勿外发。
+
+# ---------- Java 21 ----------
 JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
-HARNESS_PROVIDER=anthropic          # anthropic | openai | mock
-HARNESS_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1
-HARNESS_API_KEY=sk-xxxxxxxxxxxxxxxx
-HARNESS_MODEL=auto
+
+# ---------- 模型 ----------
+# 模型相关配置已迁移到 opencode 全局 JSON 风格的 config/harness.json（provider/models/model/small_model）。
+# 合并链（后者深覆盖前者）：~/.config/harness/config.json → ~/.config/harness/harness.json
+#   → $HARNESS_CONFIG（排他单文件）→ 自 cwd 向上到 git root 每级 harness.json|harness.jsonc|.harness/harness.json|config/harness.json
+#   → $HARNESS_CONFIG_CONTENT（内联 JSON，最高优先级）；CLI 也可 -c <file>；字符串支持 {env:VAR}/{file:path} 占位。
+# 模板见 config/harness.json.example；mcp 段本版本忽略（暂不支持）。
+# 若无任何 harness.json，下列 KEY=VALUE 仍作为兜底：
+# HARNESS_PROVIDER=anthropic          # anthropic | openai | mock
+# HARNESS_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1
+# HARNESS_API_KEY=sk-xxxxxxxxxxxxxxxx
+# HARNESS_MODEL=auto
+
+# 单次 LLM 流超时/审批等待等在 EngineConfig 里，可按需在此追加 KEY=VALUE 扩展
+
+# ---------- Anthropic 提示缓存 ----------
+# 在 tools 末项与各 system 静态段（内核 / AGENTS.md / 动态尾）打 cache_control:ephemeral。
+# 默认 1=开；网关若不认该字段报 400，改成 0 即回退（顶栏「缓存写」应随之变 0）。
+HARNESS_PROMPT_CACHE=1
+
+# ---------- 语音输入（ASR）：本地 whisper.cpp，离线且不经云端 ----------
+HARNESS_ASR=whisper
+HARNESS_WHISPER_BIN=/Users/apple/soft/whisper.cpp/build/bin/whisper-cli
+HARNESS_WHISPER_MODEL=/Users/apple/soft/models/ggml-small-q5_1.bin
+HARNESS_WHISPER_THREADS=2      # 双核机器实测 t>2 无收益
+HARNESS_WHISPER_GPU=0          # 1=允许 GPU；老 Intel 核显走 Metal 反而慢 6 倍，故默认禁
+# HARNESS_WHISPER_PROMPT=以下是简体中文的普通话录音转写。   # 影响简体输出与错字率

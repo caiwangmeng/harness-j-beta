@@ -1,0 +1,137 @@
+package dev.harnessj.cli;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ModelConfigTest {
+
+    private static final String GLOBAL = """
+            {
+              "$schema": "https://harness-j.dev/schema/harness.json",
+              "provider": {
+                "bailian": {
+                  "npm": "@ai-sdk/anthropic",
+                  "options": { "baseURL": "https://gw/apps/anthropic/v1", "apiKey": "{env:HOME}" },
+                  "models": {
+                    "auto": { "name": "Auto", "limit": { "context": 1000000, "output": 393216 } },
+                    "flash": { "limit": { "context": 1000000, "output": 65536 } }
+                  }
+                }
+              },
+              "model": "bailian/auto",
+              "small_model": "bailian/flash",
+              "mcp": { "browse": { "type": "local", "command": ["browse", "mcp"] } }
+            }
+            """;
+
+    @Test
+    void 解析opencode风格并绑定provider_model(@TempDir Path dir) throws Exception {
+        Path f = dir.resolve("harness.json");
+        Files.writeString(f, GLOBAL);
+        ModelConfig mc = ModelConfig.load(List.of(f));
+
+        assertTrue(mc.hasProvider("bailian"));
+        ModelConfig.Binding def = mc.def();
+        assertEquals("bailian/auto", def.ref());
+        assertEquals("anthropic", def.protocol());                 // 由 npm 推断
+        assertEquals("https://gw/apps/anthropic/v1", def.baseUrl());
+        assertEquals(System.getenv("HOME"), def.apiKey());         // {env:HOME} 展开
+        assertEquals(1_000_000, def.limit().context());
+        assertEquals(393_216, def.limit().output());
+
+        assertEquals("bailian/flash", mc.small().ref());
+        assertEquals(65_536, mc.small().limit().output());
+        assertEquals("bailian/auto", mc.resolve("auto").ref());    // 裸 model 名
+        assertEquals("bailian/auto", mc.resolve("bailian").ref()); // 单段 provider → 首个模型
+        assertEquals(List.of("bailian/auto", "bailian/flash"), mc.refs());
+        assertNull(mc.resolve("nope/x"));
+        assertEquals("openai", ModelConfig.load(List.of(openai(dir))).def().protocol()); // 兼容协议
+    }
+
+    @Test
+    void 项目配置深覆盖全局配置(@TempDir Path dir) throws Exception {
+        Path g = dir.resolve("global.json");
+        Files.writeString(g, GLOBAL);
+        Path p = dir.resolve("project.json");
+        Files.writeString(p, """
+                {
+                  // 注释与尾逗号都要能吃下
+                  "model": "bailian/flash",
+                  "provider": { "local": { "npm": "@ai-sdk/openai-compatible",
+                    "options": { "baseURL": "http://localhost:11434/v1", "apiKey": "none" },
+                    "models": { "qwen": {} } } },
+                }
+                """);
+        ModelConfig mc = ModelConfig.load(List.of(g, p));
+
+        assertEquals("bailian/flash", mc.def().ref());             // 顶层 model 被覆盖
+        assertEquals("bailian/auto", mc.resolve("bailian/auto").ref()); // 全局 provider/models 仍在
+        assertEquals("anthropic", mc.resolve("bailian/auto").protocol());
+        assertTrue(mc.hasProvider("local"));
+        assertEquals("openai", mc.inProvider("local", "qwen").protocol());
+        assertEquals("bailian/flash", mc.small().ref());            // 全局 small_model 未被覆盖仍生效
+    }
+
+    private static Path openai(Path dir) throws Exception {
+        Path f = dir.getParent().resolve("openai.json");
+        Files.writeString(f, """
+                { "provider": { "ds": { "npm": "@ai-sdk/openai-compatible",
+                  "options": { "baseURL": "https://api.deepseek.com/v1", "apiKey": "k" },
+                  "models": { "deepseek-chat": {} } } }, "model": "ds/deepseek-chat" }
+                """);
+        return f;
+    }
+
+    @Test
+    void 查找链_pointed排他_项目向上到git_root(@TempDir Path tmp) throws Exception {
+        Path home = tmp.resolve("home");
+        Path repo = tmp.resolve("repo");
+        Path sub = repo.resolve("packages/app");
+        Files.createDirectories(home.resolve(".config/harness"));
+        Files.createDirectories(sub.resolve("config"));
+        Files.createDirectories(repo.resolve(".git"));
+        Files.writeString(home.resolve(".config/harness/harness.json"), "{\"model\":\"global/gm\",\"provider\":{}}");
+        Files.writeString(repo.resolve("harness.json"), "{\"model\":\"root/rm\"}");
+        Files.writeString(sub.resolve("config/harness.json"), "{\"model\":\"leaf/lm\"}");
+        Files.writeString(sub.resolve("only.json"), "{\"model\":\"x/y\"}");
+
+        List<Path> chain = ModelConfig.files(sub, home, null);
+        // 全局在最前，仓库根次之，最贴近 cwd 的最后（后者覆盖）
+        assertTrue(chain.indexOf(home.resolve(".config/harness/harness.json"))
+                < chain.indexOf(repo.resolve("harness.json")));
+        assertTrue(chain.indexOf(repo.resolve("harness.json"))
+                < chain.indexOf(sub.resolve("config/harness.json")));
+        assertEquals("leaf/lm", ModelConfig.load(chain).defaultRef());
+        // git root 之外的祖先不再向上找（除全局配置在 home 下）
+        assertTrue(chain.stream().allMatch(p -> p.startsWith(repo) || p.startsWith(home)));
+        // pointed 排他：只用它，不合并全局/项目
+        assertEquals("x/y", ModelConfig.load(ModelConfig.files(sub, home, sub.resolve("only.json").toString()))
+                .defaultRef());
+    }
+
+    @Test
+    void file占位与内联content覆盖(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("key.txt"), "sk-from-file\n");
+        Path f = dir.resolve("harness.json");
+        Files.writeString(f, """
+                { "provider": { "p": { "npm": "@ai-sdk/anthropic",
+                  "options": { "baseURL": "https://x/v1", "apiKey": "{file:%s}" },
+                  "models": { "m": { "limit": { "context": 1000, "output": 10 } } } } },
+                  "model": "p/m" }
+                """.formatted(dir.resolve("key.txt")));
+        ModelConfig mc = ModelConfig.load(List.of(f),
+                "{ \"model\": \"p/m\", \"provider\": { \"p\": { \"options\": { \"baseURL\": \"https://y/v1\" } } } }");
+        ModelConfig.Binding b = mc.def();
+        assertEquals("sk-from-file", b.apiKey());
+        assertEquals("https://y/v1", b.baseUrl());   // $HARNESS_CONFIG_CONTENT 深覆盖内层字段
+        assertEquals(10, b.limit().output());        // 未被覆盖的部分保留
+    }
+}

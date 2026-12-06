@@ -1,0 +1,34 @@
+// harness-j 模型配置模板：复制为 config/harness.json（或 ~/.config/harness/harness.json）并填入真实值。
+// 结构对齐 opencode 全局 JSON；mcp / permission / compaction 段本版本忽略。
+// 密钥可写字面值，也可用 {env:VAR} 从环境变量取（推荐：{env:HARNESS_API_KEY}）。
+{
+  "$schema": "https://harness-j.dev/schema/harness.json",
+  "provider": {
+    "my-anthropic": {
+      "npm": "@ai-sdk/anthropic",            // 含 anthropic → Anthropic messages 协议；openai/deepseek/glm 等 → OpenAI 兼容
+      "name": "My Anthropic Gateway",
+      "options": {
+        "baseURL": "https://api.anthropic.com",
+        "apiKey": "{env:HARNESS_API_KEY}"
+      },
+      "models": {
+        "claude-sonnet-4-5": {
+          "name": "Claude Sonnet 4.5",
+          "limit": { "context": 200000, "output": 8192 }
+        }
+      }
+    },
+    "my-openai-compat": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "https://open.bigmodel.cn/api/paas/v4",
+        "apiKey": "{env:ZHIPU_API_KEY}"
+      },
+      "models": {
+        "glm-4-plus": { "limit": { "context": 128000, "output": 8192 } }
+      }
+    }
+  },
+  "model": "my-anthropic/claude-sonnet-4-5",  // 默认模型：provider/model
+  "small_model": "my-openai-compat/glm-4-plus" // 摘要/压缩用的轻模型，可省略
+}

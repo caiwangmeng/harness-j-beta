@@ -57,7 +57,15 @@ public final class Main {
             }
         }
         Opts o = parse(args);
-        Assemble.App app = Assemble.build(o.toAssemble());
+        Assemble.App app;
+        try {
+            app = Assemble.build(o.toAssemble());
+        } catch (IllegalStateException cfg) {
+            System.err.println("配置错误: " + cfg.getMessage());
+            System.err.println("提示: 检查 " + CliDefaults.DEF_CONFIG_FILE + "（-c 可指定路径），或 harness --help");
+            System.exit(2);
+            return;
+        }
         if (o.prompt != null) {
             runPumped(app, o.prompt, o);
         } else {
@@ -67,7 +75,7 @@ public final class Main {
     }
 
     private static Opts parse(String[] args) {
-        String prompt = null, session = null, model = null, provider = CliDefaults.DEF_PROVIDER;
+        String prompt = null, session = null, model = null, provider = CliDefaults.DEF_PROVIDER, config = null;
         Path dir = null;
         boolean thinking = false, plan = false, yolo = true, mem = false, noSnap = false;
         int turns = 0;
@@ -81,6 +89,7 @@ public final class Main {
                 case "-s", "--session" -> session = args[++i];
                 case "--model" -> model = args[++i];
                 case "--provider" -> provider = args[++i];
+                case "-c", "--config" -> config = args[++i];
                 case "--turns" -> turns = Integer.parseInt(args[++i]);
                 case "--thinking" -> thinking = true;
                 case "--plan" -> plan = true;
@@ -96,7 +105,7 @@ public final class Main {
                 }
             }
         }
-        return new Opts(prompt, session, dir, thinking, plan, yolo, turns, provider, model, mem, noSnap);
+        return new Opts(prompt, session, dir, thinking, plan, yolo, turns, provider, model, config, mem, noSnap);
     }
 
     /**
@@ -384,18 +393,24 @@ public final class Main {
     private static void help() {
         System.out.println("""
                 harness [run] -p "<指令>" [-d dir] [-s session] [--thinking] [--plan] [--turns N]
-                        [--no-yolo] [--provider openai|anthropic|mock] [--model m] [--mem] [--no-snapshot]
+                        [--no-yolo] [--model provider/model] [--provider <id>|openai|anthropic|mock]
+                        [-c harness.json] [--mem] [--no-snapshot]
                   harness -d <dir>           # 交互 REPL：多轮持久会话；运行中输入=注入转向；/stop 或 Ctrl+C 中断
                   harness serve [port]       # HTTP + SSE (默认 48080)
                   harness bench              # 基准跑分（离线用确定性脚本，带 key 走真模型）
                   harness revert -s <sid>    # git 影子快照撤销最后一轮
                   harness sessions
                   harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
-                provider=auto: 检测到 *_API_KEY 用真实模型，否则内置 mock 演示。""");
+                模型配置：harness.json（opencode 全局 JSON 风格：provider/models/model/small_model），
+                        合并链 ~/.config/harness/{config,harness}.json → $HARNESS_CONFIG（排他）→
+                        cwd 向上至 git root 每级 harness.json|harness.jsonc|.harness/|config/ →
+                        $HARNESS_CONFIG_CONTENT；字符串支持 {env:VAR}/{file:path}；mcp 段暂不支持。
+                        无 harness.json 时：provider=auto 检测到 *_API_KEY 用真实模型，否则内置 mock 演示。""");
     }
 
     private record Opts(String prompt, String session, java.nio.file.Path dir, boolean thinking, boolean plan,
-                        boolean yolo, int turns, String provider, String model, boolean mem, boolean noSnapshot) {
+                        boolean yolo, int turns, String provider, String model, String config,
+                        boolean mem, boolean noSnapshot) {
         Assemble.Options toAssemble() {
             Assemble.Options a = new Assemble.Options();
             a.dir = dir;
@@ -405,6 +420,7 @@ public final class Main {
             a.yolo = yolo;
             a.turns = turns;
             a.provider = provider;
+            a.config = config;
             a.memoryOnly = mem;
             a.noSnapshot = noSnapshot;
             if (model != null) {

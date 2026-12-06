@@ -7,6 +7,29 @@ public final class CliDefaults {
 
     /** 默认 provider。 */
     public static final String DEF_PROVIDER = "auto";
+    // ---- 模型配置（opencode 全局 JSON 风格）----
+    /** 配置文件名。 */
+    public static final String DEF_CONFIG_FILE = "harness.json";
+    /** 配置文件名（带注释的 jsonc 写法）。 */
+    public static final String DEF_CONFIG_FILE_ALT = "harness.jsonc";
+    /** 配置文件路径环境变量名。 */
+    public static final String DEF_CONFIG_ENV = "HARNESS_CONFIG";
+    /** 内联配置 JSON 环境变量名（最高优先级）。 */
+    public static final String DEF_CONFIG_CONTENT_ENV = "HARNESS_CONFIG_CONTENT";
+    /** 全局配置相对 HOME 的路径（XDG）。 */
+    public static final String DEF_GLOBAL_CONFIG = ".config/harness/harness.json";
+    /** 全局配置旧名（设计文档 §9 的 config.json，一并兼容）。 */
+    public static final String DEF_GLOBAL_CONFIG_ALT = ".config/harness/config.json";
+    /** 项目配置相对工作目录的目录。 */
+    public static final String DEF_PROJECT_CONFIG_DIR = "config";
+    /** 项目配置可放在数据目录内（与 .harness/mcp.json 同处）。 */
+    public static final String DEF_CONFIG_DIR = ".harness";
+    /** anthropic 协议标识。 */
+    public static final String PROTOCOL_ANTHROPIC = "anthropic";
+    /** openai 兼容协议标识。 */
+    public static final String PROTOCOL_OPENAI = "openai";
+    /** mock 协议标识（无网络演示）。 */
+    public static final String PROTOCOL_MOCK = "mock";
     /** anthropic 默认模型名。 */
     public static final String DEF_MODEL_ANTHROPIC = "claude-sonnet-4-5";
     /** openai 兼容默认模型名。 */
@@ -33,6 +56,8 @@ public final class CliDefaults {
     /** 模型限额简表：未匹配时 context/output。 */
     public static final int DEF_LIMIT_DEFAULT_CONTEXT = 128_000;
     public static final int DEF_LIMIT_DEFAULT_OUTPUT = 8_192;
+    /** 配置里 provider 声明了 baseURL 但协议未定时的猜测用 anthropic 端点特征。 */
+    public static final String DEF_ANTHROPIC_URL_HINT = "anthropic";
     /** SQLite 文件名。 */
     public static final String DEF_DB_FILE = "harness.db";
     /** 提问等待超时（毫秒）。 */

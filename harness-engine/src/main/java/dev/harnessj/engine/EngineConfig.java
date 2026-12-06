@@ -20,7 +20,7 @@ public record EngineConfig(
 ) {
     public static EngineConfig defaults(Path workDir, String model) {
         return new EngineConfig(model, new ModelLimit(EngineDefaults.DEF_CONTEXT_WINDOW, 0,
-                        EngineDefaults.DEF_MODEL_OUTPUT_LIMIT), workDir,
+                EngineDefaults.DEF_MODEL_OUTPUT_LIMIT), workDir,
                 false, false, EngineDefaults.DEF_MAX_TURNS_UNLIMITED, EngineDefaults.DEF_APPROVAL_TIMEOUT_MS, false);
     }
 }

@@ -576,6 +576,14 @@ todo(session_id, content, status, priority, position)      -- F-31
 auth：`credentials.json`(0600) `api{key}|oauth{refresh,access,expires}`；`ZHIPU_API_KEY` 等 env 兜底 [JC]；OAuth
 插件化 [OC: plugin/*] 列演进。
 
+> **已落地（模型节）**：`harness-cli/ModelConfig` 读取上述层级（`~/.config/harness/config.json|harness.json` →
+> `$HARNESS_CONFIG` 排他单文件 → cwd 向上至 git root 的 `harness.json|harness.jsonc|.harness/harness.json|config/harness.json`
+> → `$HARNESS_CONFIG_CONTENT`），支持 `{env:VAR}`/`{file:path}` 与注释/尾逗号；`Assemble` 按
+> `provider/<id>/npm|protocol` 选 Anthropic 或 OpenAI 兼容客户端，`models/<id>/limit.context|output` 直接作为
+> `ModelLimit`（取代写死的限额简表），顶层 `model`/`small_model` 决定主模型与摘要压缩用模型。
+> **暂不支持**：`mcp`（McpLoader 不再接入装配）、`permission`、`compaction`、`agent`、`tool_output`、`skills` 各节，
+> 以及 `credentials.json`/OAuth；这些节存在即被忽略，仍走 `config/harness.conf` 的 `HARNESS_*` 兜底。
+
 ---
 
 ## 10. eval：Benchmark v2（F-21 + [LE] 护栏）

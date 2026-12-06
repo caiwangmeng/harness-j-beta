@@ -13,27 +13,55 @@
 | `harness-ctx`        | 横切-上下文   | Ctx 取消/超时/attributes、Span 载体                                                      | ✅ 实现            |
 | `harness-event`      | 横切-事件    | EventBus 进程内 PubSub + 生命周期事件清单                                                    | ✅ 实现            |
 | `harness-store`      | 横切-存储    | SessionStore 接口 + **持久化优先**投影读写；InMemory 实现（SQLite 版同接口替换）                        | 🟡 内存版          |
-| `harness-llm`        | 模型接入     | LlmClient 流式接口 + 错误分类 + RetryPolicy + Retrying + Mock                             | 🟡 无真实 Provider |
+| `harness-llm`        | 模型接入     | LlmClient 流式接口 + 错误分类 + RetryPolicy + Retrying + Mock                             | ✅ Anthropic/OpenAI 兼容 |
 | `harness-permission` | 权限安全     | Rule/RuleSet(findLast+wildcard) + PermissionEngine + ApprovalManager(挂起/级联reject) | 🟡 简化 arity     |
 | `harness-tool`       | 工具执行     | ToolRegistry + Middleware + Truncate(落盘) + 内置 read/write/edit(阶梯+CAS)/bash        | ✅ 核心可用          |
 | `harness-context`    | 上下文工程    | PromptComposer(AGENTS/Skills) + Compactor(视图压缩) + Overflow + Recovery + Reminders | 🟡 LLM摘要轨待补     |
 | `harness-agent`      | 编排       | Agent 定义 + **AgentRunner 接口**（打破 tools↔engine 循环）                                 | ✅ 实现            |
 | **`harness-engine`** | **核心引擎** | **AgentEngine Main Loop**：持久化优先/Thinking双阶段/Fork-Join/溢出三触发/steps软着陆/中断清理         | ✅ **本轮主交付**     |
-| **`harness-cli`**    | **入口交互** | Main(headless+REPL) + Assemble(六步DI) + TerminalReporter                           | ✅ **本轮主交付**     |
+| **`harness-cli`**    | **入口交互** | Main(headless+REPL) + Assemble(六步DI) + ModelConfig(harness.json) + TerminalReporter  | ✅ **本轮主交付**     |
 
-> 未建模块（后续里程碑）：`harness-observability`(CostTracker/Tracing)、`harness-eval`、`harness-im`、`harness-snapshot`、
-`harness-mcp`。当前以接口位或 TODO 标注。
+> 未建模块（后续里程碑）：`harness-im`、`harness-mcp`（`harness-tool` 内的 McpClient/McpLoader 保留但**暂未接入装配**，
+> `harness.json` 的 `mcp` 段被忽略）。`harness-observability`/`harness-eval`/`harness-snapshot` 已落地。
 
-## config/ 目录
+## 配置
 
-`config/harness.conf`（600 权限，已 gitignore）集中存放：
+**模型配置 = opencode 全局 JSON 风格**（`harness.json`，允许 `//` 注释与尾逗号）：
 
-- `JAVA_HOME`：Java 21 路径（`/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home`）
-- `HARNESS_PROVIDER/BASE_URL/API_KEY/MODEL`：与 opencode 同一百炼 token-plan 端点（Anthropic 协议，auto 等模型）
+```jsonc
+{
+  "$schema": "https://harness-j.dev/schema/harness.json",
+  "provider": {
+    "bailian-token-plan": {
+      "npm": "@ai-sdk/anthropic",          // 含 anthropic → Anthropic 协议；openai/glm/deepseek… → OpenAI 兼容
+      "options": {
+        "baseURL": "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1",
+        "apiKey": "{env:HARNESS_API_KEY}"  // 字面值或 {env:VAR}
+      },
+      "models": {
+        "auto": { "name": "Auto", "limit": { "context": 1000000, "output": 393216 } }
+      }
+    }
+  },
+  "model": "bailian-token-plan/auto",           // 默认模型 provider/model
+  "small_model": "bailian-token-plan/qwen3.6-flash"  // 摘要/压缩轻模型（可省）
+}
+```
 
-CLI 的 `Assemble` 自动加载（查找顺序 `$HARNESS_CONF → ./config/harness.conf → ../config/harness.conf`，环境变量优先）。
+- 合并链（存在即读，后者**深覆盖**前者）：`~/.config/harness/config.json` → `~/.config/harness/harness.json`
+  → `$HARNESS_CONFIG`（**排他单文件**，不再合并其它层级）→ 自 cwd 向上到 git root 每级的
+  `harness.json` / `harness.jsonc` / `.harness/harness.json` / `config/harness.json`
+  → `$HARNESS_CONFIG_CONTENT`（内联 JSON，最高优先级）。`-c <file>` 等价于 `$HARNESS_CONFIG`。
+- 占位：字符串里的 `{env:VAR}` / `{file:/path}` 在解析前展开，密钥可只留在环境变量或单独文件里。
+- 优先级：`--model`（支持 `provider/model` 或裸 `model`）> `harness.json` 的 `model` > 环境变量 > 内置默认。
+- `limit.context/output` 直接喂给溢出判定与 `maxOutputTokens`，取代原先写死的模型限额简表（无配置时才按模型名猜）。
+- 模板：`config/harness.json.example`；真实文件 `config/harness.json`（含密钥，已 gitignore）。
+
+**非模型配置**仍在 `config/harness.conf`（600 权限，已 gitignore）：`JAVA_HOME`、`HARNESS_PROMPT_CACHE`、
+ASR（`HARNESS_ASR/WHISPER_*`）。查找顺序 `$HARNESS_CONF → ./config/harness.conf → ../config/harness.conf`，
+环境变量优先。**无 harness.json 时**，其中的 `HARNESS_PROVIDER/BASE_URL/API_KEY/MODEL` 仍作为兜底老路径。
+
 一键使用：`./config/harness.sh run -d <dir> -p "任务"` 或 `./config/harness.sh serve 48080`。
-模板见 `config/harness.conf.example`。
 
 ## 构建与运行
 
@@ -41,13 +69,14 @@ CLI 的 `Assemble` 自动加载（查找顺序 `$HARNESS_CONF → ./config/harne
 export JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home   # 需 21，系统默认是 8
 mvn -o clean package -DskipTests
 
-# headless（默认 mock provider，无需 API key，演示完整 Main Loop：一次 bash + 一次收尾）
+# headless（有 config/harness.json 走真模型；无配置则内置 mock 演示完整 Main Loop）
 java -jar harness-cli/target/harness-cli-*.jar run -p "冒烟测试" -d /tmp/demo
 
 # 交互 REPL（支持运行中 /approve <id>、/reject <id>）
 java -jar harness-cli/target/harness-cli-*.jar --no-yolo
 
-# 开关：--thinking(慢思考双阶段) --plan(PLAN.md协议) --turns N(软着陆) --session id --model m
+# 开关：--thinking(慢思考双阶段) --plan(PLAN.md协议) --turns N(软着陆) --session id
+#      --model provider/model|model  --provider <harness.json 里的 id>|openai|anthropic|mock  -c <harness.json>
 ```
 
 > 离线环境 surefire 的 junit-platform provider 不可下载，`mvn test` 暂不能跑；已用

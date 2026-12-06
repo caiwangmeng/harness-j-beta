@@ -1,3 +1,4 @@
 # 密钥文件不入库
 harness.conf
+harness.json
 *.local.conf

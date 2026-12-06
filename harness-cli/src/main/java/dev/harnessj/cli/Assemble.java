@@ -12,6 +12,7 @@ import dev.harnessj.llm.provider.AnthropicClient;
 import dev.harnessj.llm.provider.OpenAICompatClient;
 import dev.harnessj.observability.CostTracker;
 import dev.harnessj.permission.*;
+import dev.harnessj.schema.ModelLimit;
 import dev.harnessj.snapshot.ShadowGit;
 import dev.harnessj.snapshot.SnapshotHook;
 import dev.harnessj.store.InMemorySessionStore;
@@ -20,23 +21,24 @@ import dev.harnessj.store.SqliteSessionStore;
 import dev.harnessj.tool.ToolRegistry;
 import dev.harnessj.tool.Truncate;
 import dev.harnessj.tool.builtin.*;
-import dev.harnessj.tool.mcp.McpLoader;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * 纯手工装配（详细设计 §0 装配序列的完整版）：Provider→Retrying→CostTracker→Store(SQLite/内存)→
- * Registry(八件套工具+MCP)→Permission(grants 持久化)→Snapshot→Compaction→Engine。零框架。
+ * 纯手工装配（详细设计 §0 装配序列的完整版）：Provider(harness.json)→Retrying→CostTracker→
+ * Store(SQLite/内存)→Registry(八件套工具)→Permission(grants 持久化)→Snapshot→Compaction→Engine。零框架。
  */
 public final class Assemble {
 
     private static java.util.Map<String, String> fileVars;
+    private static java.util.Map<String, String> jsonVars;
 
     private Assemble() {
     }
 
     public static App build(Options o) {
+        if (o.config != null) ModelConfig.pointTo(o.config);
         EventBus bus = new EventBus();
         Path workDir = o.dir != null ? o.dir : Path.of(System.getProperty("user.dir"));
         Path dataDir = workDir.resolve(CliDefaults.DEF_DATA_DIR);
@@ -51,10 +53,10 @@ public final class Assemble {
                 : new SqliteSessionStore(dataDir.resolve(CliDefaults.DEF_DB_FILE));
 
         // 1. Provider（大脑）→ Retrying → CostTracker。
-        String[] pa = resolveProvider(o);
-        LlmClient provider = "anthropic".equals(pa[0])
-                ? new AnthropicClient(pa[1], pa[2], promptCacheOn())
-                : new OpenAICompatClient(pa[1], pa[2]);
+        Resolved r = resolveModel(o);
+        LlmClient provider = CliDefaults.PROTOCOL_ANTHROPIC.equals(r.protocol)
+                ? new AnthropicClient(r.baseUrl, r.apiKey, promptCacheOn())
+                : new OpenAICompatClient(r.baseUrl, r.apiKey);
         if (o.scriptedClient != null) provider = o.scriptedClient;
         LlmClient llm = new CostTracker(new RetryingLlmClient(provider, RetryPolicy.defaults()), store);
 
@@ -81,8 +83,7 @@ public final class Assemble {
         registry.register(new WebFetchTool());   // P0：网页抓取收口（替代 bash curl 试探）
         TaskTool taskTool = new TaskTool();
         registry.register(taskTool);
-        int mcpCount = McpLoader.loadInto(registry, workDir);
-        if (mcpCount > 0) System.out.println("[mcp] 已接入 " + mcpCount + " 个远端工具");
+        // MCP 暂未接入：harness.json 的 mcp 段与 .harness/mcp.json 均被忽略（后续里程碑再开）。
 
         // 权限：默认集 + 载入持久化 always 授权。
         RuleSet rules = o.yolo ? RuleSet.yolo() : RuleSet.defaults();
@@ -95,10 +96,14 @@ public final class Assemble {
         if (homeDir && !o.noSnapshot) System.err.println("[config] 工作区=家目录，快照已自动关闭（请在项目目录启动）");
         SnapshotHook snapshots = (o.noSnapshot || homeDir) ? SnapshotHook.noop() : new ShadowGit(workDir, dataDir);
 
-        EngineConfig cfg = new EngineConfig(o.model, ModelLimits.of(o.model), workDir,
+        ModelLimit limit = r.limit != null ? r.limit : ModelLimits.of(o.model);
+        EngineConfig cfg = new EngineConfig(o.model, limit, workDir,
                 o.thinking, o.plan, o.turns, CliDefaults.DEF_RUN_TIMEOUT_MS, false);
+        // 摘要/压缩走 small_model（若配置了），省大模型 token。[OC small_model]
+        String compModel = o.smallModel != null ? o.smallModel : o.model;
+        ModelLimit compLimit = o.smallLimit != null ? o.smallLimit : limit;
         dev.harnessj.context.SummaryCompactor.CompactionService compaction =
-                new dev.harnessj.context.SummaryCompactor.Llm(llm, store, cfg.limit(), o.model);
+                new dev.harnessj.context.SummaryCompactor.Llm(llm, store, compLimit, compModel);
 
         AgentEngine engine = new AgentEngine(llm, registry, store, permission, approvals, bus, cfg,
                 snapshots, compaction);
@@ -119,14 +124,70 @@ public final class Assemble {
                 } catch (Exception ignore) {
                 }
             }
-            McpLoader.shutdown();
         });
     }
 
     /**
-     * auto：env 里有 key 走 openai 兼容（base url 可指智谱/DeepSeek），否则 mock。
+     * 模型解析：优先 harness.json（opencode 全局 JSON 风格），否则环境变量/config/harness.conf 兜底。
      */
-    private static String[] resolveProvider(Options o) {
+    private static Resolved resolveModel(Options o) {
+        if (o.scriptedClient != null || CliDefaults.PROTOCOL_MOCK.equals(o.provider)) return mock(o);
+        ModelConfig mc = ModelConfig.get();
+        if (!mc.isEmpty() && (CliDefaults.DEF_PROVIDER.equals(o.provider) || mc.hasProvider(o.provider))) {
+            ModelConfig.Binding b = pick(mc, o);
+            if (b == null && o.modelSet) {
+                throw new IllegalStateException("--model " + o.model + " 不在 " + CliDefaults.DEF_CONFIG_FILE
+                        + " 中；可用: " + mc.refs());
+            }
+            if (b != null) {
+                if (CliDefaults.PROTOCOL_MOCK.equals(b.protocol())) {
+                    o.model = b.modelId();
+                    return mock(o);
+                }
+                String base = first(b.baseUrl(), env("HARNESS_BASE_URL"));
+                String key = first(b.apiKey(), envKey(b.protocol()));
+                if (base == null)
+                    throw new IllegalStateException("provider " + b.providerId() + " 缺 options.baseURL（" + CliDefaults.DEF_CONFIG_FILE + "）");
+                if (key == null)
+                    throw new IllegalStateException("provider " + b.providerId() + " 缺 apiKey（options.apiKey / {env:VAR} / "
+                            + (b.anthropic() ? "HARNESS_API_KEY|ANTHROPIC_API_KEY" : "HARNESS_API_KEY|OPENAI_API_KEY") + "）");
+                o.model = b.modelId();
+                ModelLimit lim = b.limit().context() > 0 ? b.limit() : ModelLimits.of(b.modelId());
+                ModelConfig.Binding s = mc.small();
+                if (s != null && !s.ref().equals(b.ref())) {
+                    o.smallModel = s.modelId();
+                    o.smallLimit = s.limit().context() > 0 ? s.limit() : ModelLimits.of(s.modelId());
+                }
+                System.err.println("[config] model=" + b.ref() + " protocol=" + b.protocol()
+                        + " ctx=" + lim.context() + " out=" + lim.output()
+                        + (o.smallModel != null ? " small=" + o.smallModel : ""));
+                return new Resolved(b.protocol(), base, key, b.modelId(), lim);
+            }
+        }
+        return legacy(o);
+    }
+
+    /** 选哪条绑定：--provider &lt;id&gt; 指定 provider，--model 可为 provider/model 或裸 model，否则顶层 model。 */
+    private static ModelConfig.Binding pick(ModelConfig mc, Options o) {
+        String p = CliDefaults.DEF_PROVIDER.equals(o.provider) ? null : o.provider;
+        String model = o.modelSet ? o.model : null;
+        if (p != null && mc.hasProvider(p)) return mc.inProvider(p, first(model, mc.defaultRef()));
+        if (model != null) return mc.resolve(model);
+        ModelConfig.Binding b = mc.def();
+        return b != null ? b : (p != null ? mc.inProvider(p, null) : null);
+    }
+
+    /** mock：无网络 demo。 */
+    private static Resolved mock(Options o) {
+        if (o.scriptedClient == null) o.scriptedClient = demoScript();
+        if (env("HARNESS_MODEL") != null) o.model = env("HARNESS_MODEL");
+        return new Resolved(CliDefaults.PROTOCOL_MOCK, "n/a", "n/a", o.model, null);
+    }
+
+    /**
+     * 兜底路径（无 harness.json 时）：auto → env 里有 key 走 openai 兼容（base url 可指智谱/DeepSeek），否则 mock。
+     */
+    private static Resolved legacy(Options o) {
         String p = o.provider;
         if (CliDefaults.DEF_PROVIDER.equals(p) && env("HARNESS_PROVIDER") != null) p = env("HARNESS_PROVIDER");
         if (CliDefaults.DEF_PROVIDER.equals(p)) {
@@ -139,19 +200,9 @@ public final class Assemble {
                 p = "mock";
             }
         }
-        if ("mock".equals(p) || o.scriptedClient != null) {
-            if (o.scriptedClient == null) {
-                o.scriptedClient = demoScript();
-            }
-            if (env("HARNESS_MODEL") != null) o.model = env("HARNESS_MODEL");
-            return new String[]{"mock", "n/a", "n/a"};
-        }
+        if ("mock".equals(p)) return mock(o);
         String base = "anthropic".equals(p) ? CliDefaults.DEF_BASE_URL_ANTHROPIC : CliDefaults.DEF_BASE_URL_OPENAI;
-        String key = switch (p) {
-            case "anthropic" -> first(env("HARNESS_API_KEY"), env("ANTHROPIC_API_KEY"));
-            default ->
-                    first(env("HARNESS_API_KEY"), env("OPENAI_API_KEY"), env("ZHIPU_API_KEY"), env("DEEPSEEK_API_KEY"));
-        };
+        String key = envKey(p);
         if (CliDefaults.DEF_BASE_URL_OPENAI.equals(base) && env("ZHIPU_API_KEY") != null) {
             base = CliDefaults.DEF_BASE_URL_ZHIPU; // 智谱 OpenAI 兼容端点
         }
@@ -161,8 +212,32 @@ public final class Assemble {
                 "anthropic".equals(p) ? CliDefaults.DEF_MODEL_ANTHROPIC : CliDefaults.DEF_MODEL_OPENAI_COMPAT);
         if (model != null) o.model = model;
         if (key == null)
-            throw new IllegalStateException("provider=" + p + " 但无 API key（HARNESS_API_KEY/OPENAI_API_KEY/ZHIPU_API_KEY/ANTHROPIC_API_KEY）");
-        return new String[]{p, base, key};
+            throw new IllegalStateException("provider=" + p + " 但无 API key（" + CliDefaults.DEF_CONFIG_FILE
+                    + " 或 HARNESS_API_KEY/OPENAI_API_KEY/ZHIPU_API_KEY/ANTHROPIC_API_KEY）");
+        return new Resolved(p, base, key, o.model, null);
+    }
+
+    private static String envKey(String protocol) {
+        return CliDefaults.PROTOCOL_ANTHROPIC.equals(protocol)
+                ? first(env("HARNESS_API_KEY"), env("ANTHROPIC_API_KEY"))
+                : first(env("HARNESS_API_KEY"), env("OPENAI_API_KEY"), env("ZHIPU_API_KEY"), env("DEEPSEEK_API_KEY"));
+    }
+
+    /** 一次模型解析结果（协议 + 端点 + 密钥 + 真实模型名 + 限额，限额为 null 时按名字兜底）。 */
+    private static final class Resolved {
+        final String protocol;
+        final String baseUrl;
+        final String apiKey;
+        final String model;
+        final ModelLimit limit;
+
+        Resolved(String protocol, String baseUrl, String apiKey, String model, ModelLimit limit) {
+            this.protocol = protocol;
+            this.baseUrl = baseUrl;
+            this.apiKey = apiKey;
+            this.model = model;
+            this.limit = limit;
+        }
     }
 
     /**
@@ -187,7 +262,8 @@ public final class Assemble {
     }
 
     /**
-     * 查找顺序：$HARNESS_CONF → ./config/harness.conf → ../config/harness.conf。
+     * 非模型项（JAVA_HOME/ASR/PROMPT_CACHE）仍走 conf：查找顺序
+     * $HARNESS_CONF → ./config/harness.conf → ../config/harness.conf。模型项见 {@link ModelConfig}。
      */
     private static java.util.Map<String, String> loadConf() {
         java.util.Map<String, String> m = new java.util.HashMap<>();
@@ -217,7 +293,7 @@ public final class Assemble {
     }
 
     /**
-     * 供边缘层（serve 的语音入口等）读配置：环境变量优先，其次 config/harness.conf。
+     * 供边缘层（serve 的语音入口等）读配置：环境变量优先，其次 config/harness.conf，最后 harness.json 派生值。
      */
     public static String conf(String key) {
         return env(key);
@@ -227,7 +303,24 @@ public final class Assemble {
         String v = System.getenv(k);
         if (v != null && !v.isBlank()) return v;
         v = fileVars().get(k);
+        if (v == null || v.isBlank()) v = jsonVars().get(k);
         return v == null || v.isBlank() ? null : v;
+    }
+
+    /** harness.json 的默认模型绑定翻译成 HARNESS_* 语义，供 ASR 等沿用旧读取方式。 */
+    private static synchronized java.util.Map<String, String> jsonVars() {
+        if (jsonVars == null) {
+            java.util.Map<String, String> m = new java.util.HashMap<>();
+            ModelConfig.Binding b = ModelConfig.get().def();
+            if (b != null) {
+                if (b.baseUrl() != null) m.put("HARNESS_BASE_URL", b.baseUrl());
+                if (b.apiKey() != null) m.put("HARNESS_API_KEY", b.apiKey());
+                m.put("HARNESS_MODEL", b.modelId());
+                m.put("HARNESS_PROVIDER", b.protocol());
+            }
+            jsonVars = m;
+        }
+        return jsonVars;
     }
 
     /**
@@ -263,13 +356,16 @@ public final class Assemble {
     public static class Options {
         public String model = CliDefaults.DEF_MOCK_MODEL;
         public boolean modelSet;
+        public String smallModel;               // small_model 的模型 id（摘要/压缩）
+        public ModelLimit smallLimit;
         public Path dir;
         public String session;
         public boolean thinking;
         public boolean plan;
         public boolean yolo = true;
         public int turns = 0;
-        public String provider = CliDefaults.DEF_PROVIDER;       // auto|mock|openai|anthropic
+        public String provider = CliDefaults.DEF_PROVIDER;       // auto|mock|openai|anthropic|<harness.json 里的 provider id>
+        public String config;                                    // --config 指定 harness.json
         public String baseUrl;
         public String apiKey;
         public boolean memoryOnly;              // --mem 用内存 store
@@ -278,7 +374,7 @@ public final class Assemble {
     }
 
     /**
-     * 模型限额简表：真实应从 models.json 目录加载。[详细设计 §3.3]
+     * 模型限额兜底表：harness.json 里该模型未声明 limit 时按名字猜。[详细设计 §3.3]
      */
     static final class ModelLimits {
         static dev.harnessj.schema.ModelLimit of(String model) {

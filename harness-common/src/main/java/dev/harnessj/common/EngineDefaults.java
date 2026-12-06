@@ -5,37 +5,69 @@ package dev.harnessj.common;
  */
 public final class EngineDefaults {
 
-    /** 默认模型上下文窗口（tokens）。 */
-    public static final int DEF_CONTEXT_WINDOW = 200_000;
-    /** 默认模型输出上限（tokens）。 */
-    public static final int DEF_MODEL_OUTPUT_LIMIT = 8_192;
-    /** 未声明窗口时的兜底上下文窗口（tokens）。 */
+    /**
+     * 默认模型上下文窗口（tokens）。
+     */
+    public static final int DEF_CONTEXT_WINDOW = 1_000_000;
+    /**
+     * 默认模型输出上限（tokens）。
+     */
+    public static final int DEF_MODEL_OUTPUT_LIMIT = 384_000;
+    /**
+     * 未声明窗口时的兜底上下文窗口（tokens）。
+     */
     public static final int DEF_FALLBACK_CONTEXT_WINDOW = 128_000;
-    /** 溢出/摘要预留输出空间上限（tokens）。 */
-    public static final int DEF_RESERVED_OUTPUT_TOKENS = 20_000;
-    /** maxTurns=0 表示无硬上限。 */
+    /**
+     * 溢出/摘要预留输出空间上限（tokens）。
+     */
+    public static final int DEF_RESERVED_OUTPUT_TOKENS = 40_000;
+    /**
+     * maxTurns=0 表示无硬上限。
+     */
     public static final int DEF_MAX_TURNS_UNLIMITED = 0;
-    /** 高危审批等待上限（毫秒）。 */
+    /**
+     * 高危审批等待上限（毫秒）。
+     */
     public static final long DEF_APPROVAL_TIMEOUT_MS = 120_000L;
-    /** 主循环无限循环保险上限（轮）。 */
+    /**
+     * 主循环无限循环保险上限（轮）。
+     */
     public static final int DEF_SAFETY_TURN_CAP = 5000;
-    /** 事件/UI 预览截断长度（字符）。 */
+    /**
+     * 事件/UI 预览截断长度（字符）。
+     */
     public static final int DEF_PREVIEW_CHARS = 150;
-    /** 子智能体默认最大轮数。 */
+    /**
+     * 子智能体默认最大轮数。
+     */
     public static final int DEF_SUBAGENT_MAX_TURNS = 10;
-    /** 主 agent 默认名。 */
+    /**
+     * 主 agent 默认名。
+     */
     public static final String DEF_PRIMARY_AGENT_NAME = "build";
-    /** 子智能体默认名/权限档。 */
+    /**
+     * 子智能体默认名/权限档。
+     */
     public static final String DEF_SUBAGENT_NAME = "explore";
-    /** 默认权限档。 */
+    /**
+     * 默认权限档。
+     */
     public static final String DEF_PERMISSION_PROFILE = "default";
-    /** 子会话 id 前缀。 */
+    /**
+     * 子会话 id 前缀。
+     */
     public static final String DEF_SUB_SESSION_PREFIX = "sub-";
-    /** 数据目录名。 */
+    /**
+     * 数据目录名。
+     */
     public static final String DEF_DATA_DIR = ".harness";
-    /** 子注册表截断目录名。 */
+    /**
+     * 子注册表截断目录名。
+     */
     public static final String DEF_SUB_DIR = ".harness";
-    /** stopReason 字面量。 */
+    /**
+     * stopReason 字面量。
+     */
     public static final String DEF_STOP_NATURAL = "natural";
     public static final String DEF_STOP_MAX_TURNS = "max_turns";
     public static final String DEF_STOP_BLOCKED = "blocked";
