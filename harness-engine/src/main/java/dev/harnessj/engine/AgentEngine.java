@@ -55,6 +55,8 @@ public final class AgentEngine implements AgentRunner {
     private final EventBus bus;
     private final SnapshotHook snapshots;
     private final SummaryCompactor.CompactionService compactionService;
+    /** 动态 Tokenizer 累计态：per-session 两个 double，真源在 store，此处只是缓存视图。 */
+    private final Map<String, TokenRatioEstimator> tokenRatios = new ConcurrentHashMap<>();
 
     public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
@@ -262,19 +264,26 @@ public final class AgentEngine implements AgentRunner {
                     break;
                 }
 
-                // 溢出预检（发送前）。[OC prompt.ts:1161]
-                if (lastAssistant != null && Overflow.isOverflow(lastAssistant.usage(), config.limit(),
-                        config.limit().maxOutputTokens(), config.compaction().reservedTokens())) {
-                    if (!config.compaction().auto()) {
-                        // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
-                        if (!rs.autoOffWarned) {
-                            rs.autoOffWarned = true;
-                            bus.publish(new Events.ErrorOccurred(sessionId, "compaction",
-                                    "上下文已溢出但 compaction.auto=false：可用 /compact 手动压缩"));
+                // 溢出预检（发送前）：上一轮真实 usage.total() + 新增内容的动态换算（含 1.15 余量）。
+                // [OC prompt.ts:1161][详细设计 §4.3 定稿]
+                if (lastAssistant != null && lastAssistant.usage() != null) {
+                    TokenRatioEstimator est = ratioOf(sessionId);
+                    long deltaChars = PromptSizer.deltaSince(history, lastAssistant);
+                    if (Overflow.isOverflow(lastAssistant.usage(), config.limit(),
+                            config.limit().maxOutputTokens(), config.compaction().reservedTokens(),
+                            est.estDeltaWithMargin(deltaChars))) {
+                        logOverflowCheck(sessionId, lastAssistant.usage(), deltaChars, est);
+                        if (!config.compaction().auto()) {
+                            // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
+                            if (!rs.autoOffWarned) {
+                                rs.autoOffWarned = true;
+                                bus.publish(new Events.ErrorOccurred(sessionId, "compaction",
+                                        "上下文已溢出但 compaction.auto=false：可用 /compact 手动压缩"));
+                            }
+                        } else {
+                            enqueueCompaction(sessionId, true, false);
+                            continue;
                         }
-                    } else {
-                        enqueueCompaction(sessionId, true, false);
-                        continue;
                     }
                 }
 
@@ -342,7 +351,9 @@ public final class AgentEngine implements AgentRunner {
                                List<ToolDefinition> tools, ReminderInjector reminders, boolean thinking,
                                RunState rs) throws LlmException {
         List<Message> history = buildHistory(sessionId);
-        publishBudget(sessionId, history, tools);
+        // 本次请求写进 body 的真实文本量：日志观测与 ratio 采样分母同源。
+        PromptSizer.Budget budget = PromptSizer.measure(history, tools);
+        publishBudget(sessionId, budget, history.size(), ratioOf(sessionId));
         List<Call> calls = new ArrayList<>();
         StringBuilder textBuf = new StringBuilder();
         StringBuilder reasonBuf = new StringBuilder();
@@ -408,6 +419,10 @@ public final class AgentEngine implements AgentRunner {
                 default -> { /* TextStart/End 等：缓冲即可 */ }
             }
         });
+
+        // 采样（每个 LLM step 一次，粒度=本次请求）：分子=真实 prompt tokens，分母=写进 body 的文本量。
+        // 无效样本由估算器内部跳过；有效则落 session meta，重启不回落冷启动。
+        sampleRatio(sessionId, budget.total(), usageRef.get());
 
         // 组装本 assistant 消息 parts（顺序：推理 → 文本 → 工具 → StepFinish 结算）。
         if (!reasonBuf.isEmpty()) newParts.add(0, new Part.Reasoning(reasonBuf.toString(), 0, 0));
@@ -518,34 +533,55 @@ public final class AgentEngine implements AgentRunner {
     }
 
     /**
-     * prompt 三段体积（字符）→ 事件 + event 表，供"该砍哪块"排障。
+     * prompt 三段体积（字符）+ 当前动态密度（无余量原值）→ 事件 + event 表，供"该砍哪块"排障。
      */
-    private void publishBudget(String sessionId, List<Message> history, List<ToolDefinition> tools) {
+    private void publishBudget(String sessionId, PromptSizer.Budget b, int messages, TokenRatioEstimator est) {
         try {
-            int sys = 0, hist = 0;
-            for (Message m : history) {
-                int chars = m.text().length();
-                for (Part p : m.parts()) {
-                    if (p instanceof Part.ToolCallPart tc) {
-                        chars += tc.name().length() + (tc.arguments() == null ? 0 : tc.arguments().length());
-                    } else if (p instanceof Part.Reasoning r) {
-                        chars += r.text().length();
-                    }
-                }
-                if (m.role() == Message.Role.SYSTEM) sys += chars;
-                else hist += chars;
-            }
-            int tl = 0;
-            for (ToolDefinition d : tools) {
-                tl += d.name().length() + (d.description() == null ? 0 : d.description().length())
-                        + (d.inputSchemaJson() == null ? 0 : d.inputSchemaJson().length());
-            }
-            Events.PromptBudget b = new Events.PromptBudget(sessionId, sys, tl, hist, history.size());
-            bus.publish(b);
-            store.appendEvent(sessionId, "prompt_budget", "{\"system\":" + sys + ",\"tools\":" + tl
-                    + ",\"history\":" + hist + ",\"messages\":" + history.size() + "}");
+            double ratio = est.ratio();
+            Events.PromptBudget e = new Events.PromptBudget(sessionId, b.system(), b.tools(), b.history(),
+                    messages, ratio);
+            bus.publish(e);
+            store.appendEvent(sessionId, "prompt_budget", "{\"system\":" + b.system() + ",\"tools\":" + b.tools()
+                    + ",\"history\":" + b.history() + ",\"messages\":" + messages + ",\"ratio\":" + ratio + "}");
         } catch (Exception ignore) {
             // 观测失败绝不阻断主循环
+        }
+    }
+
+    /**
+     * 溢出预检触发事件：日志记录无余量原值（estTokens）+ 判定实际用的增量字符/密度，便于复盘水位线。
+     */
+    private void logOverflowCheck(String sessionId, Message.Usage usage, long deltaChars, TokenRatioEstimator est) {
+        try {
+            store.appendEvent(sessionId, "overflow_check",
+                    "{\"usage\":" + usage.total() + ",\"deltaChars\":" + deltaChars
+                            + ",\"ratio\":" + est.ratio()
+                            + ",\"rawExtra\":" + est.estTokens(deltaChars)
+                            + ",\"estimated\":" + (usage.total() + est.estTokens(deltaChars)) + "}");
+        } catch (Exception ignore) {
+            // 观测失败绝不阻断主循环
+        }
+    }
+
+    /**
+     * 取本会话的动态密度估算器：内存缓存，缺省从 store 的 session meta 水合，冷启动兜底。
+     */
+    private TokenRatioEstimator ratioOf(String sessionId) {
+        return tokenRatios.computeIfAbsent(sessionId, id -> {
+            double[] st = store.loadRatioState(id);
+            return st == null ? TokenRatioEstimator.coldStart() : new TokenRatioEstimator(st[0], st[1]);
+        });
+    }
+
+    /**
+     * 用本次请求的真实 prompt tokens / body 文本量喂一个样本；有效即落盘。
+     */
+    private void sampleRatio(String sessionId, long promptChars, Message.Usage usage) {
+        if (usage == null) return;
+        TokenRatioEstimator est = ratioOf(sessionId);
+        long promptTokens = (long) usage.input() + usage.cacheRead() + usage.cacheWrite();
+        if (est.sample(promptChars, promptTokens)) {
+            store.saveRatioState(sessionId, est.sTokens(), est.sChars());
         }
     }
 

@@ -22,6 +22,7 @@ public final class InMemorySessionStore implements SessionStore {
     private final Map<String, ReentrantReadWriteLock> locks = new ConcurrentHashMap<>();
     private final List<String[]> grants = new CopyOnWriteArrayList<>();
     private final Map<String, String> todos = new ConcurrentHashMap<>();
+    private final Map<String, double[]> ratioStates = new ConcurrentHashMap<>();
 
     private static String taskIdOf(Task t) {
         return switch (t) {
@@ -66,6 +67,7 @@ public final class InMemorySessionStore implements SessionStore {
         tasks.remove(sessionId);
         events.remove(sessionId);
         todos.remove(sessionId);
+        ratioStates.remove(sessionId);
         locks.remove(sessionId);
         return removed;
     }
@@ -214,6 +216,18 @@ public final class InMemorySessionStore implements SessionStore {
     public void setWorkDir(String sessionId, String workDir) {
         Session s = sessions.get(sessionId);
         if (s != null) sessions.put(sessionId, s.withWorkDir(workDir));
+    }
+
+    @Override
+    public void saveRatioState(String sessionId, double sTokens, double sChars) {
+        if (sessionId == null) return;
+        ratioStates.put(sessionId, new double[]{sTokens, sChars});
+    }
+
+    @Override
+    public double[] loadRatioState(String sessionId) {
+        double[] v = ratioStates.get(sessionId);
+        return v == null || v.length < 2 || v[1] <= 0 ? null : v.clone();
     }
 
     @Override

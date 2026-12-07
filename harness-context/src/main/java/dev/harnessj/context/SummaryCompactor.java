@@ -40,6 +40,7 @@ public final class SummaryCompactor {
                 MIN_TOKENS = ContextDefaults.DEF_PRUNE_MIN_TOKENS,
                 SKIP_TURNS = ContextDefaults.DEF_PRUNE_SKIP_TURNS;
         List<Message> all = store.messages(sessionId);
+        double ratio = currentRatio(store, sessionId);   // tail/prune 预算用无余量原值
         int userTurns = 0, acc = 0;
         boolean hitSummary = false;
         for (int i = all.size() - 1; i >= 0 && !hitSummary; i--) {
@@ -49,9 +50,9 @@ public final class SummaryCompactor {
             if (userTurns <= SKIP_TURNS) continue;
             for (Part p : m.parts()) {
                 if (p instanceof Part.ToolCallPart tc
-                        && tc.state() instanceof Part.ToolState.Completed c
-                        && c.compactedAt() == null && !tc.name().equals(ToolNames.READ_SKILL) && c.output() != null) {
-                    int est = c.output().length() / ContextDefaults.DEF_CHARS_PER_TOKEN;
+                        && tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() == null
+                        && !tc.name().equals(ToolNames.READ_SKILL) && c.output() != null) {
+                    int est = TokenRatioEstimator.tokensOf(c.output().length(), ratio);
                     acc += est;
                     if (acc > PROTECT_TOKENS) {
                         store.updateToolState(sessionId, m.id(), tc.callId(),
@@ -67,6 +68,15 @@ public final class SummaryCompactor {
 
         default void prune(String sessionId) {
         }
+    }
+
+    /**
+     * 读取本会话当前的 chars→tokens 密度（无余量原值）；未采样过则回落冷启动。
+     */
+    private static double currentRatio(SessionStore store, String sessionId) {
+        double[] st = store.loadRatioState(sessionId);
+        return st == null ? TokenRatioEstimator.coldStart().ratio()
+                : TokenRatioEstimator.ratioOf(st[0], st[1]);
     }
 
     public static final class Llm implements CompactionService {
@@ -120,12 +130,13 @@ public final class SummaryCompactor {
             int tailBudget = Math.max(ContextDefaults.DEF_TAIL_BUDGET_MIN,
                     Math.min(ContextDefaults.DEF_TAIL_BUDGET_MAX, usable / ContextDefaults.DEF_TAIL_BUDGET_DIVISOR));
 
-            // 1) 切 tail：以 user 消息为界，从新到旧累计不超预算。
+            // 1) 切 tail：以 user 消息为界，从新到旧累计不超预算（换算用无余量动态密度）。
+            double ratio = currentRatio(store, sessionId);
             int tailStart = all.size();
             int acc = 0;
             for (int i = all.size() - 1; i >= 0; i--) {
                 Message m = all.get(i);
-                acc += m.text().length() / ContextDefaults.DEF_CHARS_PER_TOKEN;
+                acc += TokenRatioEstimator.tokensOf(m.text().length(), ratio);
                 if (m.role() == Message.Role.USER && !m.isObservation() && acc > tailBudget) {
                     tailStart = i + 1;
                     break;

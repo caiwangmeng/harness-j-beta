@@ -44,8 +44,24 @@ public final class ContextDefaults {
     public static final int DEF_TAIL_BUDGET_DIVISOR = 4;
 
     // ---- token 估算 ----
-    /** 字符≈token 除数（英文~4 字符/tk）。 */
+    /** 字符≈token 除数（英文~4 字符/tk）。静态兜底口径，动态 ratio 上线后仅余摘要头尾截断等处引用。 */
     public static final int DEF_CHARS_PER_TOKEN = 4;
+
+    // ---- 动态 Tokenizer（chars→tokens 密度采样，定稿方案）----
+    /** 指数衰减系数：每采一个样本，旧累计值 ×λ，早期样本影响随样本量自动退让。 */
+    public static final double DEF_TOKEN_RATIO_DECAY = 0.8;
+    /** 冷启动先验等效字符量（S_c 初值）。 */
+    public static final double DEF_TOKEN_RATIO_PRIOR_CHARS = 20_000;
+    /** 冷启动密度（tokens/char）：S_t 初值 = PRIOR_CHARS×该值；短会话由它主导。 */
+    public static final double DEF_TOKEN_RATIO_PRIOR = 0.5;
+    /** 密度钳制下限（防异常样本把估算压没）。 */
+    public static final double DEF_TOKEN_RATIO_MIN = 0.2;
+    /** 密度钳制上限。 */
+    public static final double DEF_TOKEN_RATIO_MAX = 1.2;
+    /** 判定侧增量安全余量：只乘在增量上，usage 真实值不放大。 */
+    public static final double DEF_TOKEN_RATIO_MARGIN = 1.15;
+    /** 有效样本最小字符数：低于此视作噪声，直接跳过（不衰减也不计入）。 */
+    public static final int DEF_TOKEN_RATIO_MIN_SAMPLE_CHARS = 500;
 
     // ---- ReminderInjector ----
     /** 死循环触发阈值。[OC DOOM_LOOP_THRESHOLD] */

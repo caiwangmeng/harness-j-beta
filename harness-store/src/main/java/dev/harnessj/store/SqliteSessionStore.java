@@ -73,7 +73,9 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         }
         boolean added = false;
         for (String[] col : new String[][]{{"turns", "INTEGER DEFAULT 0"},
-                {"cache_r", "INTEGER DEFAULT 0"}, {"cache_w", "INTEGER DEFAULT 0"}}) {
+                {"cache_r", "INTEGER DEFAULT 0"}, {"cache_w", "INTEGER DEFAULT 0"},
+                // 动态 Tokenizer 累计态（S_t, S_c）：0 = 从未采样，读回时转 null 走冷启动。
+                {"ratio_st", "REAL DEFAULT 0"}, {"ratio_sc", "REAL DEFAULT 0"}}) {
             if (!cols.contains(col[0])) {
                 st.execute("ALTER TABLE session ADD COLUMN " + col[0] + " " + col[1]);
                 added = true;
@@ -417,6 +419,35 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             ps.setLong(2, System.currentTimeMillis());
             ps.setString(3, sessionId);
             ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void saveRatioState(String sessionId, double sTokens, double sChars) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE session SET ratio_st=?, ratio_sc=? WHERE id=?")) {
+            ps.setDouble(1, sTokens);
+            ps.setDouble(2, sChars);
+            ps.setString(3, sessionId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public double[] loadRatioState(String sessionId) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT ratio_st, ratio_sc FROM session WHERE id=?")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            if (!rs.next()) return null;
+            double st = rs.getDouble(1);
+            double sc = rs.getDouble(2);
+            // 0/NULL = 从未采样：返回 null，调用方冷启动。
+            return sc <= 0 ? null : new double[]{st, sc};
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

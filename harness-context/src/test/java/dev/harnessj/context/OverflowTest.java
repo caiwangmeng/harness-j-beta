@@ -37,4 +37,19 @@ class OverflowTest {
         assertTrue(Overflow.isOverflow(new Message.Usage(9_000, 10, 0, 0, 0), LIMIT,
                 LIMIT.maxOutputTokens(), 1_500));     // usable=8500 < 9010
     }
+
+    @Test
+    void 增量token并入判定_边界精确() {
+        // usable=8000；usage.total()=7500 本体未越线
+        Message.Usage u = new Message.Usage(7_000, 500, 0, 0, 0);
+        assertFalse(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0));
+        assertTrue(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0, 500));   // 8000 ≥ 8000
+        assertFalse(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0, 499));  // 7999 < 8000
+    }
+
+    @Test
+    void 无真实usage不判定_增量不能凭空触发() {
+        // 压缩摘要等 usage=null 的 assistant 不能当基线（否则压缩刚完又被增量误触发）。
+        assertFalse(Overflow.isOverflow(null, LIMIT, LIMIT.maxOutputTokens(), 0, 999_999));
+    }
 }

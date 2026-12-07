@@ -17,9 +17,10 @@ public final class Events {
     /**
      * 每轮请求的 prompt 组成（字符数）：system / tools schema / history 三段各占多少。
      * 排障"上下文该砍哪一块"时看这个，不用猜。落 event 表，页面/CLI 均可订阅。
+     * {@code ratio} = 当前 chars→tokens 动态密度（无余量原值，日志口径）。
      */
     public record PromptBudget(String sessionId, int systemChars, int toolsChars, int historyChars,
-                               int messages) implements EventBus.Event {
+                               int messages, double ratio) implements EventBus.Event {
     }
 
     /**

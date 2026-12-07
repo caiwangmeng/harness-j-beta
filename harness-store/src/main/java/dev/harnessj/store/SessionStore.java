@@ -93,6 +93,17 @@ public interface SessionStore {
     void setTitle(String sessionId, String title);
 
     /**
+     * 动态 Tokenizer 的两个累计值（S_t, S_c）落 session meta——重启后不回落冷启动 0.5。
+     * 语义由 harness-context 的 TokenRatioEstimator 解释，存储层只当两个 double。
+     */
+    void saveRatioState(String sessionId, double sTokens, double sChars);
+
+    /**
+     * @return {S_t, S_c}；从未采样过（或库无此会话/列值无效）返回 null，调用方按冷启动处理。
+     */
+    double[] loadRatioState(String sessionId);
+
+    /**
      * 改会话工作目录（用户可反复指定，对后续运行生效）。
      */
     void setWorkDir(String sessionId, String workDir);
