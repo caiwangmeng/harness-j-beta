@@ -143,17 +143,24 @@ class ModelConfigTest {
         Path home = tmp.resolve("home");
         Path repo = tmp.resolve("repo");
         Path sub = repo.resolve("packages/app");
+        Files.createDirectories(home.resolve(".harness/config"));
         Files.createDirectories(home.resolve(".config/harness"));
         Files.createDirectories(sub.resolve("config"));
         Files.createDirectories(repo.resolve(".git"));
-        Files.writeString(home.resolve(".config/harness/harness.json"), "{\"model\":\"global/gm\",\"provider\":{}}");
+        Files.writeString(home.resolve(".harness/config/harness.json"), "{\"model\":\"global/gm\",\"provider\":{}}");
+        Files.writeString(home.resolve(".config/harness/harness.json"), "{\"model\":\"legacy/gm\",\"provider\":{}}");
         Files.writeString(repo.resolve("harness.json"), "{\"model\":\"root/rm\"}");
         Files.writeString(sub.resolve("config/harness.json"), "{\"model\":\"leaf/lm\"}");
         Files.writeString(sub.resolve("only.json"), "{\"model\":\"x/y\"}");
 
         List<Path> chain = ModelConfig.files(sub, home, null);
-        // 全局在最前，仓库根次之，最贴近 cwd 的最后（后者覆盖）
+        // 全局在最前，仓库根次之，最贴近 cwd 的最后（后者覆盖）；新路径晚于旧路径（新赢）
         assertTrue(chain.indexOf(home.resolve(".config/harness/harness.json"))
+                < chain.indexOf(home.resolve(".harness/config/harness.json")));
+        assertEquals("global/gm", ModelConfig.load(List.of(
+                home.resolve(".config/harness/harness.json"),
+                home.resolve(".harness/config/harness.json"))).defaultRef());
+        assertTrue(chain.indexOf(home.resolve(".harness/config/harness.json"))
                 < chain.indexOf(repo.resolve("harness.json")));
         assertTrue(chain.indexOf(repo.resolve("harness.json"))
                 < chain.indexOf(sub.resolve("config/harness.json")));

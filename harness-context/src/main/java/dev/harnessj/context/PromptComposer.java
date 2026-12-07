@@ -114,26 +114,61 @@ public final class PromptComposer {
     }
 
     /**
-     * 扫描 .harness/skills 或 .claw/skills 下各子目录的 SKILL.md，YAML Frontmatter 零依赖手写解析。[JC F-10]
+     * 会话级技能重载：扫描全局 ~/.harness/skills + 会话工作目录下的 .harness/skills / .claude/skills，
+     * 打印加载日志。新建会话或切换工作目录后调用；系统提示词组装本身每轮也会实时发现。
+     *
+     * @return 本次为该会话加载的技能清单（全局在前，项目同名覆盖全局）
      */
-    static final class SkillLoader {
-        static List<Skill> discover(Path workDir) {
-            List<Skill> out = new ArrayList<>();
+    public static List<SkillLoader.Skill> reloadSkills(String sessionId, Path workDir) {
+        List<SkillLoader.Skill> skills = SkillLoader.discover(workDir);
+        long global = skills.stream().filter(s -> "global".equals(SkillLoader.scope(s.path()))).count();
+        System.err.println("[skills] 会话 " + sessionId + " 工作目录 " + workDir
+                + " 重载技能 " + skills.size() + " 个（全局 " + global + " / 项目 " + (skills.size() - global) + "）");
+        for (SkillLoader.Skill s : skills) {
+            System.err.println("[skills]   - " + s.name() + " [" + SkillLoader.scope(s.path()) + "] " + s.path());
+        }
+        return skills;
+    }
+
+    /** 全局技能目录：~/.harness/skills。 */
+    public static Path globalSkillsDir() {
+        return Path.of(System.getProperty("user.home"), ContextDefaults.DEF_GLOBAL_SKILLS_DIR);
+    }
+
+    /**
+     * 扫描全局 ~/.harness/skills 与工作目录下 .harness/skills / .claude/skills 各子目录的
+     * SKILL.md，YAML Frontmatter 零依赖手写解析。[JC F-10]
+     * 同名技能项目级覆盖全局级。
+     */
+    public static final class SkillLoader {
+
+        /** 该技能路径属于全局目录还是项目目录。 */
+        public static String scope(Path skillPath) {
+            return skillPath.startsWith(globalSkillsDir()) ? "global" : "project";
+        }
+
+        public static List<Skill> discover(Path workDir) {
+            java.util.LinkedHashMap<String, Skill> byName = new java.util.LinkedHashMap<>();
+            scanDir(globalSkillsDir(), byName);
             for (String base : ContextDefaults.DEF_SYSTEM_SKILL_DIRS) {
-                Path dir = workDir.resolve(base);
-                if (!Files.isDirectory(dir)) continue;
-                try (Stream<Path> s = Files.list(dir)) {
-                    s.filter(Files::isDirectory).forEach(sub -> {
-                        Path sk = sub.resolve(ContextDefaults.DEF_SKILL_FILE);
-                        if (Files.isRegularFile(sk)) {
-                            String[] md = parseFrontmatter(readAll(sk));
-                            out.add(new Skill(md[0].isEmpty() ? sub.getFileName().toString() : md[0], md[1], sk));
-                        }
-                    });
-                } catch (IOException ignored) {
-                }
+                scanDir(workDir.resolve(base), byName);
             }
-            return out;
+            return new ArrayList<>(byName.values());
+        }
+
+        private static void scanDir(Path dir, java.util.Map<String, Skill> acc) {
+            if (!Files.isDirectory(dir)) return;
+            try (Stream<Path> s = Files.list(dir)) {
+                s.filter(Files::isDirectory).forEach(sub -> {
+                    Path sk = sub.resolve(ContextDefaults.DEF_SKILL_FILE);
+                    if (Files.isRegularFile(sk)) {
+                        String[] md = parseFrontmatter(readAll(sk));
+                        String name = md[0].isEmpty() ? sub.getFileName().toString() : md[0];
+                        acc.put(name, new Skill(name, md[1], sk));
+                    }
+                });
+            } catch (IOException ignored) {
+            }
         }
 
         /**
@@ -159,7 +194,7 @@ public final class PromptComposer {
             return v;
         }
 
-        record Skill(String name, String description, Path path) {
+        public record Skill(String name, String description, Path path) {
         }
     }
 }

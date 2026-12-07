@@ -122,6 +122,7 @@ public final class Assemble {
         if (existing.isEmpty()) {
             store.create(sid, workDir.toString(), o.model);
         }
+        dev.harnessj.context.PromptComposer.reloadSkills(sid, workDir);
         return new App(engine, store, bus, approvals, permission, registry, questions, snapshots,
                 dataDir, () -> {
             if (store instanceof AutoCloseable ac) {

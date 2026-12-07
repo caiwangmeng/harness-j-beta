@@ -436,7 +436,7 @@ public final class Main {
                   harness compact [-s sid]  # 手动跑一次摘要压缩（REPL 内 /compact 同义）
                   harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
                 模型配置：harness.json（opencode 全局 JSON 风格：provider/models/model/small_model），
-                        合并链 ~/.config/harness/{config,harness}.json → $HARNESS_CONFIG（排他）→
+                        合并链 ~/.harness/config/{config,harness}.json → $HARNESS_CONFIG（排他）→
                         cwd 向上至 git root 每级 harness.json|harness.jsonc|.harness/|config/ →
                         $HARNESS_CONFIG_CONTENT；字符串支持 {env:VAR}/{file:path}；mcp 段暂不支持。
                         无 harness.json 时：provider=auto 检测到 *_API_KEY 用真实模型，否则内置 mock 演示。""");

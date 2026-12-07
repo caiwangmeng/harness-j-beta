@@ -25,8 +25,12 @@ public final class ReadSkillTool implements BaseTool {
 
     static List<Path> skillFiles(Path workDir) throws IOException {
         List<Path> out = new ArrayList<>();
+        List<Path> roots = new ArrayList<>();
         for (String d : DIRS) {
-            Path dir = workDir.resolve(d);
+            roots.add(workDir.resolve(d));
+        }
+        roots.add(Path.of(System.getProperty("user.home"), ContextDefaults.DEF_GLOBAL_SKILLS_DIR));
+        for (Path dir : roots) {
             if (!Files.isDirectory(dir)) continue;
             try (Stream<Path> s = Files.walk(dir, ToolDefaults.DEF_SKILL_WALK_DEPTH)) {
                 s.filter(p -> p.getFileName().toString().equals(ContextDefaults.DEF_SKILL_FILE)).forEach(out::add);
@@ -41,7 +45,8 @@ public final class ReadSkillTool implements BaseTool {
             for (Path sk : skillFiles(workDir)) {
                 String c = Files.readString(sk, StandardCharsets.UTF_8);
                 String n = frontmatter(c, "name:");
-                names.add(n.isEmpty() ? sk.getParent().getFileName().toString() : n);
+                String name = n.isEmpty() ? sk.getParent().getFileName().toString() : n;
+                if (!names.contains(name)) names.add(name);
             }
         } catch (IOException ignore) {
         }

@@ -16,10 +16,14 @@ public final class CliDefaults {
     public static final String DEF_CONFIG_ENV = "HARNESS_CONFIG";
     /** 内联配置 JSON 环境变量名（最高优先级）。 */
     public static final String DEF_CONFIG_CONTENT_ENV = "HARNESS_CONFIG_CONTENT";
-    /** 全局配置相对 HOME 的路径（XDG）。 */
-    public static final String DEF_GLOBAL_CONFIG = ".config/harness/harness.json";
+    /** 全局配置目录（相对 HOME）。 */
+    public static final String DEF_GLOBAL_CONFIG_DIR = ".harness/config";
+    /** 全局配置相对 HOME 的路径。 */
+    public static final String DEF_GLOBAL_CONFIG = ".harness/config/harness.json";
     /** 全局配置旧名（设计文档 §9 的 config.json，一并兼容）。 */
-    public static final String DEF_GLOBAL_CONFIG_ALT = ".config/harness/config.json";
+    public static final String DEF_GLOBAL_CONFIG_ALT = ".harness/config/config.json";
+    /** 旧 XDG 全局配置路径（迁移前兼容，只读不改）。 */
+    public static final String DEF_GLOBAL_CONFIG_LEGACY = ".config/harness/harness.json";
     /** 项目配置相对工作目录的目录。 */
     public static final String DEF_PROJECT_CONFIG_DIR = "config";
     /** 项目配置可放在数据目录内（与 .harness/mcp.json 同处）。 */

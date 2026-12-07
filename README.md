@@ -68,10 +68,15 @@
 - `compaction` 四键分别接管：溢出预检与流内触发（`auto`）、水位线预留（`reserved`）、
   prune 保护区与开关（`preserve_recent_tokens`/`prune`），并同步给摘要请求的预算。
   手动入口：REPL `/compact` 或 `harness compact -s <sid>`（不受 `auto=false` 影响）。
-- 合并链（存在即读，后者**深覆盖**前者）：`~/.config/harness/config.json` → `~/.config/harness/harness.json`
+- 合并链（存在即读，后者**深覆盖**前者）：`~/.harness/config/config.json` → `~/.harness/config/harness.json`
+  （旧路径 `~/.config/harness/*` 仍兼容兜底，优先级更低）
   → `$HARNESS_CONFIG`（**排他单文件**，不再合并其它层级）→ 自 cwd 向上到 git root 每级的
   `harness.json` / `harness.jsonc` / `.harness/harness.json` / `config/harness.json`
   → `$HARNESS_CONFIG_CONTENT`（内联 JSON，最高优先级）。`-c <file>` 等价于 `$HARNESS_CONFIG`。
+- 全局目录布局：`~/.harness/config/harness.json`（全局模型/权限配置）、`~/.harness/config/AGENTS.md`（全局守则）、
+  `~/.harness/skills/`（全局技能，任何工作目录都会加载）。
+- **会话级技能加载**：新建会话或会话切换工作目录时，重新加载 全局 `~/.harness/skills` +
+  工作目录下 `.harness/skills` / `.claude/skills`（同名项目级覆盖全局），并打印 `[skills]` 加载日志。
 - 占位：字符串里的 `{env:VAR}` / `{file:/path}` 在解析前展开，密钥可只留在环境变量或单独文件里。
 - 优先级：`--model`（支持 `provider/model` 或裸 `model`）> `harness.json` 的 `model` > 环境变量 > 内置默认。
 - `limit.context/output` 直接喂给溢出判定与 `maxOutputTokens`，取代原先写死的模型限额简表（无配置时才按模型名猜）。

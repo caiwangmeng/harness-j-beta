@@ -144,7 +144,7 @@ public final class ModelConfig {
         String small = text(root.path("small_model"));
         if (used.isEmpty() && !inlined && def == null && providers.isEmpty()) {
             System.err.println("[config] 未找到 " + CliDefaults.DEF_CONFIG_FILE
-                    + "（可放 ~/.config/harness/ 或项目 config/ 或设 $" + CliDefaults.DEF_CONFIG_ENV + "）：退回环境变量/mock");
+                    + "（可放 ~/" + CliDefaults.DEF_GLOBAL_CONFIG_DIR + "/ 或项目 config/ 或设 $" + CliDefaults.DEF_CONFIG_ENV + "）：退回环境变量/mock");
         } else if (!used.isEmpty()) {
             System.err.println("[config] 模型配置 " + String.join(" + ", used.stream().map(Path::toString).toList()));
         }
@@ -354,6 +354,8 @@ public final class ModelConfig {
             out.add(Path.of(expandPlaceholders(pointed)));
             return out;
         }
+        out.add(home.resolve(".config/harness/config.json"));          // 迁移前旧路径（兼容兜底）
+        out.add(home.resolve(CliDefaults.DEF_GLOBAL_CONFIG_LEGACY));   // 迁移前旧路径（兼容兜底）
         out.add(home.resolve(CliDefaults.DEF_GLOBAL_CONFIG_ALT));
         out.add(home.resolve(CliDefaults.DEF_GLOBAL_CONFIG));
         List<Path> project = new ArrayList<>();

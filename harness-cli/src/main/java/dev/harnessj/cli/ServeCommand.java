@@ -176,6 +176,7 @@ public final class ServeCommand {
                 .map(Session::id).orElseGet(() -> {
                     String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
                     app.store().create(id, System.getProperty("user.dir"), CliDefaults.DEF_MOCK_MODEL);
+                    dev.harnessj.context.PromptComposer.reloadSkills(id, Path.of(System.getProperty("user.dir")));
                     return id;
                 });
     }
@@ -190,9 +191,11 @@ public final class ServeCommand {
             if ("POST".equals(ex.getRequestMethod())) {
                 JsonNode b = body(ex);
                 String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
-                app.store().create(id, System.getProperty("user.dir"),
+                String wd = System.getProperty("user.dir");
+                app.store().create(id, wd,
                         app.store().listSessions().stream().filter(ServeCommand::isUserSession)
                                 .findFirst().map(Session::model).orElse(CliDefaults.DEF_MOCK_MODEL));
+                dev.harnessj.context.PromptComposer.reloadSkills(id, Path.of(wd));
                 json(ex, 200, "{\"id\":\"" + id + "\"}");
                 return;
             }
@@ -243,6 +246,7 @@ public final class ServeCommand {
                 }
                 app.store().setWorkDir(sid, p.toAbsolutePath().normalize().toString());
                 String now = app.store().session(sid).map(Session::workDir).orElse(resolved);
+                dev.harnessj.context.PromptComposer.reloadSkills(sid, Path.of(now));
                 json(ex, 200, "{\"ok\":true,\"session\":\"" + esc(sid) + "\",\"workdir\":\"" + esc(now) + "\"}");
                 return;
             }
