@@ -43,6 +43,9 @@ import java.util.concurrent.TimeUnit;
  * POST /run {session,prompt,thinking?} 空闲→开跑 started:true；运行中→落库注入 injected:true（引擎下一轮转向）
  * GET  /status?session=      {busy, thinking} —— 页面刷新后恢复按钮状态
  * POST /stop {session}      取消当前 run（状态安全落库）
+ * GET  /api/workdir?session=     当前会话工作目录 {session,workdir,exists}
+ * POST /api/workdir {session,workdir}  指定/切换会话工作目录（可反复；运行中拒绝）
+ * POST /api/rename {session,title}     会话改名（可反复；以用户指定为准）
  * POST /approve {id,decision:once|always|reject,tool?}
  * POST /answer {id,answers:[..]}
  * GET  /event[?session=]    SSE 流（TextDelta/ThinkingDelta/ToolCallStarted/Done、PermissionAsked/RunDone...）
@@ -97,6 +100,19 @@ public final class ServeCommand {
         String n = f.getFileName().toString();
         int i = n.lastIndexOf('.');
         return i < 0 ? "" : n.substring(i + 1);
+    }
+
+    /**
+     * 归一化用户输入的工作目录：去空白、展开开头的 {@code ~}；空输入返回 null（视为非法）。
+     */
+    private static String resolveWorkDirInput(String raw) {
+        if (raw == null) return null;
+        String s = raw.strip();
+        if (s.isEmpty()) return null;
+        if (s.equals("~") || s.startsWith("~/") || s.startsWith("~" + java.io.File.separator)) {
+            s = System.getProperty("user.home") + s.substring(1);
+        }
+        return s;
     }
 
     private static String eventJson(Object e) {
@@ -187,6 +203,7 @@ public final class ServeCommand {
                 if (!first) sb.append(',');
                 first = false;
                 sb.append("{\"id\":\"").append(s.id()).append("\",\"title\":\"").append(esc(s.title()))
+                        .append("\",\"workdir\":\"").append(esc(s.workDir()))
                         .append("\",").append(usageJson(s))
                         .append(",\"updated\":\"").append(s.updatedAt()).append("\"}");
             }
@@ -196,7 +213,61 @@ public final class ServeCommand {
         server.createContext("/api/stats", ex -> {
             String sid = query(ex, "session");
             Session s = sid == null ? null : app.store().session(sid).orElse(null);
-            json(ex, 200, "{\"session\":\"" + esc(sid) + "\"," + usageJson(s) + "}");
+            json(ex, 200, "{\"session\":\"" + esc(sid) + "\",\"workdir\":\""
+                    + (s == null ? "" : esc(s.workDir())) + "\"," + usageJson(s) + "}");
+        });
+
+        // 工作目录：页面显示当前会话工作目录，并支持用户反复指定（对后续运行生效，运行中拒绝改）。
+        server.createContext("/api/workdir", ex -> {
+            if ("POST".equals(ex.getRequestMethod())) {
+                JsonNode b = body(ex);
+                String sid = b.path("session").asText("");
+                String wd = b.path("workdir").asText("");
+                if (sid.isBlank() || app.store().session(sid).isEmpty()) {
+                    json(ex, 404, "{\"ok\":false,\"error\":\"会话不存在\"}");
+                    return;
+                }
+                if (Boolean.TRUE.equals(busy.get(sid))) {
+                    json(ex, 409, "{\"ok\":false,\"error\":\"会话正在运行，请先停止再切换工作目录\"}");
+                    return;
+                }
+                String resolved = resolveWorkDirInput(wd);
+                if (resolved == null) {
+                    json(ex, 400, "{\"ok\":false,\"error\":\"工作目录不能为空\"}");
+                    return;
+                }
+                Path p = Path.of(resolved);
+                if (!Files.isDirectory(p)) {
+                    json(ex, 400, "{\"ok\":false,\"error\":\"目录不存在或不是目录：" + esc(resolved) + "\"}");
+                    return;
+                }
+                app.store().setWorkDir(sid, p.toAbsolutePath().normalize().toString());
+                String now = app.store().session(sid).map(Session::workDir).orElse(resolved);
+                json(ex, 200, "{\"ok\":true,\"session\":\"" + esc(sid) + "\",\"workdir\":\"" + esc(now) + "\"}");
+                return;
+            }
+            String sid = query(ex, "session");
+            String wd = sid == null ? "" : app.store().session(sid).map(Session::workDir).orElse("");
+            json(ex, 200, "{\"session\":\"" + esc(sid) + "\",\"workdir\":\"" + esc(wd)
+                    + "\",\"exists\":" + (!wd.isBlank() && Files.isDirectory(Path.of(wd))) + "}");
+        });
+
+        // 会话改名：用户可反复修改，改名后以用户指定为准（首句自动命名只在默认名时生效，见引擎侧）。
+        server.createContext("/api/rename", ex -> {
+            JsonNode b = body(ex);
+            String sid = b.path("session").asText("");
+            String title = b.path("title").asText("").strip();
+            if (sid.isBlank() || app.store().session(sid).isEmpty()) {
+                json(ex, 404, "{\"ok\":false,\"error\":\"会话不存在\"}");
+                return;
+            }
+            if (title.isEmpty()) {
+                json(ex, 400, "{\"ok\":false,\"error\":\"名称不能为空\"}");
+                return;
+            }
+            if (title.length() > 120) title = title.substring(0, 120);
+            app.store().setTitle(sid, title);
+            json(ex, 200, "{\"ok\":true,\"session\":\"" + esc(sid) + "\",\"title\":\"" + esc(title) + "\"}");
         });
 
         server.createContext("/api/delete", ex -> {

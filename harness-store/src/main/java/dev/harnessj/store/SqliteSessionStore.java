@@ -398,9 +398,24 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
 
     @Override
     public synchronized void setTitle(String sessionId, String title) {
-        try (PreparedStatement ps = db.prepareStatement("UPDATE session SET title=? WHERE id=?")) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE session SET title=?,updated=? WHERE id=?")) {
             ps.setString(1, title);
-            ps.setString(2, sessionId);
+            ps.setLong(2, System.currentTimeMillis());
+            ps.setString(3, sessionId);
+            ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void setWorkDir(String sessionId, String workDir) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE session SET workdir=?,updated=? WHERE id=?")) {
+            ps.setString(1, workDir);
+            ps.setLong(2, System.currentTimeMillis());
+            ps.setString(3, sessionId);
             ps.executeUpdate();
         } catch (Exception e) {
             throw new RuntimeException(e);

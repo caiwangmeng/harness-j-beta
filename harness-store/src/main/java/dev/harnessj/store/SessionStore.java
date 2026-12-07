@@ -93,6 +93,11 @@ public interface SessionStore {
     void setTitle(String sessionId, String title);
 
     /**
+     * 改会话工作目录（用户可反复指定，对后续运行生效）。
+     */
+    void setWorkDir(String sessionId, String workDir);
+
+    /**
      * always 审批持久化（重启仍有效）。[OC permission/saved.ts]
      */
     void saveGrant(String tool, String pattern);

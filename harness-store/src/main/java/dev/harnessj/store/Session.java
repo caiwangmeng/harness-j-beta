@@ -52,4 +52,9 @@ public record Session(String id, String workDir, String model, String title,
         return new Session(id, workDir, model, t, turns, totalCost, inputTokens, cacheRead, cacheWrite,
                 outputTokens, createdAt, Instant.now());
     }
+
+    public Session withWorkDir(String w) {
+        return new Session(id, w, model, title, turns, totalCost, inputTokens, cacheRead, cacheWrite,
+                outputTokens, createdAt, Instant.now());
+    }
 }

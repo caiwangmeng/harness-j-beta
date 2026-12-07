@@ -211,6 +211,12 @@ public final class InMemorySessionStore implements SessionStore {
     }
 
     @Override
+    public void setWorkDir(String sessionId, String workDir) {
+        Session s = sessions.get(sessionId);
+        if (s != null) sessions.put(sessionId, s.withWorkDir(workDir));
+    }
+
+    @Override
     public void saveGrant(String tool, String pattern) {
         grants.add(new String[]{tool, pattern});
     }

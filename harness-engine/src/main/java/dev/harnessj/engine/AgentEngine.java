@@ -4,6 +4,7 @@ import dev.harnessj.agent.Agent;
 import dev.harnessj.agent.AgentRunner;
 import dev.harnessj.common.EngineDefaults;
 import dev.harnessj.common.PermissionDefaults;
+import dev.harnessj.common.StoreDefaults;
 import dev.harnessj.common.prompts.EnginePrompts;
 import dev.harnessj.context.*;
 import dev.harnessj.ctx.Ctx;
@@ -153,15 +154,17 @@ public final class AgentEngine implements AgentRunner {
      *                         页面按钮走这条，避免改动共享装配。
      */
     public RunResult run(Ctx ctx, String sessionId, String userText, Boolean thinkingOverride) {
-        if (userText != null) {
+        if (userText != null && !userText.isBlank()) {
             store.appendMessage(sessionId, Message.user(Ids.next(), userText));
+            autoTitleFromFirstMessage(sessionId, userText);
         }
-        bus.publish(new Events.RunStarted(sessionId, config.workDir().toString(), userText));
+        Path wd = workDirOf(sessionId);
+        bus.publish(new Events.RunStarted(sessionId, wd.toString(), userText));
         Ctx runCtx = Span.start(ctx, "Agent.Run");
         Span root = runCtx.get(Ctx.SPAN_KEY, Span.class);
         if (root != null) {
             root.attribute("session", sessionId);
-            root.attribute("workdir", config.workDir().toString());
+            root.attribute("workdir", wd.toString());
             if (thinkingOverride != null) root.attribute("thinking", String.valueOf(thinkingOverride));
         }
         try {
@@ -169,6 +172,35 @@ public final class AgentEngine implements AgentRunner {
         } finally {
             if (root != null) root.end();
         }
+    }
+
+    /**
+     * 会话工作目录：优先取会话落库的 workDir（用户可在页面反复指定），缺省回落装配值。
+     */
+    private Path workDirOf(String sessionId) {
+        return store.session(sessionId)
+                .map(Session::workDir)
+                .filter(w -> w != null && !w.isBlank())
+                .map(Path::of)
+                .orElseGet(config::workDir);
+    }
+
+    /**
+     * 第一句会话建立后，用首条用户消息给会话命名（仅当仍是默认名，用户改名后不再覆盖）。
+     */
+    private void autoTitleFromFirstMessage(String sessionId, String userText) {
+        store.session(sessionId).ifPresent(s -> {
+            if (!StoreDefaults.DEF_SESSION_TITLE.equals(s.title())) return;
+            String derived = derivedTitle(userText);
+            if (!derived.isEmpty()) store.setTitle(sessionId, derived);
+        });
+    }
+
+    static String derivedTitle(String text) {
+        if (text == null) return "";
+        String oneLine = text.strip().replaceAll("\\s+", " ");
+        if (oneLine.length() > 40) oneLine = oneLine.substring(0, 40).stripTrailing() + "…";
+        return oneLine;
     }
 
     @Override
@@ -398,7 +430,7 @@ public final class AgentEngine implements AgentRunner {
     }
 
     private void executeToolCalls(Ctx ctx, String sessionId, List<Call> calls, ReminderInjector reminders, RunState rs) {
-        Path workDir = config.workDir();
+        Path workDir = workDirOf(sessionId);
         List<Message> history = buildHistory(sessionId);
         boolean allReadOnly = calls.stream().allMatch(c -> registry.readOnly(c.name));
         ToolOutput[] results = new ToolOutput[calls.size()];
@@ -531,7 +563,7 @@ public final class AgentEngine implements AgentRunner {
     private List<Message> buildHistory(String sessionId) {
         List<Message> msgs = new ArrayList<>();
         // system 按静态段分多条：Provider 据此在段尾打 cache_control（拼接结果与单条一致）。
-        for (String seg : composer.segments(config.workDir(), config.planMode())) {
+        for (String seg : composer.segments(workDirOf(sessionId), config.planMode())) {
             msgs.add(Message.system(Ids.next(), seg));
         }
         msgs.addAll(store.workingMemory(sessionId));
@@ -621,7 +653,7 @@ public final class AgentEngine implements AgentRunner {
                 }
             } else if (t instanceof Task.Subtask st) {
                 Agent sub = Agent.subagent(config.model());
-                String report = runSubagent(ctx, sub, st.prompt(), config.workDir(), sessionId);
+                String report = runSubagent(ctx, sub, st.prompt(), workDirOf(sessionId), sessionId);
                 store.appendMessage(sessionId, Message.user(Ids.next(),
                         String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report)));
             }
