@@ -77,6 +77,31 @@ public final class RuleSet {
         return this;
     }
 
+    /**
+     * 应用 harness.json 的 {@code permission} 节：{@code [tool, pattern, allow|ask|deny]} 有序条目，
+     * 同 tool+pattern 的旧规则先摘除再追加（即配置层覆盖内置默认，后者赢）。[详细设计 §6.1/§9]
+     *
+     * @return 实际生效的条目数（非法 action 会被跳过）
+     */
+    public int applyPermission(List<String[]> entries) {
+        if (entries == null) return 0;
+        int applied = 0;
+        for (String[] e : entries) {
+            if (e == null || e.length < 3 || e[0] == null || e[1] == null) continue;
+            Rule.Action act;
+            try {
+                act = Rule.Action.valueOf(e[2].strip().toUpperCase());
+            } catch (IllegalArgumentException bad) {
+                System.err.println("[permission] 忽略非法 action：" + e[0] + "/" + e[1] + "=" + e[2] + "（应为 allow|ask|deny）");
+                continue;
+            }
+            rules.removeIf(r -> r.tool().equalsIgnoreCase(e[0]) && r.pattern().equals(e[1]));
+            rules.add(new Rule(e[0], e[1], act));
+            applied++;
+        }
+        return applied;
+    }
+
     public List<Rule> rules() {
         return List.copyOf(rules);
     }

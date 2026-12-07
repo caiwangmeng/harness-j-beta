@@ -24,6 +24,9 @@ import dev.harnessj.tool.builtin.*;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 /**
  * 纯手工装配（详细设计 §0 装配序列的完整版）：Provider(harness.json)→Retrying→CostTracker→
@@ -31,8 +34,8 @@ import java.nio.file.Path;
  */
 public final class Assemble {
 
-    private static java.util.Map<String, String> fileVars;
-    private static java.util.Map<String, String> jsonVars;
+    private static Map<String, String> fileVars;
+    private static Map<String, String> jsonVars;
 
     private Assemble() {
     }
@@ -85,8 +88,10 @@ public final class Assemble {
         registry.register(taskTool);
         // MCP 暂未接入：harness.json 的 mcp 段与 .harness/mcp.json 均被忽略（后续里程碑再开）。
 
-        // 权限：默认集 + 载入持久化 always 授权。
+        // 权限：内置默认集/yolo + harness.json permission 节（后者赢）+ 持久化 always 授权。
         RuleSet rules = o.yolo ? RuleSet.yolo() : RuleSet.defaults();
+        int cfgRules = rules.applyPermission(permissionEntries(r.permission));
+        if (cfgRules > 0) System.err.println("[permission] harness.json 覆盖 " + cfgRules + " 条规则");
         DefaultPermissionEngine permission = new DefaultPermissionEngine(rules, store.loadGrants(), store::saveGrant);
         ApprovalManager approvals = new ApprovalManager(bus);
         approvals.bindGrant(permission);
@@ -98,12 +103,13 @@ public final class Assemble {
 
         ModelLimit limit = r.limit != null ? r.limit : ModelLimits.of(o.model);
         EngineConfig cfg = new EngineConfig(o.model, limit, workDir,
-                o.thinking, o.plan, o.turns, CliDefaults.DEF_RUN_TIMEOUT_MS, false);
-        // 摘要/压缩走 small_model（若配置了），省大模型 token。[OC small_model]
+                o.thinking, o.plan, o.turns, CliDefaults.DEF_RUN_TIMEOUT_MS, false, r.compaction);
+        // 摘要/压缩走 small_model（若配置了），预留量随 compaction.reserved 走。[OC small_model]
         String compModel = o.smallModel != null ? o.smallModel : o.model;
         ModelLimit compLimit = o.smallLimit != null ? o.smallLimit : limit;
         dev.harnessj.context.SummaryCompactor.CompactionService compaction =
-                new dev.harnessj.context.SummaryCompactor.Llm(llm, store, compLimit, compModel);
+                new dev.harnessj.context.SummaryCompactor.Llm(llm, store, compLimit, compModel,
+                        r.compaction.reserved(compLimit));
 
         AgentEngine engine = new AgentEngine(llm, registry, store, permission, approvals, bus, cfg,
                 snapshots, compaction);
@@ -142,7 +148,13 @@ public final class Assemble {
             if (b != null) {
                 if (CliDefaults.PROTOCOL_MOCK.equals(b.protocol())) {
                     o.model = b.modelId();
-                    return mock(o);
+                    if (o.scriptedClient == null) o.scriptedClient = demoScript();
+                    // mock 也吃 permission/compaction/limit 三节（离线演示同样可验证配置）
+                    System.err.println("[config] model=" + b.ref() + " protocol=mock permission+="
+                            + b.permission().size());
+                    return new Resolved(CliDefaults.PROTOCOL_MOCK, "n/a", "n/a", b.modelId(),
+                            b.limit().context() > 0 ? b.limit() : null,
+                            toCompaction(b.compaction()), b.permission());
                 }
                 String base = first(b.baseUrl(), env("HARNESS_BASE_URL"));
                 String key = first(b.apiKey(), envKey(b.protocol()));
@@ -158,10 +170,15 @@ public final class Assemble {
                     o.smallModel = s.modelId();
                     o.smallLimit = s.limit().context() > 0 ? s.limit() : ModelLimits.of(s.modelId());
                 }
+                EngineConfig.Compaction cmp = toCompaction(b.compaction());
                 System.err.println("[config] model=" + b.ref() + " protocol=" + b.protocol()
                         + " ctx=" + lim.context() + " out=" + lim.output()
-                        + (o.smallModel != null ? " small=" + o.smallModel : ""));
-                return new Resolved(b.protocol(), base, key, b.modelId(), lim);
+                        + (o.smallModel != null ? " small=" + o.smallModel : "")
+                        + " compaction(auto=" + cmp.auto() + ",reserved=" + cmp.reserved(lim)
+                        + ",prune=" + cmp.prune() + ") permission+=" + b.permission().size());
+                if (!cmp.auto())
+                    System.err.println("[config] compaction.auto=false：溢出不自动压缩，必要时用 /compact 手动触发");
+                return new Resolved(b.protocol(), base, key, b.modelId(), lim, cmp, b.permission());
             }
         }
         return legacy(o);
@@ -177,11 +194,23 @@ public final class Assemble {
         return b != null ? b : (p != null ? mc.inProvider(p, null) : null);
     }
 
-    /** mock：无网络 demo。 */
+    /** compaction 节 → 引擎配置（未声明的字段取内置默认）。 */
+    private static EngineConfig.Compaction toCompaction(ModelConfig.CompactionCfg c) {
+        if (c == null) return EngineConfig.Compaction.defaults();
+        return new EngineConfig.Compaction(c.auto() == null || c.auto(),
+                c.reserved() == null ? 0 : c.reserved(),
+                c.preserveRecentTokens() == null ? dev.harnessj.common.ContextDefaults.DEF_PRUNE_PROTECT_TOKENS
+                        : c.preserveRecentTokens(),
+                c.prune() == null || c.prune());
+    }
+
+    /** mock：无网络 demo（顶层 permission/compaction 节仍然生效）。 */
     private static Resolved mock(Options o) {
         if (o.scriptedClient == null) o.scriptedClient = demoScript();
         if (env("HARNESS_MODEL") != null) o.model = env("HARNESS_MODEL");
-        return new Resolved(CliDefaults.PROTOCOL_MOCK, "n/a", "n/a", o.model, null);
+        ModelConfig mc = ModelConfig.get();
+        return new Resolved(CliDefaults.PROTOCOL_MOCK, "n/a", "n/a", o.model, null,
+                toCompaction(mc.compaction()), mc.permission());
     }
 
     /**
@@ -214,7 +243,8 @@ public final class Assemble {
         if (key == null)
             throw new IllegalStateException("provider=" + p + " 但无 API key（" + CliDefaults.DEF_CONFIG_FILE
                     + " 或 HARNESS_API_KEY/OPENAI_API_KEY/ZHIPU_API_KEY/ANTHROPIC_API_KEY）");
-        return new Resolved(p, base, key, o.model, null);
+        return new Resolved(p, base, key, o.model, null,
+                toCompaction(ModelConfig.get().compaction()), ModelConfig.get().permission());
     }
 
     private static String envKey(String protocol) {
@@ -223,21 +253,36 @@ public final class Assemble {
                 : first(env("HARNESS_API_KEY"), env("OPENAI_API_KEY"), env("ZHIPU_API_KEY"), env("DEEPSEEK_API_KEY"));
     }
 
-    /** 一次模型解析结果（协议 + 端点 + 密钥 + 真实模型名 + 限额，限额为 null 时按名字兜底）。 */
+    /**
+     * 一次模型解析结果：协议 + 端点 + 密钥 + 真实模型名 + 限额 + 压缩策略 + 权限覆盖。
+     * 限额为 null 时按名字兜底；无 harness.json 时压缩/权限走内置默认。
+     */
     private static final class Resolved {
         final String protocol;
         final String baseUrl;
         final String apiKey;
         final String model;
         final ModelLimit limit;
+        final EngineConfig.Compaction compaction;
+        final List<ModelConfig.PermissionRule> permission;
 
-        Resolved(String protocol, String baseUrl, String apiKey, String model, ModelLimit limit) {
+        Resolved(String protocol, String baseUrl, String apiKey, String model, ModelLimit limit,
+                 EngineConfig.Compaction compaction, List<ModelConfig.PermissionRule> permission) {
             this.protocol = protocol;
             this.baseUrl = baseUrl;
             this.apiKey = apiKey;
             this.model = model;
             this.limit = limit;
+            this.compaction = compaction != null ? compaction : EngineConfig.Compaction.defaults();
+            this.permission = permission != null ? permission : List.of();
         }
+    }
+
+    /** permission 节转 RuleSet.applyPermission 需要的三元组。 */
+    private static List<String[]> permissionEntries(List<ModelConfig.PermissionRule> rules) {
+        List<String[]> out = new ArrayList<>(rules.size());
+        for (ModelConfig.PermissionRule r : rules) out.add(new String[]{r.tool(), r.pattern(), r.action()});
+        return out;
     }
 
     /**
@@ -256,7 +301,7 @@ public final class Assemble {
                                 new dev.harnessj.schema.Message.Usage(140, 15, 0, 0, 0)));
     }
 
-    private static synchronized java.util.Map<String, String> fileVars() {
+    private static synchronized Map<String, String> fileVars() {
         if (fileVars == null) fileVars = loadConf();
         return fileVars;
     }
@@ -266,8 +311,8 @@ public final class Assemble {
      * $HARNESS_CONF → ./config/harness.conf → ../config/harness.conf。模型项见 {@link ModelConfig}。
      */
     private static java.util.Map<String, String> loadConf() {
-        java.util.Map<String, String> m = new java.util.HashMap<>();
-        java.util.List<Path> cands = new java.util.ArrayList<>();
+        Map<String, String> m = new java.util.HashMap<>();
+        List<Path> cands = new java.util.ArrayList<>();
         String c = System.getenv("HARNESS_CONF");
         Path dir = Path.of(System.getProperty("user.dir"));
         if (c != null && !c.isBlank()) cands.add(Path.of(c));
@@ -308,9 +353,9 @@ public final class Assemble {
     }
 
     /** harness.json 的默认模型绑定翻译成 HARNESS_* 语义，供 ASR 等沿用旧读取方式。 */
-    private static synchronized java.util.Map<String, String> jsonVars() {
+    private static synchronized Map<String, String> jsonVars() {
         if (jsonVars == null) {
-            java.util.Map<String, String> m = new java.util.HashMap<>();
+            Map<String, String> m = new java.util.HashMap<>();
             ModelConfig.Binding b = ModelConfig.get().def();
             if (b != null) {
                 if (b.baseUrl() != null) m.put("HARNESS_BASE_URL", b.baseUrl());

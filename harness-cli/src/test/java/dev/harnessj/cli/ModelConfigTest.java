@@ -80,6 +80,54 @@ class ModelConfigTest {
         assertEquals("bailian/flash", mc.small().ref());            // 全局 small_model 未被覆盖仍生效
     }
 
+    @Test
+    void permission与compaction节按层级合并(@TempDir Path dir) throws Exception {
+        Path f = dir.resolve("harness.json");
+        Files.writeString(f, """
+                {
+                  "provider": {
+                    "p": {
+                      "npm": "@ai-sdk/anthropic",
+                      "options": { "baseURL": "https://x/v1", "apiKey": "k" },
+                      "permission": { "bash": { "sudo *": "ask" }, "write": "deny" },
+                      "compaction": { "auto": true, "reserved": 20000, "prune": true },
+                      "models": {
+                        "big": { "limit": { "context": 1000, "output": 100 } },
+                        "strict": { "limit": { "context": 1000, "output": 100 },
+                          "permission": { "bash": { "*": "deny" } },
+                          "compaction": { "auto": false, "preserve_recent_tokens": 1000 } }
+                      }
+                    }
+                  },
+                  "permission": [ { "read": { "*.env": "ask" } }, { "task": "allow" } ],
+                  "compaction": { "reserved": 5000, "preserve_recent_tokens": 40000 }
+                }
+                """);
+        ModelConfig mc = ModelConfig.load(List.of(f));
+        ModelConfig.Binding big = mc.resolve("p/big");
+        ModelConfig.Binding strict = mc.resolve("p/strict");
+
+        // 顶层数组 + provider 层都展开，且顺序为 顶层 < provider < model
+        List<String> flat = big.permission().stream().map(r -> r.tool() + "|" + r.pattern() + "|" + r.action()).toList();
+        assertTrue(flat.contains("read|*.env|ask"), "顶层数组条目应在: " + flat);
+        assertTrue(flat.contains("task|*|allow"));
+        assertTrue(flat.contains("edit|*|deny"), "write 别名应归一到 edit: " + flat);
+        assertTrue(flat.contains("bash|sudo *|ask"));
+        assertEquals(flat.size() + 1, strict.permission().size());
+        ModelConfig.PermissionRule last = strict.permission().get(strict.permission().size() - 1);
+        assertEquals("bash", last.tool());    // model 层排在最后＝优先级最高
+        assertEquals("*", last.pattern());
+        assertEquals("deny", last.action());
+
+        // compaction：model 覆盖 provider 覆盖顶层；未声明字段沿用上层
+        assertEquals(20000, big.compaction().reserved());
+        assertEquals(40000, big.compaction().preserveRecentTokens());
+        assertEquals(Boolean.TRUE, big.compaction().auto());
+        assertEquals(Boolean.FALSE, strict.compaction().auto());
+        assertEquals(1000, strict.compaction().preserveRecentTokens());
+        assertEquals(Boolean.TRUE, strict.compaction().prune());
+    }
+
     private static Path openai(Path dir) throws Exception {
         Path f = dir.getParent().resolve("openai.json");
         Files.writeString(f, """

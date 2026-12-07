@@ -19,8 +19,16 @@ public final class Overflow {
      * usable = limit>0 ? context - reserved : ...; reserved 默认 min(20k, maxOutput)。
      */
     public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens) {
+        return isOverflow(usage, limit, maxOutputTokens, 0);
+    }
+
+    /**
+     * @param reservedTokens 配置显式预留（compaction.reserved）；&lt;=0 时回退 min(默认上限, maxOutputTokens)
+     */
+    public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens, int reservedTokens) {
         // 预留输出token大小。这里有个隐性含义：这个一般也是给模型提取摘要用的，所以不用太大，除非输出大文本场景。
-        int reserved = Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOutputTokens);
+        int reserved = reservedTokens > 0 ? reservedTokens
+                : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOutputTokens);
 
         // 溢出阈值 = 上下文长度 - 预留输出token
         int usable = limit != null && limit.context() > 0

@@ -52,6 +52,10 @@ public final class Main {
                     deleteSession(parse(slice(args)));
                     return;
                 }
+                case "compact" -> {
+                    compact(parse(slice(args)));
+                    return;
+                }
                 default -> {
                 }
             }
@@ -136,7 +140,7 @@ public final class Main {
 
     private static void repl(Assemble.App app, Opts o) throws Exception {
         System.out.println("harness-j REPL — 多轮持久会话；运行中直接输入即注入(下一轮转向)；"
-                + "/stop 中断 | /approve|/reject <id> | /answer <id> <ans> | /sessions | /exit");
+                + "/stop 中断 | /approve|/reject <id> | /answer <id> <ans> | /sessions | /compact | /exit");
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String sid = sessionId(app, o);
         RunLog.adoptSession(sid); // CLI 单会话：把启动文件并入 harness-<sid>.log
@@ -172,6 +176,14 @@ public final class Main {
             }
             if (line.equals("/sessions")) {
                 printSessions(app.store());
+                continue;
+            }
+            if (line.equals("/compact")) {
+                if (running.get()) {
+                    System.out.println("(引擎运行中，先 /stop 再压缩)");
+                    continue;
+                }
+                compactNow(app, sid);
                 continue;
             }
             if (handleCommand(app, line)) continue;
@@ -348,6 +360,27 @@ public final class Main {
     }
 
     /**
+     * harness compact [-s session] —— 立即跑一次 LLM 语义摘要压缩（compaction.auto=false 时的手动入口）。
+     */
+    private static void compact(Opts o) {
+        Assemble.App app = Assemble.build(o.toAssemble());
+        try {
+            compactNow(app, sessionId(app, o));
+        } finally {
+            app.onClose().run();
+        }
+    }
+
+    private static void compactNow(Assemble.App app, String sid) {
+        try {
+            app.engine().compactNow(dev.harnessj.ctx.Ctx.background(), sid);
+            System.out.println("已压缩会话 " + sid + "（摘要落库，投影自此只带 summary + tail）");
+        } catch (Exception e) {
+            System.err.println("压缩失败: " + e.getMessage());
+        }
+    }
+
+    /**
      * harness delete -s <session> —— 删会话（消息/事件/任务/待办一并清除，不可恢复）。
      */
     private static void deleteSession(Opts o) {
@@ -400,6 +433,7 @@ public final class Main {
                   harness bench              # 基准跑分（离线用确定性脚本，带 key 走真模型）
                   harness revert -s <sid>    # git 影子快照撤销最后一轮
                   harness sessions
+                  harness compact [-s sid]  # 手动跑一次摘要压缩（REPL 内 /compact 同义）
                   harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
                 模型配置：harness.json（opencode 全局 JSON 风格：provider/models/model/small_model），
                         合并链 ~/.config/harness/{config,harness}.json → $HARNESS_CONFIG（排他）→

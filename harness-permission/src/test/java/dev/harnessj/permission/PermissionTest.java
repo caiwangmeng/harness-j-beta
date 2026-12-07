@@ -2,6 +2,8 @@ package dev.harnessj.permission;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class PermissionTest {
@@ -40,5 +42,20 @@ class PermissionTest {
         var eng = new DefaultPermissionEngine(rs);
         Rule.Decision d = eng.decideCommand("echo hi && rm -rf /");
         assertEquals(Rule.Action.DENY, d.action());
+    }
+
+    /** harness.json 的 permission 节：覆盖内置默认、同 tool+pattern 只留最后一条、非法 action 丢弃。 */
+    @Test
+    void applyPermissionOverridesDefaults() {
+        RuleSet rs = RuleSet.defaults();                       // 内置：read/*.env → ASK
+        int n = rs.applyPermission(List.of(
+                new String[]{"read", "*.env", "allow"},       // 覆盖同一条
+                new String[]{"bash", "git push*", "deny"},    // 新增
+                new String[]{"edit", "*", "sometimes"}));     // 非法 action → 忽略
+        assertEquals(2, n);
+        assertEquals(Rule.Action.ALLOW, rs.evaluate("read", "/x/.env").action());
+        assertEquals(Rule.Action.DENY, rs.evaluate("bash", "git push origin main").action());
+        assertEquals(Rule.Action.ASK, rs.evaluate("bash", "sudo rm x").action()); // 内置规则仍在
+        assertEquals(1, rs.rules().stream().filter(r -> r.tool().equals("read") && r.pattern().equals("*.env")).count());
     }
 }

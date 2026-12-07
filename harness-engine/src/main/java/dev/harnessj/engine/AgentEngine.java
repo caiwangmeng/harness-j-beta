@@ -176,8 +176,9 @@ public final class AgentEngine implements AgentRunner {
         // 全新上下文、物理隔离；只读工具沙箱 + 受限轮数 + 关闭慢思考。[JC F-09]
         String sid = EngineDefaults.DEF_SUB_SESSION_PREFIX + Ids.next();
         store.create(sid, workDir.toString(), sub.model() != null ? sub.model() : config.model());
-        EngineConfig subCfg = new EngineConfig(sub.model() != null ? sub.model() : config.model(), config.limit(), workDir,
-                sub.enableThinking(), sub.planMode(), sub.maxTurns(), config.approvalTimeoutMs(), false);
+        EngineConfig subCfg = new EngineConfig(sub.model() != null ? sub.model() : config.model(), config.limit(),
+                workDir, sub.enableThinking(), sub.planMode(), sub.maxTurns(), config.approvalTimeoutMs(), false,
+                config.compaction());   // 压缩策略继承父会话
         AgentEngine subEngine = new AgentEngine(llm, subRegistry(), store, derivePermission(),
                 approvals, bus, subCfg);
         subEngine.run(ctx, sid, taskPrompt);
@@ -231,9 +232,18 @@ public final class AgentEngine implements AgentRunner {
 
                 // 溢出预检（发送前）。[OC prompt.ts:1161]
                 if (lastAssistant != null && Overflow.isOverflow(lastAssistant.usage(), config.limit(),
-                        config.limit().maxOutputTokens())) {
-                    enqueueCompaction(sessionId, true, false);
-                    continue;
+                        config.limit().maxOutputTokens(), config.compaction().reservedTokens())) {
+                    if (!config.compaction().auto()) {
+                        // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
+                        if (!rs.autoOffWarned) {
+                            rs.autoOffWarned = true;
+                            bus.publish(new Events.ErrorOccurred(sessionId, "compaction",
+                                    "上下文已溢出但 compaction.auto=false：可用 /compact 手动压缩"));
+                        }
+                    } else {
+                        enqueueCompaction(sessionId, true, false);
+                        continue;
+                    }
                 }
 
                 // 走到这里才是一次真实 LLM 轮次（任务/退出/溢出分支已 continue，不计数）。
@@ -280,9 +290,9 @@ public final class AgentEngine implements AgentRunner {
             bus.publish(new Events.ErrorOccurred(sessionId, "loop", String.valueOf(e)));
         }
         // 循环退出后 prune（机械剪枝轨，免费常态化）。[OC prompt.ts:1337]
-        if (compactionService != null) {
+        if (compactionService != null && config.compaction().prune()) {
             try {
-                SummaryCompactor.prune(store, sessionId);
+                SummaryCompactor.prune(store, sessionId, config.compaction().preserveRecentTokens());
             } catch (Exception ignore) {
             }
         }
@@ -360,8 +370,8 @@ public final class AgentEngine implements AgentRunner {
                 case LlmEvent.StepFinish sf -> usageRef.set(sf.usage());
                 case LlmEvent.Finish f -> {
                     if (f.usage() != null) usageRef.set(f.usage());
-                    boolean over = Overflow.isOverflow(f.usage(), config.limit(), config.limit().maxOutputTokens());
-                    needsCompaction.set(over);
+                    needsCompaction.set(config.compaction().auto() && Overflow.isOverflow(f.usage(),
+                            config.limit(), config.limit().maxOutputTokens(), config.compaction().reservedTokens()));
                 }
                 default -> { /* TextStart/End 等：缓冲即可 */ }
             }
@@ -587,6 +597,16 @@ public final class AgentEngine implements AgentRunner {
         return null;
     }
 
+    /**
+     * 手动压缩（CLI {@code /compact} / {@code harness compact}）：插入一条非 auto 的压缩任务并就地执行摘要轨。
+     * 与 auto=false 解耦——配置关掉自动压缩时，手动入口仍可用。
+     */
+    public void compactNow(Ctx ctx, String sessionId) throws Exception {
+        enqueueCompaction(sessionId, false, false);
+        List<Task> tasks = store.peekTasks(sessionId);
+        if (!tasks.isEmpty()) handleTasks(ctx, sessionId, tasks);
+    }
+
     private void enqueueCompaction(String sessionId, boolean auto, boolean overflow) {
         store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow));
     }
@@ -635,6 +655,7 @@ public final class AgentEngine implements AgentRunner {
     private static final class RunState {
         final Map<String, Integer> doom = new ConcurrentHashMap<>();
         volatile boolean blocked;
+        volatile boolean autoOffWarned;   // compaction.auto=false 的溢出提示只发一次
     }
 
     private record Call(String callId, String name, String args) {

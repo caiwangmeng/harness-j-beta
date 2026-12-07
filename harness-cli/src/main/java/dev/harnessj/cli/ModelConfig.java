@@ -49,9 +49,18 @@ public final class ModelConfig {
         cached = null;
     }
 
-    /** 解析出的可装配信息：一条 provider+model 的完整绑定。 */
+    /** permission 节展开后的一条规则（顺序即优先级，后者赢，同 RuleSet findLast）。 */
+    public record PermissionRule(String tool, String pattern, String action) {
+    }
+
+    /** compaction 节合并结果；字段为 null 表示该层未声明，由装配层取默认值。 */
+    public record CompactionCfg(Boolean auto, Integer reserved, Integer preserveRecentTokens, Boolean prune) {
+    }
+
+    /** 解析出的可装配信息：一条 provider+model 的完整绑定（含该模型的 permission/compaction 生效值）。 */
     public record Binding(String providerId, String modelId, String protocol, String baseUrl,
-                          String apiKey, ModelLimit limit, String title) {
+                          String apiKey, ModelLimit limit, String title,
+                          List<PermissionRule> permission, CompactionCfg compaction) {
 
         /** 展示/引用形式 {@code provider/model}。 */
         public String ref() {
@@ -64,12 +73,25 @@ public final class ModelConfig {
     }
 
     private final Map<String, JsonNode> providers = new LinkedHashMap<>();
+    private final JsonNode root;
     private final String defaultRef;
     private final String smallRef;
-    private ModelConfig(Map<String, JsonNode> providers, String defaultRef, String smallRef) {
+
+    private ModelConfig(Map<String, JsonNode> providers, JsonNode root, String defaultRef, String smallRef) {
         this.providers.putAll(providers);
+        this.root = root;
         this.defaultRef = defaultRef;
         this.smallRef = smallRef;
+    }
+
+    /** 顶层 {@code permission} 节（无绑定时的全局视角）。 */
+    public List<PermissionRule> permission() {
+        return permissionRules(root.path("permission"));
+    }
+
+    /** 顶层 {@code compaction} 节。 */
+    public CompactionCfg compaction() {
+        return compactionCfg(root.path("compaction"));
     }
 
     /** 进程级单例：首次访问时读盘，之后复用（CLI/serve 共用一份配置）。 */
@@ -126,7 +148,7 @@ public final class ModelConfig {
         } else if (!used.isEmpty()) {
             System.err.println("[config] 模型配置 " + String.join(" + ", used.stream().map(Path::toString).toList()));
         }
-        return new ModelConfig(providers, def, small);
+        return new ModelConfig(providers, root, def, small);
     }
 
     /** 无任何配置（走环境变量/mock 老路径）。 */
@@ -197,7 +219,7 @@ public final class ModelConfig {
 
     // ---- 内部 ----
 
-    private static Binding binding(JsonNode p, String pid, String mid) {
+    private Binding binding(JsonNode p, String pid, String mid) {
         JsonNode opts = p.path("options");
         String base = text(opts.path("baseURL"));
         if (base == null) base = text(opts.path("baseUrl"));
@@ -209,7 +231,90 @@ public final class ModelConfig {
         ModelLimit ml = new ModelLimit(lim.path("context").asInt(0), 0, lim.path("output").asInt(0));
         String title = text(models.path("name"));
         if (title == null) title = text(models.path("modelId"));
-        return new Binding(pid, mid, protocol(p, npm, base), base, key, ml, title);
+        JsonNode model = p.path("models").path(mid);
+        return new Binding(pid, mid, protocol(p, npm, base), base, key, ml, title,
+                // 层级：顶层 < provider < model（后者追加在后，findLast 自然赢）
+                merged(root.path("permission"), p.path("permission"), model.path("permission")),
+                compactionCfg(root.path("compaction"), p.path("compaction"), model.path("compaction")));
+    }
+
+    /** 多层 permission 节展开成有序规则表（后层排在后面＝优先级更高）。 */
+    private static List<PermissionRule> merged(JsonNode... layers) {
+        List<PermissionRule> out = new ArrayList<>();
+        for (JsonNode n : layers) out.addAll(permissionRules(n));
+        return out;
+    }
+
+    /**
+     * 单节 permission：{@code "allow"} | {@code {"bash":"ask"}} |
+     * {@code {"bash":{"rm *":"ask","git *":"allow"}}} | 以上组成的数组。
+     */
+    private static List<PermissionRule> permissionRules(JsonNode n) {
+        List<PermissionRule> out = new ArrayList<>();
+        if (n == null || n.isMissingNode() || n.isNull()) return out;
+        if (n.isArray()) {
+            for (JsonNode it : n) out.addAll(fromOne(it));
+            return out;
+        }
+        return fromOne(n);
+    }
+
+    private static List<PermissionRule> fromOne(JsonNode n) {
+        List<PermissionRule> out = new ArrayList<>();
+        if (n.isTextual()) {
+            out.add(new PermissionRule("*", "*", action(n.asText())));
+            return out;
+        }
+        if (!n.isObject()) return out;
+        Iterator<Map.Entry<String, JsonNode>> tools = n.fields();
+        while (tools.hasNext()) {
+            Map.Entry<String, JsonNode> e = tools.next();
+            String tool = toolAlias(e.getKey());
+            JsonNode v = e.getValue();
+            if (v.isTextual()) out.add(new PermissionRule(tool, "*", action(v.asText())));
+            else if (v.isObject()) {
+                Iterator<Map.Entry<String, JsonNode>> ps = v.fields();
+                while (ps.hasNext()) {
+                    Map.Entry<String, JsonNode> r = ps.next();
+                    out.add(new PermissionRule(tool, r.getKey(), action(r.getValue().asText("ask"))));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String action(String s) {
+        return s == null ? "ask" : s.strip().toLowerCase();
+    }
+
+    /** 工具名归一到 permissionKey：write/write_file 与 edit/edit_file 同组，webfetch→web_fetch。 */
+    private static String toolAlias(String tool) {
+        return switch (tool.strip().toLowerCase()) {
+            case "webfetch", "web", "fetch" -> "web_fetch";
+            case "write", "write_file" -> "edit";
+            case "read_file" -> "read";
+            case "edit_file" -> "edit";
+            case "todo", "todowrite" -> "todowrite";
+            case "skill", "read_skill" -> "read_skill";
+            default -> tool.strip().toLowerCase();
+        };
+    }
+
+    /** 多层 compaction 节合并：后层的显式字段覆盖前层。 */
+    private static CompactionCfg compactionCfg(JsonNode... layers) {
+        Boolean auto = null, prune = null;
+        Integer reserved = null, preserve = null;
+        for (JsonNode n : layers) {
+            if (n == null || !n.isObject()) continue;
+            if (n.hasNonNull("auto")) auto = n.get("auto").asBoolean();
+            if (n.hasNonNull("prune")) prune = n.get("prune").asBoolean();
+            if (n.hasNonNull("reserved")) reserved = n.get("reserved").asInt();
+            JsonNode p = n.hasNonNull("preserve_recent_tokens") ? n.get("preserve_recent_tokens")
+                    : n.get("preserveRecentTokens");
+            if (p == null) p = n.get("preserve_recent");
+            if (p != null && p.isNumber()) preserve = p.asInt();
+        }
+        return new CompactionCfg(auto, reserved, preserve, prune);
     }
 
     /** 协议判定：显式 {@code protocol} > {@code npm} > baseURL 特征 > openai 兼容。 */

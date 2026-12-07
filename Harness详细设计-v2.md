@@ -576,13 +576,18 @@ todo(session_id, content, status, priority, position)      -- F-31
 auth：`credentials.json`(0600) `api{key}|oauth{refresh,access,expires}`；`ZHIPU_API_KEY` 等 env 兜底 [JC]；OAuth
 插件化 [OC: plugin/*] 列演进。
 
-> **已落地（模型节）**：`harness-cli/ModelConfig` 读取上述层级（`~/.config/harness/config.json|harness.json` →
+> **已落地（模型 + 权限 + 压缩节）**：`harness-cli/ModelConfig` 读取上述层级（`~/.config/harness/config.json|harness.json` →
 > `$HARNESS_CONFIG` 排他单文件 → cwd 向上至 git root 的 `harness.json|harness.jsonc|.harness/harness.json|config/harness.json`
 > → `$HARNESS_CONFIG_CONTENT`），支持 `{env:VAR}`/`{file:path}` 与注释/尾逗号；`Assemble` 按
 > `provider/<id>/npm|protocol` 选 Anthropic 或 OpenAI 兼容客户端，`models/<id>/limit.context|output` 直接作为
 > `ModelLimit`（取代写死的限额简表），顶层 `model`/`small_model` 决定主模型与摘要压缩用模型。
-> **暂不支持**：`mcp`（McpLoader 不再接入装配）、`permission`、`compaction`、`agent`、`tool_output`、`skills` 各节，
-> 以及 `credentials.json`/OAuth；这些节存在即被忽略，仍走 `config/harness.conf` 的 `HARNESS_*` 兜底。
+> `permission` 节（`"allow"` 简写 / `{tool:"ask"}` / `{tool:{pattern:"deny"}}` / 数组）展开成有序条目经
+> `RuleSet.applyPermission` 追加在内置默认集之后（同 tool+pattern 后者赢，非法 action 报警忽略）；
+> `compaction` 节（`auto/reserved/preserve_recent_tokens/prune`，可写在顶层或 provider/model 层逐层覆盖）落到
+> `EngineConfig.Compaction`，接管三处溢出触发点、`Overflow` 预留量、prune 保护区与开关，手动入口
+> `AgentEngine.compactNow` ↔ CLI `/compact`、`harness compact`。
+> **暂不支持**：`mcp`（McpLoader 不再接入装配）、`agent`、`tool_output`、`skills`、`instructions` 各节，
+> 以及 `credentials.json`/OAuth；这些节存在即被忽略，非模型项仍走 `config/harness.conf` 的 `HARNESS_*` 兜底。
 
 ---
 

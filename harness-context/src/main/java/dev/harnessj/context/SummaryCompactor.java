@@ -29,7 +29,15 @@ public final class SummaryCompactor {
      * [OC compaction.ts:241-287]：倒序、跳过最近 2 个 user turn、保护最近 40k token、候选 >20k 才动手、只打标记。
      */
     public static void prune(SessionStore store, String sessionId) {
-        final int PROTECT_TOKENS = ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, MIN_TOKENS = ContextDefaults.DEF_PRUNE_MIN_TOKENS,
+        prune(store, sessionId, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS);
+    }
+
+    /**
+     * @param protectTokens 最近保护区（harness.json 的 compaction.preserve_recent_tokens）
+     */
+    public static void prune(SessionStore store, String sessionId, int protectTokens) {
+        final int PROTECT_TOKENS = protectTokens > 0 ? protectTokens : ContextDefaults.DEF_PRUNE_PROTECT_TOKENS,
+                MIN_TOKENS = ContextDefaults.DEF_PRUNE_MIN_TOKENS,
                 SKIP_TURNS = ContextDefaults.DEF_PRUNE_SKIP_TURNS;
         List<Message> all = store.messages(sessionId);
         int userTurns = 0, acc = 0;
@@ -67,12 +75,21 @@ public final class SummaryCompactor {
         private final SessionStore store;
         private final ModelLimit limit;
         private final String model;
+        private final int reservedTokens;
 
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model) {
+            this(llm, store, limit, model, 0);
+        }
+
+        /**
+         * @param reservedTokens compaction.reserved（溢出/摘要预算的预留空间），&lt;=0 用默认口径
+         */
+        public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens) {
             this.llm = llm;
             this.store = store;
             this.limit = limit;
             this.model = model;
+            this.reservedTokens = reservedTokens;
         }
 
         private static Message withCompleted(List<Message> all, String id) {
@@ -96,9 +113,10 @@ public final class SummaryCompactor {
         @Override
         public void compact(Ctx ctx, String sessionId, Task.Compaction task) throws Exception {
             List<Message> all = store.messages(sessionId);
+            int reserved = reservedTokens > 0 ? reservedTokens
+                    : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, limit.maxOutputTokens());
             int usable = Math.max(ContextDefaults.DEF_SUMMARY_USABLE_MIN_TOKENS,
-                    (limit.context() > 0 ? limit.context() : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW)
-                            - Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, limit.maxOutputTokens()));
+                    (limit.context() > 0 ? limit.context() : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW) - reserved);
             int tailBudget = Math.max(ContextDefaults.DEF_TAIL_BUDGET_MIN,
                     Math.min(ContextDefaults.DEF_TAIL_BUDGET_MAX, usable / ContextDefaults.DEF_TAIL_BUDGET_DIVISOR));
 

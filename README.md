@@ -22,7 +22,8 @@
 | **`harness-cli`**    | **入口交互** | Main(headless+REPL) + Assemble(六步DI) + ModelConfig(harness.json) + TerminalReporter  | ✅ **本轮主交付**     |
 
 > 未建模块（后续里程碑）：`harness-im`、`harness-mcp`（`harness-tool` 内的 McpClient/McpLoader 保留但**暂未接入装配**，
-> `harness.json` 的 `mcp` 段被忽略）。`harness-observability`/`harness-eval`/`harness-snapshot` 已落地。
+> `harness.json` 的 `mcp` 段被忽略）。`harness-observability`/`harness-eval`/`harness-snapshot` 已落地；
+> `harness.json` 的 `permission`/`compaction` 两节已接入（分别驱动 `RuleSet` 与压缩双轨）。
 
 ## 配置
 
@@ -44,10 +45,29 @@
     }
   },
   "model": "bailian-token-plan/auto",           // 默认模型 provider/model
-  "small_model": "bailian-token-plan/qwen3.6-flash"  // 摘要/压缩轻模型（可省）
+  "small_model": "bailian-token-plan/qwen3.6-flash",  // 摘要/压缩轻模型（可省）
+
+  "compaction": {                 // 压缩双轨（也可写在 provider/model 层，后者覆盖前者）
+    "auto": true,                 // 溢出发起 LLM 语义摘要；false 时只能 /compact 手动
+    "prune": true,                // 循环退出后跑机械剪枝轨
+    "reserved": 20000,            // 溢出判定预留 token；0 = min(40000, maxOutputTokens)
+    "preserve_recent_tokens": 40000 // prune 的最近保护区
+  },
+
+  "permission": {                 // 追加在内置默认集/yolo 之后，同 tool+pattern 后者赢
+    "bash": { "rm *": "ask", "git push*": "deny" },
+    "read": { "*.env": "ask" },
+    "web_fetch": "allow"          // 工具级简写＝该工具所有资源同一 action；整节写 "allow" 即全放行
+  }
 }
 ```
 
+- `permission` 的三态 `allow|ask|deny` 直接喂 `RuleSet`（工具名按 permissionKey 归一：
+  `bash` / `read` / `edit`（=write_file+edit_file）/ `web_fetch` / `task` / `todowrite` / `question` / `read_skill`，
+  别名 `write→edit`、`webfetch→web_fetch`）；`ask` 走审批卡片，`deny` 直接阻断（引擎以 `blocked` 收尾）。
+- `compaction` 四键分别接管：溢出预检与流内触发（`auto`）、水位线预留（`reserved`）、
+  prune 保护区与开关（`preserve_recent_tokens`/`prune`），并同步给摘要请求的预算。
+  手动入口：REPL `/compact` 或 `harness compact -s <sid>`（不受 `auto=false` 影响）。
 - 合并链（存在即读，后者**深覆盖**前者）：`~/.config/harness/config.json` → `~/.config/harness/harness.json`
   → `$HARNESS_CONFIG`（**排他单文件**，不再合并其它层级）→ 自 cwd 向上到 git root 每级的
   `harness.json` / `harness.jsonc` / `.harness/harness.json` / `config/harness.json`
@@ -72,11 +92,12 @@ mvn -o clean package -DskipTests
 # headless（有 config/harness.json 走真模型；无配置则内置 mock 演示完整 Main Loop）
 java -jar harness-cli/target/harness-cli-*.jar run -p "冒烟测试" -d /tmp/demo
 
-# 交互 REPL（支持运行中 /approve <id>、/reject <id>）
+# 交互 REPL（运行中 /approve <id>、/reject <id>、/sessions；空闲时 /compact 手动摘要压缩）
 java -jar harness-cli/target/harness-cli-*.jar --no-yolo
 
 # 开关：--thinking(慢思考双阶段) --plan(PLAN.md协议) --turns N(软着陆) --session id
 #      --model provider/model|model  --provider <harness.json 里的 id>|openai|anthropic|mock  -c <harness.json>
+# 子命令：harness compact -s <sid>   # 手动跑一次摘要压缩（compaction.auto=false 时的入口）
 ```
 
 > 离线环境 surefire 的 junit-platform provider 不可下载，`mvn test` 暂不能跑；已用
