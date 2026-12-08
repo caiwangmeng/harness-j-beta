@@ -16,7 +16,8 @@ PORT="${HARNESS_PORT:-48080}"
 if [ -f "$CONF" ]; then
   set -a; . "$CONF"; set +a
 fi
-JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+# ---- 定位 JDK 21（JAVA_HOME 可能是系统默认的 1.8，见 bin/resolve-jdk.sh）----
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-jdk.sh"
 
 # ---- 系统代理透传 ----
 # macOS 的系统代理（scutil --proxy）只有走 SystemConfiguration 的程序才会用：JVM 会用，
@@ -47,7 +48,7 @@ if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   exit 0
 fi
 if [ ! -f "$JAR" ]; then
-  echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && mvn -q package -DskipTests"; exit 1
+  echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && ${JAVA_HOME:+JAVA_HOME=\"$JAVA_HOME\" }mvn -q package -DskipTests"; exit 1
 fi
 if command -v lsof >/dev/null && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   echo "端口 $PORT 已被其它进程占用，可先执行 harness-j-stop 或用 HARNESS_PORT=5000 harness-j"; exit 1

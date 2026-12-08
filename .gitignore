@@ -2,3 +2,4 @@
 config/harness.conf
 target/
 /.harness/
+/.harness/
