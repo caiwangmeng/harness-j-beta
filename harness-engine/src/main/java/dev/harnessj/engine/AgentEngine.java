@@ -11,6 +11,7 @@ import dev.harnessj.ctx.Ctx;
 import dev.harnessj.ctx.Span;
 import dev.harnessj.event.EventBus;
 import dev.harnessj.event.Events;
+import dev.harnessj.llm.HistoryFlattener;
 import dev.harnessj.llm.LlmClient;
 import dev.harnessj.llm.LlmException;
 import dev.harnessj.permission.*;
@@ -264,11 +265,12 @@ public final class AgentEngine implements AgentRunner {
                     break;
                 }
 
-                // 溢出预检（发送前）：上一轮真实 usage.total() + 新增内容的动态换算（含 1.15 余量）。
-                // [OC prompt.ts:1161][详细设计 §4.3 定稿]
+                // 溢出预检（发送前）：上一轮实测 prompt + 新增内容动态换算（含 1.15 余量）。
+                // 增量与真实 body 同源：在规范化视图上计量（已 prune 的旧 observation 按占位符计）。
+                // [OC prompt.ts:1161][详细设计 §4.3 定稿·修正版]
                 if (lastAssistant != null && lastAssistant.usage() != null) {
                     TokenRatioEstimator est = ratioOf(sessionId);
-                    long deltaChars = PromptSizer.deltaSince(history, lastAssistant);
+                    long deltaChars = PromptSizer.deltaSince(HistoryFlattener.normalize(history), lastAssistant);
                     if (Overflow.isOverflow(lastAssistant.usage(), config.limit(),
                             config.limit().maxOutputTokens(), config.compaction().reservedTokens(),
                             est.estDeltaWithMargin(deltaChars))) {
@@ -351,9 +353,12 @@ public final class AgentEngine implements AgentRunner {
                                List<ToolDefinition> tools, ReminderInjector reminders, boolean thinking,
                                RunState rs) throws LlmException {
         List<Message> history = buildHistory(sessionId);
-        // 本次请求写进 body 的真实文本量：日志观测与 ratio 采样分母同源。
-        PromptSizer.Budget budget = PromptSizer.measure(history, tools);
-        publishBudget(sessionId, budget, history.size(), ratioOf(sessionId));
+        // 与 provider body 同源：先规范化（prune 占位/孤儿剔除/中断合成——与两个 Provider 内部
+        // 再跑一遍等价，此步幂等），再计量与发送。分母若按未规范化的全文计，prune 过的长会话
+        // 会系统性虚大 → ratio 被压向钳制下限 → 增量漏判（危险方向）。
+        List<Message> body = HistoryFlattener.normalize(history);
+        PromptSizer.Budget budget = PromptSizer.measure(body, tools);
+        publishBudget(sessionId, budget, body.size(), ratioOf(sessionId));
         List<Call> calls = new ArrayList<>();
         StringBuilder textBuf = new StringBuilder();
         StringBuilder reasonBuf = new StringBuilder();
@@ -366,7 +371,7 @@ public final class AgentEngine implements AgentRunner {
         // 快照预捕获：流开始前 track（防工具先于捕获改动被漏）。[OC processor.ts:99-102]
         String snapHash = !thinking ? snapshots.track() : null;
 
-        LlmClient.Request req = new LlmClient.Request(config.model(), history, tools, config.limit(),
+        LlmClient.Request req = new LlmClient.Request(config.model(), body, tools, config.limit(),
                 new LlmClient.Request.Options(null, null, null, sessionId));
         llm.stream(ctx, req, event -> {
             ctx.checkCancelled(); // 取消在流期间也生效
@@ -413,6 +418,8 @@ public final class AgentEngine implements AgentRunner {
                 case LlmEvent.StepFinish sf -> usageRef.set(sf.usage());
                 case LlmEvent.Finish f -> {
                     if (f.usage() != null) usageRef.set(f.usage());
+                    // 流内触发点语义：本轮请求的 prompt 实测值自己贴线 → "已溢出"（overflow=true）。
+                    // "P 未过线但下一轮会过"的投影归发送前预检负责（下一轮循环顶必在再发请求前执行，无漏判窗口）。
                     needsCompaction.set(config.compaction().auto() && Overflow.isOverflow(f.usage(),
                             config.limit(), config.limit().maxOutputTokens(), config.compaction().reservedTokens()));
                 }
@@ -549,15 +556,16 @@ public final class AgentEngine implements AgentRunner {
     }
 
     /**
-     * 溢出预检触发事件：日志记录无余量原值（estTokens）+ 判定实际用的增量字符/密度，便于复盘水位线。
+     * 溢出预检触发事件：日志一律记无余量原值（estTokens），含基线 promptTokens 与增量，便于复盘水位线。
      */
     private void logOverflowCheck(String sessionId, Message.Usage usage, long deltaChars, TokenRatioEstimator est) {
         try {
+            long rawExtra = est.estTokens(deltaChars);
             store.appendEvent(sessionId, "overflow_check",
-                    "{\"usage\":" + usage.total() + ",\"deltaChars\":" + deltaChars
+                    "{\"prompt\":" + usage.promptTokens() + ",\"deltaChars\":" + deltaChars
                             + ",\"ratio\":" + est.ratio()
-                            + ",\"rawExtra\":" + est.estTokens(deltaChars)
-                            + ",\"estimated\":" + (usage.total() + est.estTokens(deltaChars)) + "}");
+                            + ",\"rawExtra\":" + rawExtra
+                            + ",\"estimated\":" + (usage.promptTokens() + rawExtra) + "}");
         } catch (Exception ignore) {
             // 观测失败绝不阻断主循环
         }
@@ -579,8 +587,7 @@ public final class AgentEngine implements AgentRunner {
     private void sampleRatio(String sessionId, long promptChars, Message.Usage usage) {
         if (usage == null) return;
         TokenRatioEstimator est = ratioOf(sessionId);
-        long promptTokens = (long) usage.input() + usage.cacheRead() + usage.cacheWrite();
-        if (est.sample(promptChars, promptTokens)) {
+        if (est.sample(promptChars, usage.promptTokens())) {
             store.saveRatioState(sessionId, est.sTokens(), est.sChars());
         }
     }

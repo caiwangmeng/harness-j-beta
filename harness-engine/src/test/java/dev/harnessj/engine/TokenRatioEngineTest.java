@@ -133,11 +133,11 @@ class TokenRatioEngineTest {
 
     @Test
     void 纯usage未溢出但增量顶线_发送前触发压缩() {
-        // usable = 12000 - reserved(2000) = 10000；turn1 usage.total()=8510 < 10000（旧口径不会触发）。
+        // usable = 12000 - reserved(2000) = 10000；turn1 promptTokens=8500 < 10000（旧 total 口径同样不触发）。
         ModelLimit limit = new ModelLimit(12_000, 0, 2_000);
         assertEquals(10_000, Overflow.usableTokens(limit, limit.maxOutputTokens(), 0));
-        assertTrue(8_510 < Overflow.usableTokens(limit, limit.maxOutputTokens(), 0),
-                "真实用量本身不溢出，触发只可能来自增量");
+        assertTrue(8_500 < Overflow.usableTokens(limit, limit.maxOutputTokens(), 0),
+                "实测 prompt 本身不溢出，触发只可能来自增量");
 
         MockLlmClient llm = new MockLlmClient()
                 .then(new LlmEvent.ToolCallReady("c1", "blob", "{}"),
@@ -145,7 +145,7 @@ class TokenRatioEngineTest {
                 .alwaysFn(req -> List.of(new LlmEvent.TextDelta("收尾"),
                         new LlmEvent.Finish(Message.FINISH_STOP, new Message.Usage(50, 5, 0, 0, 0))));
         Spy spy = new Spy();
-        // blob 输出 3000 字符：发送前 delta≈3006 → ×0.5×1.15 ≈ 1729 → 8510+1729 ≥ 10000 → 预检压缩。
+        // blob 输出 3000 字符：发送前 delta≈3006（锚点重放 6 + 观测 3000）→ ×0.5×1.15≈1729 → 8500+1729 ≥ 10000。
         engine(llm, new InMemorySessionStore(), limit, cmp(true), spy, new BlobTool(3_000))
                 .run(Ctx.background(), "s1", "来个大输出");
 

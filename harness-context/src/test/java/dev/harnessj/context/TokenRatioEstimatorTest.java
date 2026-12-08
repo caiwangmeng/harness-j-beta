@@ -88,11 +88,11 @@ class TokenRatioEstimatorTest {
         e.sample(20_000, 6_000);
         e.sample(29_000, 10_800);
 
-        // 上一轮真实 usage.total()=170000：无增量时不溢出
-        Message.Usage usage = new Message.Usage(150_000, 20_000, 0, 0, 0);
+        // 上一轮实测 prompt=170000（output/reasoning 不入基线）：无增量时不溢出
+        Message.Usage usage = new Message.Usage(170_000, 500, 0, 0, 0);
         assertFalse(Overflow.isOverflow(usage, limit, 64_000, 20_000));
 
-        // 新工具输出 deltaChars=30000 → 判定溢出（真实值 181250 亦已溢出，未漏判）
+        // 新工具输出等增量 deltaChars=30000 → 判定溢出（原值 170000+10984=180984 亦已越线，未漏判）
         long delta = 30_000;
         assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estDeltaWithMargin(delta)));
         assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estTokens(delta)));
@@ -101,7 +101,7 @@ class TokenRatioEstimatorTest {
     @Test
     void 判定只在边界差之毫厘时依赖余量() {
         ModelLimit limit = new ModelLimit(200_000, 0, 64_000);
-        Message.Usage usage = new Message.Usage(150_000, 20_000, 0, 0, 0); // 170000
+        Message.Usage usage = new Message.Usage(170_000, 10, 0, 0, 0); // prompt=170000
         TokenRatioEstimator e = new TokenRatioEstimator(366, 1_000);       // ratio=0.366
         // deltaChars=27050：原值 9901 → 179901 未越线；×1.15=11386 → 181386 越线（余量兜住漏判）
         assertFalse(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estTokens(27_050)));

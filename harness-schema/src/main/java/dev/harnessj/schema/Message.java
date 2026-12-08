@@ -91,6 +91,15 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
         public static final Usage ZERO = new Usage(0, 0, 0, 0, 0);
 
         /**
+         * 本次请求完整 prompt 占用 = 未缓存输入 + 缓存读 + 缓存写（不含 output/reasoning）。
+         * 与动态 Tokenizer 采样分子同口径，也是溢出判定的正确基线：reasoning 不回放进
+         * 后续 body，output 将以"锚点重放"身份计入增量——基线重复含它们即双计。
+         */
+        public long promptTokens() {
+            return (long) input + cacheRead + cacheWrite;
+        }
+
+        /**
          * 上下文占用估算总量。[OC overflow.ts:31]
          */
         public int total() {

@@ -5,10 +5,12 @@ import dev.harnessj.schema.Message;
 import dev.harnessj.schema.ModelLimit;
 
 /**
- * 上下文溢出判定（量化水位线）。[OC overflow.ts:8-33][详细设计 §4.3 定稿]
+ * 上下文溢出判定（量化水位线）。[OC overflow.ts:8-33][详细设计 §4.3 定稿·修正版]
  *
- * <p>判定口径：{@code estimated = usage.total() + ceil(deltaChars × ratio × 1.15)} ——
- * 上一轮真实 usage 不放大，只有发送前新增的增量字符按动态密度换算并乘安全余量。
+ * <p>判定口径：{@code estimated = usage.promptTokens() + ceil(deltaChars × ratio × 1.15)}——
+ * 基线是上一轮实测的 prompt 三桶（input+cacheRead+cacheWrite），不含 output/reasoning；
+ * 增量 = 锚点回放内容 + 其后新增（{@code PromptSizer.deltaSince}，锚点含），换算后乘安全余量。
+ * 基线与采样分子同口径，ratio 的"prompt tokens / prompt chars"维度才能直接套用在增量上。
  * tail/prune 预算与日志用无余量原值（{@link TokenRatioEstimator#estTokens}）。
  */
 public final class Overflow {
@@ -31,15 +33,15 @@ public final class Overflow {
     }
 
     /**
-     * 发送前预检：已测真实量 + 增量 token 估算（含安全余量）。
+     * 溢出判定。extraTokens=0 即"仅实测基线对比水位线"（流内 Finish 触发点语义：本轮 prompt 自己贴线）。
      *
-     * @param extraTokens {@code TokenRatioEstimator.estDeltaWithMargin(deltaChars)}；无增量传 0
+     * @param extraTokens 发送前增量的换算结果 {@code TokenRatioEstimator.estDeltaWithMargin(deltaChars)}；无增量传 0
      */
     public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens, int reservedTokens,
                                      long extraTokens) {
         // 无已测轮次不判定（压缩摘要等 usage=null 的消息不能当基线，否则会误触发）。
         if (usage == null) return false;
-        long count = (long) usage.total() + extraTokens;
+        long count = usage.promptTokens() + extraTokens;
 
         // 溢出阈值 = 上下文长度 - 预留输出token
         long usable = usableTokens(limit, maxOutputTokens, reservedTokens);

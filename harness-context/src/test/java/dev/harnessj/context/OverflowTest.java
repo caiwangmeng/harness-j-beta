@@ -24,7 +24,7 @@ class OverflowTest {
 
     @Test
     void 配置reserved可放宽水位线() {
-        // 默认口径 reserved=min(40000,2000)=2000 → usable=8000 → 9010 已溢出
+        // 默认口径 reserved=min(40000,2000)=2000 → usable=8000 → prompt=9000 已溢出
         assertTrue(Overflow.isOverflow(USAGE, LIMIT, LIMIT.maxOutputTokens()));
         // 配置 reserved=500 → usable=9500 → 同一 usage 不再算溢出
         assertFalse(Overflow.isOverflow(USAGE, LIMIT, LIMIT.maxOutputTokens(), 500));
@@ -33,18 +33,29 @@ class OverflowTest {
     @Test
     void reserved放大则水位线更紧() {
         assertFalse(Overflow.isOverflow(new Message.Usage(9_000, 10, 0, 0, 0), LIMIT,
-                LIMIT.maxOutputTokens(), 500));      // usable=9500 > 9010
+                LIMIT.maxOutputTokens(), 500));      // usable=9500 > 9000
         assertTrue(Overflow.isOverflow(new Message.Usage(9_000, 10, 0, 0, 0), LIMIT,
-                LIMIT.maxOutputTokens(), 1_500));     // usable=8500 < 9010
+                LIMIT.maxOutputTokens(), 1_500));     // usable=8500 < 9000
     }
 
     @Test
     void 增量token并入判定_边界精确() {
-        // usable=8000；usage.total()=7500 本体未越线
+        // usable=8000；基线 promptTokens=7000 未越线
         Message.Usage u = new Message.Usage(7_000, 500, 0, 0, 0);
         assertFalse(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0));
-        assertTrue(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0, 500));   // 8000 ≥ 8000
-        assertFalse(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0, 499));  // 7999 < 8000
+        assertTrue(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0, 1_000));   // 8000 ≥ 8000
+        assertFalse(Overflow.isOverflow(u, LIMIT, LIMIT.maxOutputTokens(), 0, 999));    // 7999 < 8000
+    }
+
+    @Test
+    void 基线只取prompt三桶_output与reasoning不污染() {
+        // 生成量再大也不进基线：output/reasoning 要么不回放进 body（reasoning），
+        // 要么将以"锚点重放"身份计入增量（output）——含进基线即双计。
+        Message.Usage bigGen = new Message.Usage(7_000, 9_000, 3_000, 0, 0); // total=19000, prompt=7000
+        assertFalse(Overflow.isOverflow(bigGen, LIMIT, LIMIT.maxOutputTokens(), 0));
+        // cacheRead/cacheWrite 是真实 prompt 占用，必须计入基线
+        Message.Usage cached = new Message.Usage(3_000, 10, 0, 5_000, 1_000); // prompt=9000
+        assertTrue(Overflow.isOverflow(cached, LIMIT, LIMIT.maxOutputTokens(), 0));
     }
 
     @Test

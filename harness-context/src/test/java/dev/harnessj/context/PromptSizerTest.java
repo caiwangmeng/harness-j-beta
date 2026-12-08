@@ -1,5 +1,6 @@
 package dev.harnessj.context;
 
+import dev.harnessj.llm.HistoryFlattener;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
 import dev.harnessj.schema.ToolDefinition;
@@ -58,5 +59,29 @@ class PromptSizerTest {
     @Test
     void 锚点为null无增量() {
         assertEquals(0, PromptSizer.deltaSince(List.of(Message.user("u1", "x")), null));
+    }
+
+    @Test
+    void 计量作用于规范化视图_prune占位符不入分母() {
+        // prune 命中的 observation 在真实 body 里是占位符；分母若按全文计将系统性虚大
+        // → ratio 被压向钳制下限 → 增量漏判。引擎先 normalize 再 measure，此处锁定该语义。
+        String big = "z".repeat(5_000);
+        Message anchor = assistant("a0", List.of(new Part.Text("go", false)), null);
+        Message asst = assistant("a1", List.of(
+                new Part.ToolCallPart("c1", "bash", "{}",
+                        new Part.ToolState.Completed(1, 1L, big))), null); // compactedAt≠null → 已 prune
+        Message obs = Message.observation("o1", "c1", big);
+        List<Message> raw = List.of(anchor, asst, obs);
+        List<Message> body = HistoryFlattener.normalize(raw);
+
+        int rawChars = PromptSizer.measure(raw, List.of()).history();
+        int bodyChars = PromptSizer.measure(body, List.of()).history();
+        assertEquals(2 + 4 + 2 + HistoryFlattener.PRUNED.length(), bodyChars, "锚点2 + name+args + 占位符");
+        assertEquals(rawChars - bodyChars, big.length() - HistoryFlattener.PRUNED.length(),
+                "分母差 = prune 省下的字符");
+
+        // 增量判定同样只应数占位符后的真实字符
+        assertEquals(bodyChars, PromptSizer.deltaSince(body, anchor));
+        assertEquals(rawChars, PromptSizer.deltaSince(raw, anchor));
     }
 }

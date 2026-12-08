@@ -11,6 +11,10 @@ import java.util.List;
  * Text part、{@code ToolCallPart.arguments}；不含 JSON 结构字符、不含 reasoning
  * （推理不回放给模型）。{@link TokenRatioEstimator} 的采样分母与溢出增量判定共用此口径，
  * 保证 ratio 的分子分母来自同一份文本。
+ *
+ * <p><b>入参必须是 {@code HistoryFlattener.normalize} 之后的视图</b>（与 Provider 序列化前的
+ * 最终列表一致）：prune 命中的 observation 在 body 里是占位符而非全文，按未规范化的历史计量
+ * 会让分母系统性虚大，把 ratio 压向钳制下限 → 增量漏判（危险方向）。
  */
 public final class PromptSizer {
 
