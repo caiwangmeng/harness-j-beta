@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>harness-j · Agent Console</title>
-<link rel="stylesheet" href="style.css?v=13">
+<link rel="stylesheet" href="style.css?v=14">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⌁</text></svg>">
 </head>
 <body>
@@ -22,6 +22,11 @@
   <main id="main">
     <header id="topbar">
       <div class="crumb" id="crumb">选择或新建会话</div>
+      <div class="wd" id="wd" title="当前会话工作目录，点击右侧按钮可反复指定">
+        <span class="wd-ic">📁</span>
+        <span class="wd-path" id="wdpath">—</span>
+        <button id="wdset" class="wd-btn" title="指定工作目录（可反复修改，对后续运行生效）">改</button>
+      </div>
       <div class="stats" id="stats"></div>
     </header>
 
@@ -48,6 +53,6 @@
     </footer>
   </main>
 </div>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=14"></script>
 </body>
 </html>

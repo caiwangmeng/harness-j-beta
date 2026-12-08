@@ -17,6 +17,7 @@ const state = {
   model: '',
   thinking: false,
   pinned: true,
+  workdir: '',
 };
 
 /* ---------------- api ---------------- */
@@ -40,13 +41,13 @@ async function loadStats(force) {
     if (st && st.session === state.session) {
       state.stats = Object.assign({}, ZERO, st);
       if (st.model) state.model = st.model;
+      if (typeof st.workdir === 'string') renderWorkdir(st.workdir);
       renderStats();
     }
   } catch (e) {}
   return state.stats;
 }
-const THINK_KEY = 'harness.thinking';
-function renderThink() {
+const THINK_KEY = 'harness.thinking';function renderThink() {
   const b = $('#think');
   if (!b) return;
   b.classList.toggle('on', !!state.thinking);
@@ -761,17 +762,71 @@ function addDivider(label) {
   streamEl.appendChild(w);
 }
 
+/* ---------------- 工作目录（当前会话，可反复指定） ---------------- */
+function renderWorkdir(wd) {
+  state.workdir = wd || '';
+  const el = $('#wd');
+  const path = $('#wdpath');
+  if (!path) return;
+  path.textContent = state.workdir || '未设置';
+  path.title = state.workdir || '未设置工作目录';
+  if (el) el.classList.toggle('set', !!state.workdir);
+  const btn = $('#wdset');
+  if (btn) btn.disabled = !state.session;   // 运行中的拒绝交给后端 409 + setWorkdir 提示
+}
+async function loadWorkdir() {
+  if (!state.session) { renderWorkdir(''); return; }
+  try {
+    const r = await api('/api/workdir?session=' + encodeURIComponent(state.session));
+    if (r && r.session === state.session) renderWorkdir(r.workdir);
+  } catch (e) {}
+}
+async function setWorkdir() {
+  if (!state.session) return addNote('请先选择或新建会话', true);
+  if (state.running) return addNote('任务运行中，请先停止再切换工作目录', true);
+  const input = window.prompt('指定该会话的工作目录（绝对路径，可反复修改，对后续运行生效）', state.workdir || '');
+  if (input === null) return;
+  let r = null;
+  try { r = await api('/api/workdir', { session: state.session, workdir: input.trim() }); } catch (e) {}
+  if (!r || !r.ok) {
+    addNote('切换工作目录失败：' + ((r && r.error) || '接口无响应'), true);
+    return;
+  }
+  renderWorkdir(r.workdir);
+  addNote('已设置工作目录：' + r.workdir, false);
+  loadSessions();
+}
+
+/* ---------------- 会话改名（可反复修改，用户指定为准） ---------------- */
+async function renameSession(id, current) {
+  const input = window.prompt('修改会话名称', current || '');
+  if (input === null) return;
+  const title = input.trim();
+  if (!title) return addNote('名称不能为空', true);
+  let r = null;
+  try { r = await api('/api/rename', { session: id, title }); } catch (e) {}
+  if (!r || !r.ok) {
+    addNote('改名失败：' + ((r && r.error) || '接口无响应'), true);
+    return;
+  }
+  if (id === state.session) $('#crumb').textContent = 'session: ' + id;
+  loadSessions();
+}
+
 /* ---------------- 会话列表 ---------------- */
 async function loadSessions() {
   const list = await api('/api/sessions');
   const box = $('#sessions');
   box.innerHTML = '';
   (list || []).forEach(s => {
+    const shown = s.title === 'new session' ? s.id : s.title;
     const d = el('sess' + (s.id === state.session ? ' active' : ''));
-    d.innerHTML = `<div class="ttl">${esc(s.title === 'new session' ? s.id : s.title)}</div>
+    d.innerHTML = `<div class="ttl">${esc(shown)}</div>
       <div class="stat">${s.turns || 0} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}${s.hit < 0 ? '' : ` · 命中 ${s.hit}%`}</div>
+      <button class="ren" title="重命名会话（可反复修改）">✎</button>
       <button class="del" title="删除会话（不可恢复）">✕</button>`;
     d.onclick = () => selectSession(s.id);
+    d.querySelector('.ren').onclick = (ev) => { ev.stopPropagation(); renameSession(s.id, shown); };
     d.querySelector('.del').onclick = (ev) => { ev.stopPropagation(); delSession(s.id); };
     box.appendChild(d);
   });
@@ -801,10 +856,14 @@ async function selectSession(id) {
   state.stats = Object.assign({}, ZERO);
   state.statsAt = 0;
   state.pinned = true;
+  state.running = false;
+  setRunning(false);
+  renderWorkdir('');
   $('#crumb').textContent = 'session: ' + id;
   loadSessions();
   connect();
   loadStats(true);
+  loadWorkdir();
   await loadHistory();
   try {
     const st = await api('/api/status?session=' + encodeURIComponent(id));
@@ -971,11 +1030,13 @@ async function send() {
   } else {
     state.running = true;
     setRunning(true);
+    setTimeout(loadSessions, 800);   // 首句自动命名后刷新左侧标题
   }
 }
 
 /* ---------------- 绑定 ---------------- */
 $('#think').onclick = () => setThinking(!state.thinking);
+$('#wdset').onclick = () => setWorkdir();
 $('#mic').onclick = () => micToggle();
 $('#bottom').onclick = () => { stick(); streamEl.focus?.(); };
 $('#input').addEventListener('keydown', (e) => {

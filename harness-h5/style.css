@@ -106,7 +106,7 @@ body {
 .new-btn:hover { background: var(--accent-soft-bg); }
 .sessions { flex: 1; overflow-y: auto; padding: 0 8px; }
 .sess {
-  position: relative; padding: 8px 26px 8px 10px; border-radius: 8px; cursor: pointer;
+  position: relative; padding: 8px 48px 8px 10px; border-radius: 8px; cursor: pointer;
   margin-bottom: 2px; border: 1px solid transparent; color: var(--dim); font-size: 13px;
 }
 .sess:hover { background: var(--panel2); color: var(--text); }
@@ -123,6 +123,15 @@ body {
   padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--panel);
 }
 .crumb { color: var(--dim); font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wd { display: flex; align-items: center; gap: 6px; max-width: 46%; margin-left: 14px;
+  font: 12px var(--mono); color: var(--dim); background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 7px; padding: 3px 6px 3px 9px; min-width: 0; }
+.wd .wd-ic { opacity: .7; }
+.wd .wd-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.wd .wd-btn { border: none; border-radius: 5px; background: transparent; color: var(--muted);
+  font: 11px var(--mono); cursor: pointer; padding: 1px 6px; }
+.wd .wd-btn:hover { background: var(--accent-soft-bg); color: var(--accent); }
+.wd.set { border-color: var(--accent); }
 .stats { font: 12px var(--mono); color: var(--dim); margin-left: auto; padding-left: 14px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stats .hit { font-weight: 600; }
@@ -368,14 +377,17 @@ pre.code[data-ln] > code > span.pl:hover::before { color: var(--accent); }
 .thinking.plan { border-left-color: var(--accent); background: var(--accent-soft-bg); color: var(--ink-2); }
 .thinking.plan b { color: var(--accent); }
 
-/* 会话删除按钮：悬停条目才显形 */
-.sess .del {
-  position: absolute; right: 6px; top: 7px; width: 18px; height: 18px; line-height: 16px;
+/* 会话删除/改名按钮：悬停条目才显形 */
+.sess .del, .sess .ren {
+  position: absolute; top: 7px; width: 18px; height: 18px; line-height: 16px;
   border: none; border-radius: 5px; background: transparent; color: var(--faint);
   font: 11px var(--mono); cursor: pointer; opacity: 0; transition: opacity .12s;
 }
-.sess:hover .del { opacity: 1; }
+.sess .del { right: 6px; }
+.sess .ren { right: 27px; }
+.sess:hover .del, .sess:hover .ren { opacity: 1; }
 .sess .del:hover { background: var(--err-bg); color: var(--err); }
+.sess .ren:hover { background: var(--accent-soft-bg); color: var(--accent); }
 
 /* 回到最新回复：用户上翻脱离贴底时才出现 */
 .jump {
