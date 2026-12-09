@@ -2,6 +2,7 @@
 # harness-j —— Agent Harness 启动器
 #   harness-j                启动 Web 控制台(后台)并自动打开浏览器；当前目录 = Agent 工作区
 #   harness-j <子命令...>    透传给 CLI，如: harness-j run -p "任务" / sessions / bench / serve 5000
+#   harness-j build          强制重新打包（jar 缺失时上述两种都会自动打包）
 set -u
 
 HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j}"
@@ -36,8 +37,48 @@ if [ -z "${https_proxy:-}" ] && [ -z "${HTTPS_PROXY:-}" ] && command -v scutil >
   fi
 fi
 
+# ---- Maven 打包（jar 缺失时自动构建；HARNESS_AUTO_BUILD=0 关闭，harness-j build 强制重建）----
+build_hint() {
+  echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && ${JAVA_HOME:+JAVA_HOME=\"$JAVA_HOME\" }mvn -q package -DskipTests"
+}
+# mvn 只看 JAVA_HOME，而本机系统默认常是 1.8（javac 会报「不是语句/孤立的 case」这类看不懂的语法错）
+# → 回退到 JAVA_BIN 所在的 JDK（resolve-jdk 已确认它是 ${NEED_JDK}+；不是有效 JDK 就放弃）
+mvn_jdk() {
+  jdk_ok "${JAVA_HOME:-}/bin/java" && return 0
+  [ -n "${JAVA_BIN:-}" ] || return 1
+  H=$(cd "$(dirname "$(dirname "$JAVA_BIN")")" 2>/dev/null && pwd) || return 1
+  jdk_ok "$H/bin/java" || return 1
+  export JAVA_HOME="$H"
+}
+build_jar() {
+  if ! command -v mvn >/dev/null 2>&1; then
+    echo "未找到 mvn，无法自动打包：安装 Maven 后执行 cd $HARNESS_J_HOME && mvn -q package -DskipTests" >&2
+    return 1
+  fi
+  if ! mvn_jdk; then
+    echo "自动打包需要 JDK ${NEED_JDK} 的 JAVA_HOME（当前 JAVA_HOME=${JAVA_HOME:-未设置}）" >&2
+    return 1
+  fi
+  echo "[build] cd $HARNESS_J_HOME && mvn -q package -DskipTests（JAVA_HOME=$JAVA_HOME，首次约 1 分钟）"
+  ( cd "$HARNESS_J_HOME" && mvn -q package -DskipTests ) || { echo "[build] 打包失败，见上方 maven 输出" >&2; return 1; }
+  [ -f "$JAR" ] || { echo "[build] 打包完成但没找到 $JAR" >&2; return 1; }
+}
+ensure_jar() {
+  [ -f "$JAR" ] && return 0
+  [ "${HARNESS_AUTO_BUILD:-1}" = "0" ] && { build_hint; return 1; }
+  build_jar
+}
+
+# ---- build：强制重新打包 ----
+if [ "${1:-}" = "build" ]; then
+  build_jar || exit 1
+  echo "[build] OK → $JAR"
+  exit 0
+fi
+
 # ---- 带参数：透传 CLI（前台） ----
 if [ "$#" -gt 0 ]; then
+  ensure_jar || exit 1
   exec "$JAVA_BIN" -jar "$JAR" "$@"
 fi
 
@@ -47,9 +88,7 @@ if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   open "http://localhost:$PORT"
   exit 0
 fi
-if [ ! -f "$JAR" ]; then
-  echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && ${JAVA_HOME:+JAVA_HOME=\"$JAVA_HOME\" }mvn -q package -DskipTests"; exit 1
-fi
+ensure_jar || exit 1
 if command -v lsof >/dev/null && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   echo "端口 $PORT 已被其它进程占用，可先执行 harness-j-stop 或用 HARNESS_PORT=5000 harness-j"; exit 1
 fi
