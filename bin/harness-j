@@ -59,7 +59,7 @@ build_jar() {
     echo "自动打包需要 JDK ${NEED_JDK} 的 JAVA_HOME（当前 JAVA_HOME=${JAVA_HOME:-未设置}）" >&2
     return 1
   fi
-  echo "[build] cd $HARNESS_J_HOME && mvn -q package -DskipTests（JAVA_HOME=$JAVA_HOME，首次约 1 分钟）"
+  echo "[build] cd $HARNESS_J_HOME && mvn -q package -DskipTests（JAVA_HOME=${JAVA_HOME}，首次约 1 分钟）"
   ( cd "$HARNESS_J_HOME" && mvn -q package -DskipTests ) || { echo "[build] 打包失败，见上方 maven 输出" >&2; return 1; }
   [ -f "$JAR" ] || { echo "[build] 打包完成但没找到 $JAR" >&2; return 1; }
 }
