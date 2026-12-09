@@ -109,7 +109,7 @@ public final class Assemble {
         ModelLimit compLimit = o.smallLimit != null ? o.smallLimit : limit;
         dev.harnessj.context.SummaryCompactor.CompactionService compaction =
                 new dev.harnessj.context.SummaryCompactor.Llm(llm, store, compLimit, compModel,
-                        r.compaction.reserved(compLimit));
+                        r.compaction.reserved(compLimit), r.compaction.protectLastN());
 
         AgentEngine engine = new AgentEngine(llm, registry, store, permission, approvals, bus, cfg,
                 snapshots, compaction);
@@ -176,7 +176,7 @@ public final class Assemble {
                         + " ctx=" + lim.context() + " out=" + lim.output()
                         + (o.smallModel != null ? " small=" + o.smallModel : "")
                         + " compaction(auto=" + cmp.auto() + ",reserved=" + cmp.reserved(lim)
-                        + ",prune=" + cmp.prune() + ") permission+=" + b.permission().size());
+                        + ",threshold=" + cmp.threshold() + ",prune=" + cmp.prune() + ") permission+=" + b.permission().size());
                 if (!cmp.auto())
                     System.err.println("[config] compaction.auto=false：溢出不自动压缩，必要时用 /compact 手动触发");
                 return new Resolved(b.protocol(), base, key, b.modelId(), lim, cmp, b.permission());
@@ -202,7 +202,11 @@ public final class Assemble {
                 c.reserved() == null ? 0 : c.reserved(),
                 c.preserveRecentTokens() == null ? dev.harnessj.common.ContextDefaults.DEF_PRUNE_PROTECT_TOKENS
                         : c.preserveRecentTokens(),
-                c.prune() == null || c.prune());
+                c.prune() == null || c.prune(),
+                c.threshold() == null ? dev.harnessj.common.ContextDefaults.DEF_COMPACTION_THRESHOLD
+                        : c.threshold(),
+                c.protectLastN() == null ? dev.harnessj.common.ContextDefaults.DEF_COMPACTION_PROTECT_LAST_N
+                        : c.protectLastN());
     }
 
     /** mock：无网络 demo（顶层 permission/compaction 节仍然生效）。 */

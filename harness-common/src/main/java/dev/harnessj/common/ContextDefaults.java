@@ -22,6 +22,10 @@ public final class ContextDefaults {
     public static final int DEF_REASONING_FOLD_THRESHOLD = 120;
 
     // ---- SummaryCompactor / prune ----
+    /** 触发压缩的水位线（占 context 比例）。0=不启用比例口径，纯按 reserved 溢出判定。默认 0.6=用到 60% 即压。 */
+    public static final double DEF_COMPACTION_THRESHOLD = 0.6;
+    /** 尾部保护条数下限：token 预算切出的尾巴不足 N 条时回退保护至少 N 条。0=纯 token 预算。 */
+    public static final int DEF_COMPACTION_PROTECT_LAST_N = 0;
     /** prune 保护最近 token。 */
     public static final int DEF_PRUNE_PROTECT_TOKENS = 40_000;
     /** prune 候选下限 token。 */

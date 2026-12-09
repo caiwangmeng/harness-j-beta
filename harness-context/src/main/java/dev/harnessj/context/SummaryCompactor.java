@@ -86,20 +86,28 @@ public final class SummaryCompactor {
         private final ModelLimit limit;
         private final String model;
         private final int reservedTokens;
+        private final int protectLastN;
 
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model) {
-            this(llm, store, limit, model, 0);
+            this(llm, store, limit, model, 0, 0);
+        }
+
+        public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens) {
+            this(llm, store, limit, model, reservedTokens, 0);
         }
 
         /**
          * @param reservedTokens compaction.reserved（溢出/摘要预算的预留空间），&lt;=0 用默认口径
+         * @param protectLastN   compaction.protect_last_n（尾部保护条数下限），&lt;=0 纯按 token 预算切尾
          */
-        public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens) {
+        public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens,
+                   int protectLastN) {
             this.llm = llm;
             this.store = store;
             this.limit = limit;
             this.model = model;
             this.reservedTokens = reservedTokens;
+            this.protectLastN = protectLastN;
         }
 
         private static Message withCompleted(List<Message> all, String id) {
@@ -118,6 +126,20 @@ public final class SummaryCompactor {
         private static String tail(StringBuilder sb, int max) {
             int len = sb.length();
             return len <= max ? sb.toString() : SummaryPrompts.OMITTED_PREFIX_MARK + sb.substring(len - max);
+        }
+
+        /**
+         * 切点边界对齐：tailStart 必须是某轮 user 消息的起点（非 observation），否则回退到最近的安全起点，
+         * 把整段 assistant.tool_call + 其 observation 一并划入尾部，避免拆对。0 与 size 原样返回。
+         */
+        static int alignBoundary(List<Message> all, int idx) {
+            int i = Math.max(0, Math.min(idx, all.size()));
+            while (i > 0 && i < all.size()) {
+                Message m = all.get(i);
+                if (m.role() == Message.Role.USER && !m.isObservation()) return i;
+                i--;
+            }
+            return i;
         }
 
         @Override
@@ -146,6 +168,12 @@ public final class SummaryCompactor {
                     break;
                 }
             }
+            // 尾部保护兜底：token 预算切出的尾巴不足 protect_last_n 条时，回退到至少保护 N 条；
+            // 再沿边界对齐回退，确保切点不落在 tool_call↔observation 之间（否则拆开配对致 API 格式错误）。
+            if (protectLastN > 0) {
+                tailStart = Math.min(tailStart, all.size() - protectLastN);
+            }
+            tailStart = alignBoundary(all, tailStart);
             StringBuilder head = new StringBuilder();
             String previousSummary = null;
             for (int i = 0; i < tailStart; i++) {

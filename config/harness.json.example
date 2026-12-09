@@ -37,7 +37,9 @@
     "auto": true,                  // 溢出发起 LLM 语义摘要；false 时只能 /compact 或 harness compact
     "prune": true,                 // 循环退出后跑机械剪枝轨（给旧工具输出打 compactedAt）
     "reserved": 20000,             // 溢出判定预留 token；0 = min(40000, maxOutputTokens)
-    "preserve_recent_tokens": 40000 // prune 的最近保护区
+    "preserve_recent_tokens": 40000, // prune 的最近保护区
+    "threshold": 0.6,              // 触发水位线=用到 context 的比例；与 context-reserved 取小，0=纯溢出触发。默认 0.6
+    "protect_last_n": 0            // 摘要轨尾部保护条数下限（token 预算不足时回退），切点对齐 user 轮不拆 tool 配对。默认 0
   },
 
   // ---- 权限（追加在内置默认集/yolo 之后，同 tool+pattern 后者赢）----

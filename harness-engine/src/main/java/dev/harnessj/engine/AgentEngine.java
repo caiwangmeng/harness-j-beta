@@ -273,7 +273,7 @@ public final class AgentEngine implements AgentRunner {
                     long deltaChars = PromptSizer.deltaSince(HistoryFlattener.normalize(history), lastAssistant);
                     if (Overflow.isOverflow(lastAssistant.usage(), config.limit(),
                             config.limit().maxOutputTokens(), config.compaction().reservedTokens(),
-                            est.estDeltaWithMargin(deltaChars))) {
+                            est.estDeltaWithMargin(deltaChars), config.compaction().threshold())) {
                         logOverflowCheck(sessionId, lastAssistant.usage(), deltaChars, est);
                         if (!config.compaction().auto()) {
                             // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
@@ -421,7 +421,8 @@ public final class AgentEngine implements AgentRunner {
                     // 流内触发点语义：本轮请求的 prompt 实测值自己贴线 → "已溢出"（overflow=true）。
                     // "P 未过线但下一轮会过"的投影归发送前预检负责（下一轮循环顶必在再发请求前执行，无漏判窗口）。
                     needsCompaction.set(config.compaction().auto() && Overflow.isOverflow(f.usage(),
-                            config.limit(), config.limit().maxOutputTokens(), config.compaction().reservedTokens()));
+                            config.limit(), config.limit().maxOutputTokens(), config.compaction().reservedTokens(),
+                            0L, config.compaction().threshold()));
                 }
                 default -> { /* TextStart/End 等：缓冲即可 */ }
             }

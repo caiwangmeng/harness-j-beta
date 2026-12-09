@@ -54,7 +54,8 @@ public final class ModelConfig {
     }
 
     /** compaction 节合并结果；字段为 null 表示该层未声明，由装配层取默认值。 */
-    public record CompactionCfg(Boolean auto, Integer reserved, Integer preserveRecentTokens, Boolean prune) {
+    public record CompactionCfg(Boolean auto, Integer reserved, Integer preserveRecentTokens, Boolean prune,
+                                Double threshold, Integer protectLastN) {
     }
 
     /** 解析出的可装配信息：一条 provider+model 的完整绑定（含该模型的 permission/compaction 生效值）。 */
@@ -303,18 +304,22 @@ public final class ModelConfig {
     /** 多层 compaction 节合并：后层的显式字段覆盖前层。 */
     private static CompactionCfg compactionCfg(JsonNode... layers) {
         Boolean auto = null, prune = null;
-        Integer reserved = null, preserve = null;
+        Integer reserved = null, preserve = null, protectLastN = null;
+        Double threshold = null;
         for (JsonNode n : layers) {
             if (n == null || !n.isObject()) continue;
             if (n.hasNonNull("auto")) auto = n.get("auto").asBoolean();
             if (n.hasNonNull("prune")) prune = n.get("prune").asBoolean();
             if (n.hasNonNull("reserved")) reserved = n.get("reserved").asInt();
+            if (n.hasNonNull("threshold")) threshold = n.get("threshold").asDouble();
+            JsonNode c = n.hasNonNull("protect_last_n") ? n.get("protect_last_n") : n.get("protectLastN");
+            if (c != null && c.isNumber()) protectLastN = c.asInt();
             JsonNode p = n.hasNonNull("preserve_recent_tokens") ? n.get("preserve_recent_tokens")
                     : n.get("preserveRecentTokens");
             if (p == null) p = n.get("preserve_recent");
             if (p != null && p.isNumber()) preserve = p.asInt();
         }
-        return new CompactionCfg(auto, reserved, preserve, prune);
+        return new CompactionCfg(auto, reserved, preserve, prune, threshold, protectLastN);
     }
 
     /** 协议判定：显式 {@code protocol} > {@code npm} > baseURL 特征 > openai 兼容。 */

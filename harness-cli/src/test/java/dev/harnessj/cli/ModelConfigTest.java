@@ -128,6 +128,35 @@ class ModelConfigTest {
         assertEquals(Boolean.TRUE, strict.compaction().prune());
     }
 
+    @Test
+    void compaction解析_threshold与protect_last_n按层深覆盖(@TempDir Path dir) throws Exception {
+        Path f = dir.resolve("harness.json");
+        Files.writeString(f, """
+                {
+                  "provider": { "p": {
+                    "npm": "@ai-sdk/anthropic",
+                    "options": { "baseURL": "https://x/v1", "apiKey": "k" },
+                    "compaction": { "threshold": 0.6, "protect_last_n": 20 },
+                    "models": {
+                      "big": { "limit": { "context": 1000, "output": 100 } },
+                      "tight": { "limit": { "context": 1000, "output": 100 },
+                        "compaction": { "threshold": 0.35, "protect_last_n": 8 } }
+                    }
+                  } },
+                  "model": "p/big"
+                }
+                """);
+        ModelConfig mc = ModelConfig.load(List.of(f));
+        ModelConfig.Binding big = mc.resolve("p/big");
+        ModelConfig.Binding tight = mc.resolve("p/tight");
+
+        assertEquals(0.6, big.compaction().threshold());
+        assertEquals(20, big.compaction().protectLastN());
+        // model 层覆盖 provider 层
+        assertEquals(0.35, tight.compaction().threshold());
+        assertEquals(8, tight.compaction().protectLastN());
+    }
+
     private static Path openai(Path dir) throws Exception {
         Path f = dir.getParent().resolve("openai.json");
         Files.writeString(f, """

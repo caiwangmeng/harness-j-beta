@@ -103,7 +103,7 @@ class TokenRatioEngineTest {
     }
 
     private static EngineConfig.Compaction cmp(boolean auto) {
-        return new EngineConfig.Compaction(auto, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, false);
+        return new EngineConfig.Compaction(auto, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, false, 0.0, 0);
     }
 
     @Test

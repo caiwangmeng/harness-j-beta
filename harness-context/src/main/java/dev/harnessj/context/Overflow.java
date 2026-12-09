@@ -39,12 +39,23 @@ public final class Overflow {
      */
     public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens, int reservedTokens,
                                      long extraTokens) {
+        return isOverflow(usage, limit, maxOutputTokens, reservedTokens, extraTokens, 0.0);
+    }
+
+    /**
+     * 溢出判定（带比例水位线）。threshold&gt;0 时水位线 = min(context - reserved, context×threshold)，
+     * 即"用到 context×threshold 就压"，早于纯溢出触发；&lt;=0 退化为纯 reserved 口径。
+     *
+     * @param threshold compaction.threshold（0=关闭比例口径，沿用溢出触发）
+     */
+    public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens, int reservedTokens,
+                                     long extraTokens, double threshold) {
         // 无已测轮次不判定（压缩摘要等 usage=null 的消息不能当基线，否则会误触发）。
         if (usage == null) return false;
         long count = usage.promptTokens() + extraTokens;
 
-        // 溢出阈值 = 上下文长度 - 预留输出token
-        long usable = usableTokens(limit, maxOutputTokens, reservedTokens);
+        // 溢出阈值 = min(上下文长度 - 预留输出token, 上下文长度 × threshold)。
+        long usable = usableTokens(limit, maxOutputTokens, reservedTokens, threshold);
 
         return count >= usable;
     }
@@ -53,12 +64,23 @@ public final class Overflow {
      * 生效水位线：usable = context - reserved（limit 未声明则不设限）。
      */
     public static long usableTokens(ModelLimit limit, int maxOutputTokens, int reservedTokens) {
+        return usableTokens(limit, maxOutputTokens, reservedTokens, 0.0);
+    }
+
+    /**
+     * 生效水位线：context - reserved，threshold&gt;0 时再与 context×threshold 取小（比例口径，早触发）。
+     */
+    public static long usableTokens(ModelLimit limit, int maxOutputTokens, int reservedTokens, double threshold) {
+        if (limit == null || limit.context() <= 0) return Long.MAX_VALUE;
         // 预留输出token大小。这里有个隐性含义：这个一般也是给模型提取摘要用的，所以不用太大，除非输出大文本场景。
         int reserved = reservedTokens > 0 ? reservedTokens
                 : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOutputTokens);
-        return limit != null && limit.context() > 0
-                ? (long) limit.context() - reserved
-                : Long.MAX_VALUE;
+        long base = (long) limit.context() - reserved;
+        if (threshold > 0) {
+            long byRatio = (long) (limit.context() * threshold);
+            return Math.min(base, byRatio);
+        }
+        return base;
     }
 
 }

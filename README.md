@@ -51,7 +51,9 @@
     "auto": true,                 // 溢出发起 LLM 语义摘要；false 时只能 /compact 手动
     "prune": true,                // 循环退出后跑机械剪枝轨
     "reserved": 20000,            // 溢出判定预留 token；0 = min(40000, maxOutputTokens)
-    "preserve_recent_tokens": 40000 // prune 的最近保护区
+    "preserve_recent_tokens": 40000, // prune 的最近保护区
+    "threshold": 0.6,             // 触发水位线=用到 context 的比例；0=关闭比例口径纯按 reserved 溢出。默认 0.6
+    "protect_last_n": 0           // 摘要轨尾部保护条数下限（token 预算切出的尾巴不足 N 条才回退）；0=纯 token 预算。默认 0
   },
 
   "permission": {                 // 追加在内置默认集/yolo 之后，同 tool+pattern 后者赢
@@ -65,9 +67,11 @@
 - `permission` 的三态 `allow|ask|deny` 直接喂 `RuleSet`（工具名按 permissionKey 归一：
   `bash` / `read` / `edit`（=write_file+edit_file）/ `web_fetch` / `task` / `todowrite` / `question` / `read_skill`，
   别名 `write→edit`、`webfetch→web_fetch`）；`ask` 走审批卡片，`deny` 直接阻断（引擎以 `blocked` 收尾）。
-- `compaction` 四键分别接管：溢出预检与流内触发（`auto`）、水位线预留（`reserved`）、
-  prune 保护区与开关（`preserve_recent_tokens`/`prune`），并同步给摘要请求的预算。
-  手动入口：REPL `/compact` 或 `harness compact -s <sid>`（不受 `auto=false` 影响）。
+- `compaction` 各键分别接管：触发与流内判定开关（`auto`）、水位线预留（`reserved`）、比例水位线
+  （`threshold`，**默认 0.6**：用到 `context×0.6` 即压，与 `context-reserved` 取小，只收紧不放松，`0` 退回纯溢出触发）、
+  摘要轨尾部保护条数下限（`protect_last_n`，token 预算切出的尾巴不足 N 条才回退到 N 条，切点自动对齐到 user 轮起点
+  避免拆散 `tool_call↔observation`；`0` = 纯 token 预算）、prune 保护区与开关（`preserve_recent_tokens`/`prune`），
+  并同步给摘要请求的预算。手动入口：REPL `/compact` 或 `harness compact -s <sid>`（不受 `auto=false` 影响）。
 - 合并链（存在即读，后者**深覆盖**前者）：`~/.harness/config/config.json` → `~/.harness/config/harness.json`
   （旧路径 `~/.config/harness/*` 仍兼容兜底，优先级更低）
   → `$HARNESS_CONFIG`（**排他单文件**，不再合并其它层级）→ 自 cwd 向上到 git root 每级的

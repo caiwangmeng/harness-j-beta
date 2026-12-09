@@ -4,6 +4,7 @@ import dev.harnessj.schema.Message;
 import dev.harnessj.schema.ModelLimit;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -62,5 +63,23 @@ class OverflowTest {
     void 无真实usage不判定_增量不能凭空触发() {
         // 压缩摘要等 usage=null 的 assistant 不能当基线（否则压缩刚完又被增量误触发）。
         assertFalse(Overflow.isOverflow(null, LIMIT, LIMIT.maxOutputTokens(), 0, 999_999));
+    }
+
+    @Test
+    void threshold_比例水位线早于溢出触发() {
+        // context=10000, threshold=0.6 → usable=min(8000, 6000)=6000：6500 即算溢出，5500 不算。
+        assertEquals(6_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.6));
+        assertTrue(Overflow.isOverflow(new Message.Usage(6_500, 10, 0, 0, 0), LIMIT,
+                LIMIT.maxOutputTokens(), 0, 0, 0.6));
+        assertFalse(Overflow.isOverflow(new Message.Usage(5_500, 10, 0, 0, 0), LIMIT,
+                LIMIT.maxOutputTokens(), 0, 0, 0.6));
+    }
+
+    @Test
+    void threshold_与reserved取小且不放松水位线() {
+        // threshold=0.9 → context×0.9=9000；reserved 默认口径 usable=8000，取小仍 8000（比例只收紧不放松）。
+        assertEquals(8_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.9));
+        // threshold=0（关闭）→ 退化纯 reserved 口径。
+        assertEquals(8_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.0));
     }
 }
