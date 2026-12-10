@@ -24,8 +24,10 @@ public final class ContextDefaults {
     // ---- SummaryCompactor / prune ----
     /** 触发压缩的水位线（占 context 比例）。0=不启用比例口径，纯按 reserved 溢出判定。默认 0.6=用到 60% 即压。 */
     public static final double DEF_COMPACTION_THRESHOLD = 0.6;
-    /** 尾部保护条数下限：token 预算切出的尾巴不足 N 条时回退保护至少 N 条。0=纯 token 预算。 */
-    public static final int DEF_COMPACTION_PROTECT_LAST_N = 0;
+    /** 尾部保护轮数下限（floor）：保护区至少覆盖最近 N 个 user 轮。≥1 可消灭「单条巨型消息→尾部清零」。0=纯 token 预算。 */
+    public static final int DEF_COMPACTION_PROTECT_LAST_TURNS = 2;
+    /** 尾部保护区 token 上限（ceiling）：轮数 floor 撑出的保护区不得超过此值，防「N 个巨型 turn」把保护撑爆。 */
+    public static final int DEF_TAIL_CEILING_TOKENS = 16_000;
     /** prune 保护最近 token。 */
     public static final int DEF_PRUNE_PROTECT_TOKENS = 40_000;
     /** prune 候选下限 token。 */

@@ -129,18 +129,18 @@ class ModelConfigTest {
     }
 
     @Test
-    void compaction解析_threshold与protect_last_n按层深覆盖(@TempDir Path dir) throws Exception {
+    void compaction解析_threshold与protect_last_turns按层深覆盖(@TempDir Path dir) throws Exception {
         Path f = dir.resolve("harness.json");
         Files.writeString(f, """
                 {
                   "provider": { "p": {
                     "npm": "@ai-sdk/anthropic",
                     "options": { "baseURL": "https://x/v1", "apiKey": "k" },
-                    "compaction": { "threshold": 0.6, "protect_last_n": 20 },
+                    "compaction": { "threshold": 0.6, "protect_last_turns": 3, "tail_ceiling_tokens": 20000 },
                     "models": {
                       "big": { "limit": { "context": 1000, "output": 100 } },
                       "tight": { "limit": { "context": 1000, "output": 100 },
-                        "compaction": { "threshold": 0.35, "protect_last_n": 8 } }
+                        "compaction": { "threshold": 0.35, "protect_last_turns": 1 } }
                     }
                   } },
                   "model": "p/big"
@@ -151,10 +151,12 @@ class ModelConfigTest {
         ModelConfig.Binding tight = mc.resolve("p/tight");
 
         assertEquals(0.6, big.compaction().threshold());
-        assertEquals(20, big.compaction().protectLastN());
-        // model 层覆盖 provider 层
+        assertEquals(3, big.compaction().protectLastTurns());
+        assertEquals(20000, big.compaction().tailCeilingTokens());
+        // model 层覆盖 provider 层（未声明字段沿用上层）
         assertEquals(0.35, tight.compaction().threshold());
-        assertEquals(8, tight.compaction().protectLastN());
+        assertEquals(1, tight.compaction().protectLastTurns());
+        assertEquals(20000, tight.compaction().tailCeilingTokens());
     }
 
     private static Path openai(Path dir) throws Exception {

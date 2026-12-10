@@ -39,7 +39,8 @@
     "reserved": 20000,             // 溢出判定预留 token；0 = min(40000, maxOutputTokens)
     "preserve_recent_tokens": 40000, // prune 的最近保护区
     "threshold": 0.6,              // 触发水位线=用到 context 的比例；与 context-reserved 取小，0=纯溢出触发。默认 0.6
-    "protect_last_n": 0            // 摘要轨尾部保护条数下限（token 预算不足时回退），切点对齐 user 轮不拆 tool 配对。默认 0
+    "protect_last_turns": 2,       // 摘要轨尾部保护「轮数」下限(floor)，≥1 消灭尾部清零；0=纯 token 预算。默认 2
+    "tail_ceiling_tokens": 16000   // 尾部保护区 token 上限(ceiling)，floor 撑出的保护区超此按整轮回缩。默认 16000
   },
 
   // ---- 权限（追加在内置默认集/yolo 之后，同 tool+pattern 后者赢）----

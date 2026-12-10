@@ -86,28 +86,33 @@ public final class SummaryCompactor {
         private final ModelLimit limit;
         private final String model;
         private final int reservedTokens;
-        private final int protectLastN;
+        private final int protectLastTurns;
+        private final int tailCeilingTokens;
 
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model) {
-            this(llm, store, limit, model, 0, 0);
+            this(llm, store, limit, model, 0,
+                    ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS, ContextDefaults.DEF_TAIL_CEILING_TOKENS);
         }
 
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens) {
-            this(llm, store, limit, model, reservedTokens, 0);
+            this(llm, store, limit, model, reservedTokens,
+                    ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS, ContextDefaults.DEF_TAIL_CEILING_TOKENS);
         }
 
         /**
-         * @param reservedTokens compaction.reserved（溢出/摘要预算的预留空间），&lt;=0 用默认口径
-         * @param protectLastN   compaction.protect_last_n（尾部保护条数下限），&lt;=0 纯按 token 预算切尾
+         * @param reservedTokens    compaction.reserved（溢出/摘要预算的预留空间），&lt;=0 用默认口径
+         * @param protectLastTurns  compaction.protect_last_turns（尾部保护轮数 floor），&lt;=0 纯按 token 预算切尾
+         * @param tailCeilingTokens compaction.tail_ceiling_tokens（尾部保护区 token 上限），&lt;=0 取内置默认
          */
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens,
-                   int protectLastN) {
+                   int protectLastTurns, int tailCeilingTokens) {
             this.llm = llm;
             this.store = store;
             this.limit = limit;
             this.model = model;
             this.reservedTokens = reservedTokens;
-            this.protectLastN = protectLastN;
+            this.protectLastTurns = protectLastTurns;
+            this.tailCeilingTokens = tailCeilingTokens;
         }
 
         private static Message withCompleted(List<Message> all, String id) {
@@ -142,6 +147,69 @@ public final class SummaryCompactor {
             return i;
         }
 
+        /**
+         * 计算尾部保护区起点下标（tail 区间 = [返回值, size)，head = [0, 返回值)）。**全程以「轮」为粒度**，
+         * 返回值必落在某个 user 轮起点（非 observation），故天然不会拆 tool_call↔observation 对。
+         *
+         * <p>保护区大小 = {@code max(tokenBudget, min(lastNturns, ceiling))}：
+         * <ul>
+         *   <li>tokenBudget：从最后一轮起向前整轮累加、最多不超预算（保底 1 轮）。</li>
+         *   <li>lastNturns：最近 N 轮的起点，作为 floor 兜底，≥1 即消灭「单条巨型消息→尾部清零」。</li>
+         *   <li>ceiling：floor 撑出的保护区若超 ceiling，按整轮向前回缩，防「N 个巨型 turn」把保护撑爆。</li>
+         * </ul>
+         * ratio 为无余量 chars→tokens 密度。
+         */
+        static int resolveTailStart(List<Message> all, double ratio, int tokenBudget, int ceiling, int protectLastTurns) {
+            int n = all.size();
+            if (n == 0) return 0;
+            List<Integer> starts = turnStarts(all);            // 升序：每轮（user 非 observation）起点
+            if (starts.isEmpty()) return alignBoundary(all, n); // 无 user 轮（罕见）：全入 head 不保护
+            int last = starts.size() - 1;
+            int lastTurn = starts.get(last);
+
+            // byBudget：从最后一轮向前整轮累加，最多不超 tokenBudget（最后一轮无条件保留）。
+            int byBudget = lastTurn;
+            int acc = regionTokens(all, ratio, lastTurn, n);
+            for (int t = last - 1; t >= 0; t--) {
+                int s = starts.get(t), e = starts.get(t + 1);
+                int turnTok = regionTokens(all, ratio, s, e);
+                if (acc + turnTok > tokenBudget) break;
+                acc += turnTok;
+                byBudget = s;
+            }
+
+            int start = byBudget;
+            if (protectLastTurns > 0) {
+                int pos = Math.max(0, starts.size() - protectLastTurns);
+                int byTurns = starts.get(pos);
+                int ceil = ceiling > 0 ? ceiling : Integer.MAX_VALUE;
+                while (byTurns < lastTurn && regionTokens(all, ratio, byTurns, n) > ceil) {
+                    byTurns = starts.get(++pos);              // 整轮回缩，绝不回落到 lastTurn 之下
+                }
+                start = Math.min(byBudget, byTurns);          // 更小下标＝更大保护区＝max(预算, 轮数兜底)
+            }
+            return start;                                      // 已是轮起点，无需再对齐
+        }
+
+        /**
+         * 升序收集每轮起点：role==USER 且非 observation 的消息下标。
+         */
+        private static List<Integer> turnStarts(List<Message> all) {
+            List<Integer> out = new java.util.ArrayList<>();
+            for (int i = 0; i < all.size(); i++) {
+                Message m = all.get(i);
+                if (m.role() == Message.Role.USER && !m.isObservation()) out.add(i);
+            }
+            return out;
+        }
+
+        private static int regionTokens(List<Message> all, double ratio, int from, int to) {
+            int acc = 0;
+            for (int i = from; i < to; i++)
+                acc += TokenRatioEstimator.tokensOf(all.get(i).text().length(), ratio);
+            return acc;
+        }
+
         @Override
         public void compact(Ctx ctx, String sessionId, Task.Compaction task) throws Exception {
             List<Message> all = store.messages(sessionId);
@@ -152,28 +220,11 @@ public final class SummaryCompactor {
             int tailBudget = Math.max(ContextDefaults.DEF_TAIL_BUDGET_MIN,
                     Math.min(ContextDefaults.DEF_TAIL_BUDGET_MAX, usable / ContextDefaults.DEF_TAIL_BUDGET_DIVISOR));
 
-            // 1) 切 tail：以 user 消息为界，从新到旧累计不超预算（换算用无余量动态密度）。
+            // 1) 切 tail：保护区 = max(token预算, min(最近N轮, token上限))，按 user 轮对齐，绝不拆 tool↔observation 对。
             double ratio = currentRatio(store, sessionId);
-            int tailStart = all.size();
-            int acc = 0;
-            for (int i = all.size() - 1; i >= 0; i--) {
-                Message m = all.get(i);
-                acc += TokenRatioEstimator.tokensOf(m.text().length(), ratio);
-                if (m.role() == Message.Role.USER && !m.isObservation() && acc > tailBudget) {
-                    tailStart = i + 1;
-                    break;
-                }
-                if (acc > tailBudget) {
-                    tailStart = i + 1;
-                    break;
-                }
-            }
-            // 尾部保护兜底：token 预算切出的尾巴不足 protect_last_n 条时，回退到至少保护 N 条；
-            // 再沿边界对齐回退，确保切点不落在 tool_call↔observation 之间（否则拆开配对致 API 格式错误）。
-            if (protectLastN > 0) {
-                tailStart = Math.min(tailStart, all.size() - protectLastN);
-            }
-            tailStart = alignBoundary(all, tailStart);
+            int tailStart = resolveTailStart(all, ratio, tailBudget,
+                    tailCeilingTokens > 0 ? tailCeilingTokens : ContextDefaults.DEF_TAIL_CEILING_TOKENS,
+                    protectLastTurns);
             StringBuilder head = new StringBuilder();
             String previousSummary = null;
             for (int i = 0; i < tailStart; i++) {

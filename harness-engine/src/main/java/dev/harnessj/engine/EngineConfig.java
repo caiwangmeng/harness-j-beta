@@ -44,21 +44,24 @@ public record EngineConfig(
     }
 
     /**
-     * 压缩节 {@code compaction{auto,reserved,preserve_recent_tokens,prune,threshold,protect_last_n}}。[OC config.ts compaction][详细设计 §9]
+     * 压缩节 {@code compaction{auto,reserved,preserve_recent_tokens,prune,threshold,protect_last_turns,tail_ceiling_tokens}}。
+     * [OC config.ts compaction][详细设计 §9]
      *
      * @param auto                溢出是否自动触发 LLM 摘要压缩（false 时只能 /compact 手动）
      * @param reservedTokens      溢出判定预留空间；0 = 按 min(默认上限, maxOutputTokens) 计算
      * @param preserveRecentTokens prune 保护的最近 token 数
      * @param prune               循环退出后是否执行机械 prune 轨
      * @param threshold           触发压缩的水位线（占 context 比例）；0=关闭比例口径，纯按 reserved 溢出判定
-     * @param protectLastN        摘要轨尾部保护条数下限（token 预算不足时回退）；0=纯 token 预算
+     * @param protectLastTurns    摘要轨尾部保护轮数下限（floor），≥1 消灭尾部清零；0=纯 token 预算
+     * @param tailCeilingTokens   尾部保护区 token 上限（ceiling），轮数 floor 撑出的保护区超此即回缩；&lt;=0 取内置默认
      */
     public record Compaction(boolean auto, int reservedTokens, int preserveRecentTokens, boolean prune,
-                             double threshold, int protectLastN) {
+                             double threshold, int protectLastTurns, int tailCeilingTokens) {
 
         public static Compaction defaults() {
             return new Compaction(true, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, true,
-                    ContextDefaults.DEF_COMPACTION_THRESHOLD, ContextDefaults.DEF_COMPACTION_PROTECT_LAST_N);
+                    ContextDefaults.DEF_COMPACTION_THRESHOLD, ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS,
+                    ContextDefaults.DEF_TAIL_CEILING_TOKENS);
         }
 
         /** 生效的预留量（供溢出判定与摘要预算共用）。 */

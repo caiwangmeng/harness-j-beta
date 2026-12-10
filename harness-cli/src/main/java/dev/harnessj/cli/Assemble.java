@@ -109,7 +109,8 @@ public final class Assemble {
         ModelLimit compLimit = o.smallLimit != null ? o.smallLimit : limit;
         dev.harnessj.context.SummaryCompactor.CompactionService compaction =
                 new dev.harnessj.context.SummaryCompactor.Llm(llm, store, compLimit, compModel,
-                        r.compaction.reserved(compLimit), r.compaction.protectLastN());
+                        r.compaction.reserved(compLimit), r.compaction.protectLastTurns(),
+                        r.compaction.tailCeilingTokens());
 
         AgentEngine engine = new AgentEngine(llm, registry, store, permission, approvals, bus, cfg,
                 snapshots, compaction);
@@ -205,8 +206,10 @@ public final class Assemble {
                 c.prune() == null || c.prune(),
                 c.threshold() == null ? dev.harnessj.common.ContextDefaults.DEF_COMPACTION_THRESHOLD
                         : c.threshold(),
-                c.protectLastN() == null ? dev.harnessj.common.ContextDefaults.DEF_COMPACTION_PROTECT_LAST_N
-                        : c.protectLastN());
+                c.protectLastTurns() == null ? dev.harnessj.common.ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS
+                        : c.protectLastTurns(),
+                c.tailCeilingTokens() == null ? dev.harnessj.common.ContextDefaults.DEF_TAIL_CEILING_TOKENS
+                        : c.tailCeilingTokens());
     }
 
     /** mock：无网络 demo（顶层 permission/compaction 节仍然生效）。 */
