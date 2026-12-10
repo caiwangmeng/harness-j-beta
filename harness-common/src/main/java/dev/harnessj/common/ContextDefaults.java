@@ -26,8 +26,10 @@ public final class ContextDefaults {
     public static final double DEF_COMPACTION_THRESHOLD = 0.6;
     /** 尾部保护轮数下限（floor）：保护区至少覆盖最近 N 个 user 轮。≥1 可消灭「单条巨型消息→尾部清零」。0=纯 token 预算。 */
     public static final int DEF_COMPACTION_PROTECT_LAST_TURNS = 2;
-    /** 尾部保护区 token 上限（ceiling）：轮数 floor 撑出的保护区不得超过此值，防「N 个巨型 turn」把保护撑爆。 */
-    public static final int DEF_TAIL_CEILING_TOKENS = 16_000;
+    /** tail 默认预算 = usable × 该比例（软目标）。可被 compaction.tail_budget_ratio 覆盖，绝对值 tail_budget_tokens 优先。 */
+    public static final double DEF_TAIL_BUDGET_RATIO = 0.10;
+    /** tail 保护区上限（ceiling）= usable × 该比例。可被 tail_ceiling_ratio 覆盖，绝对值 tail_ceiling_tokens 优先。 */
+    public static final double DEF_TAIL_CEILING_RATIO = 0.20;
     /** prune 保护最近 token。 */
     public static final int DEF_PRUNE_PROTECT_TOKENS = 40_000;
     /** prune 候选下限 token。 */
@@ -42,12 +44,8 @@ public final class ContextDefaults {
     public static final int DEF_SUMMARY_TOOL_SAMPLE_CHARS = 2000;
     /** 摘要可用预算下限（tokens）。 */
     public static final int DEF_SUMMARY_USABLE_MIN_TOKENS = 8_000;
-    /** tail 预算下限（tokens）。 */
+    /** tail 预算下限（tokens）：usable 很小时 tailBudget 至少保这么多。 */
     public static final int DEF_TAIL_BUDGET_MIN = 2_000;
-    /** tail 预算上限（tokens）。 */
-    public static final int DEF_TAIL_BUDGET_MAX = 8_000;
-    /** tail 预算 = usable / 该除数。 */
-    public static final int DEF_TAIL_BUDGET_DIVISOR = 4;
 
     // ---- token 估算 ----
     /** 字符≈token 除数（英文~4 字符/tk）。静态兜底口径，动态 ratio 上线后仅余摘要头尾截断等处引用。 */

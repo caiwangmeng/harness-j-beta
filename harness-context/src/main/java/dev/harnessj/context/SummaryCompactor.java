@@ -87,31 +87,41 @@ public final class SummaryCompactor {
         private final String model;
         private final int reservedTokens;
         private final int protectLastTurns;
+        private final double tailBudgetRatio;
+        private final double tailCeilingRatio;
+        private final int tailBudgetTokens;
         private final int tailCeilingTokens;
 
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model) {
-            this(llm, store, limit, model, 0,
-                    ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS, ContextDefaults.DEF_TAIL_CEILING_TOKENS);
+            this(llm, store, limit, model, 0, ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS,
+                    ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0);
         }
 
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens) {
-            this(llm, store, limit, model, reservedTokens,
-                    ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS, ContextDefaults.DEF_TAIL_CEILING_TOKENS);
+            this(llm, store, limit, model, reservedTokens, ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS,
+                    ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0);
         }
 
         /**
          * @param reservedTokens    compaction.reserved（溢出/摘要预算的预留空间），&lt;=0 用默认口径
          * @param protectLastTurns  compaction.protect_last_turns（尾部保护轮数 floor），&lt;=0 纯按 token 预算切尾
-         * @param tailCeilingTokens compaction.tail_ceiling_tokens（尾部保护区 token 上限），&lt;=0 取内置默认
+         * @param tailBudgetRatio   tail 软目标 = usable×该比例（compaction.tail_budget_ratio）
+         * @param tailCeilingRatio  tail 上限 ceiling = usable×该比例（compaction.tail_ceiling_ratio）
+         * @param tailBudgetTokens  &gt;0 时覆盖比例，tailBudget 取该绝对 token 值
+         * @param tailCeilingTokens &gt;0 时覆盖比例，ceiling 取该绝对 token 值
          */
         public Llm(LlmClient llm, SessionStore store, ModelLimit limit, String model, int reservedTokens,
-                   int protectLastTurns, int tailCeilingTokens) {
+                   int protectLastTurns, double tailBudgetRatio, double tailCeilingRatio,
+                   int tailBudgetTokens, int tailCeilingTokens) {
             this.llm = llm;
             this.store = store;
             this.limit = limit;
             this.model = model;
             this.reservedTokens = reservedTokens;
             this.protectLastTurns = protectLastTurns;
+            this.tailBudgetRatio = tailBudgetRatio;
+            this.tailCeilingRatio = tailCeilingRatio;
+            this.tailBudgetTokens = tailBudgetTokens;
             this.tailCeilingTokens = tailCeilingTokens;
         }
 
@@ -145,6 +155,25 @@ public final class SummaryCompactor {
                 i--;
             }
             return i;
+        }
+
+        /**
+         * 由 usable 推导 tail 软目标预算与 ceiling：
+         * <ul>
+         *   <li>budget = absOverride&gt;0 ? abs : max(DEF_TAIL_BUDGET_MIN, ceil(usable×ratio))，夹到 ≤usable。</li>
+         *   <li>ceiling = absOverride&gt;0 ? abs : ceil(usable×ratio)，夹到 [budget, usable]。</li>
+         * </ul>
+         * 返回 int[]{tailBudget, tailCeiling}，满足不变式 {@code 1 ≤ tailBudget ≤ tailCeiling ≤ usable}。
+         */
+        static int[] resolveTailBudgets(int usable, double budgetRatio, double ceilingRatio,
+                                        int budgetTokens, int ceilingTokens) {
+            int u = Math.max(1, usable);
+            int budget = budgetTokens > 0 ? budgetTokens
+                    : Math.max(ContextDefaults.DEF_TAIL_BUDGET_MIN, (int) Math.ceil(u * budgetRatio));
+            budget = Math.min(budget, u);
+            int ceiling = ceilingTokens > 0 ? ceilingTokens : (int) Math.ceil(u * ceilingRatio);
+            ceiling = Math.max(budget, Math.min(ceiling, u));   // 保证 tailBudget ≤ ceiling ≤ usable
+            return new int[]{budget, ceiling};
         }
 
         /**
@@ -217,14 +246,14 @@ public final class SummaryCompactor {
                     : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, limit.maxOutputTokens());
             int usable = Math.max(ContextDefaults.DEF_SUMMARY_USABLE_MIN_TOKENS,
                     (limit.context() > 0 ? limit.context() : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW) - reserved);
-            int tailBudget = Math.max(ContextDefaults.DEF_TAIL_BUDGET_MIN,
-                    Math.min(ContextDefaults.DEF_TAIL_BUDGET_MAX, usable / ContextDefaults.DEF_TAIL_BUDGET_DIVISOR));
+            // tail 预算（软目标）与 ceiling（上限）：默认按 usable 比例自适应，绝对值(&gt;0)覆盖，并守住
+            // 不变式 tailBudget ≤ ceiling ≤ usable。
+            int[] tailPair = resolveTailBudgets(usable, tailBudgetRatio, tailCeilingRatio, tailBudgetTokens, tailCeilingTokens);
+            int tailBudget = tailPair[0], tailCeiling = tailPair[1];
 
-            // 1) 切 tail：保护区 = max(token预算, min(最近N轮, token上限))，按 user 轮对齐，绝不拆 tool↔observation 对。
+            // 1) 切 tail：保护区 = max(token预算, min(最近N轮, ceiling))，整轮对齐，绝不拆 tool↔observation 对。
             double ratio = currentRatio(store, sessionId);
-            int tailStart = resolveTailStart(all, ratio, tailBudget,
-                    tailCeilingTokens > 0 ? tailCeilingTokens : ContextDefaults.DEF_TAIL_CEILING_TOKENS,
-                    protectLastTurns);
+            int tailStart = resolveTailStart(all, ratio, tailBudget, tailCeiling, protectLastTurns);
             StringBuilder head = new StringBuilder();
             String previousSummary = null;
             for (int i = 0; i < tailStart; i++) {

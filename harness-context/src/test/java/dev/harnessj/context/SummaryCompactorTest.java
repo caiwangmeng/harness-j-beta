@@ -111,4 +111,37 @@ class SummaryCompactorTest {
         List<Message> all = List.of(Message.assistant("0"), obs("1", "c1"));
         assertEquals(2, SummaryCompactor.Llm.resolveTailStart(all, 1.0, 100, 16_000, 2));
     }
+
+    // ---- resolveTailBudgets：按 usable 比例自适应 + 绝对值覆盖 + 不变式 ----
+
+    @Test
+    void tail按usable比例推导() {
+        // 1M 窗口 usable=960000：budget=×0.1=96000，ceiling=×0.2=192000。
+        int[] bc = SummaryCompactor.Llm.resolveTailBudgets(960_000, 0.10, 0.20, 0, 0);
+        assertEquals(96_000, bc[0]);
+        assertEquals(192_000, bc[1]);
+        // 128k 窗口 usable=108000：budget=10800，ceiling=21600。
+        int[] b2 = SummaryCompactor.Llm.resolveTailBudgets(108_000, 0.10, 0.20, 0, 0);
+        assertEquals(10_800, b2[0]);
+        assertEquals(21_600, b2[1]);
+    }
+
+    @Test
+    void 绝对值覆盖比例() {
+        int[] bc = SummaryCompactor.Llm.resolveTailBudgets(960_000, 0.10, 0.20, 30_000, 200_000);
+        assertEquals(30_000, bc[0]);
+        assertEquals(200_000, bc[1]);
+    }
+
+    @Test
+    void 不变式budget小于等于ceiling小于等于usable() {
+        // 比例乱填（budget 比 ceiling 还大）也要被夹回 tailBudget≤ceiling≤usable。
+        int[] bc = SummaryCompactor.Llm.resolveTailBudgets(1000, 0.9, 0.1, 0, 0);
+        assertTrue(bc[0] <= bc[1] && bc[1] <= 1000 && bc[0] >= 1,
+                "budget=" + bc[0] + " ceiling=" + bc[1]);
+        // 极小 usable：仍 ≥1 且 budget=ceiling=usable。
+        int[] tiny = SummaryCompactor.Llm.resolveTailBudgets(1, 0.10, 0.20, 0, 0);
+        assertEquals(1, tiny[0]);
+        assertEquals(1, tiny[1]);
+    }
 }

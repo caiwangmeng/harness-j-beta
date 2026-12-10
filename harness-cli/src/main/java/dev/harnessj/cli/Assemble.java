@@ -110,7 +110,8 @@ public final class Assemble {
         dev.harnessj.context.SummaryCompactor.CompactionService compaction =
                 new dev.harnessj.context.SummaryCompactor.Llm(llm, store, compLimit, compModel,
                         r.compaction.reserved(compLimit), r.compaction.protectLastTurns(),
-                        r.compaction.tailCeilingTokens());
+                        r.compaction.tailBudgetRatio(), r.compaction.tailCeilingRatio(),
+                        r.compaction.tailBudgetTokens(), r.compaction.tailCeilingTokens());
 
         AgentEngine engine = new AgentEngine(llm, registry, store, permission, approvals, bus, cfg,
                 snapshots, compaction);
@@ -208,8 +209,12 @@ public final class Assemble {
                         : c.threshold(),
                 c.protectLastTurns() == null ? dev.harnessj.common.ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS
                         : c.protectLastTurns(),
-                c.tailCeilingTokens() == null ? dev.harnessj.common.ContextDefaults.DEF_TAIL_CEILING_TOKENS
-                        : c.tailCeilingTokens());
+                c.tailBudgetRatio() == null ? dev.harnessj.common.ContextDefaults.DEF_TAIL_BUDGET_RATIO
+                        : c.tailBudgetRatio(),
+                c.tailCeilingRatio() == null ? dev.harnessj.common.ContextDefaults.DEF_TAIL_CEILING_RATIO
+                        : c.tailCeilingRatio(),
+                c.tailBudgetTokens() == null ? 0 : c.tailBudgetTokens(),
+                c.tailCeilingTokens() == null ? 0 : c.tailCeilingTokens());
     }
 
     /** mock：无网络 demo（顶层 permission/compaction 节仍然生效）。 */

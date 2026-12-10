@@ -55,7 +55,8 @@ public final class ModelConfig {
 
     /** compaction 节合并结果；字段为 null 表示该层未声明，由装配层取默认值。 */
     public record CompactionCfg(Boolean auto, Integer reserved, Integer preserveRecentTokens, Boolean prune,
-                                Double threshold, Integer protectLastTurns, Integer tailCeilingTokens) {
+                                Double threshold, Integer protectLastTurns, Double tailBudgetRatio,
+                                Double tailCeilingRatio, Integer tailBudgetTokens, Integer tailCeilingTokens) {
     }
 
     /** 解析出的可装配信息：一条 provider+model 的完整绑定（含该模型的 permission/compaction 生效值）。 */
@@ -304,8 +305,9 @@ public final class ModelConfig {
     /** 多层 compaction 节合并：后层的显式字段覆盖前层。 */
     private static CompactionCfg compactionCfg(JsonNode... layers) {
         Boolean auto = null, prune = null;
-        Integer reserved = null, preserve = null, protectLastTurns = null, tailCeiling = null;
-        Double threshold = null;
+        Integer reserved = null, preserve = null, protectLastTurns = null;
+        Integer budgetTokens = null, ceilingTokens = null;
+        Double threshold = null, budgetRatio = null, ceilingRatio = null;
         for (JsonNode n : layers) {
             if (n == null || !n.isObject()) continue;
             if (n.hasNonNull("auto")) auto = n.get("auto").asBoolean();
@@ -315,14 +317,21 @@ public final class ModelConfig {
             // 尾部保护：语义为「轮」，兼容旧 protect_last_n 键名（同样按轮解释）。
             Integer turns = intField(n, "protect_last_turns", "protectLastTurns", "protect_last_n", "protectLastN");
             if (turns != null) protectLastTurns = turns;
-            Integer ceil = intField(n, "tail_ceiling_tokens", "tailCeilingTokens");
-            if (ceil != null) tailCeiling = ceil;
+            Double br = doubleField(n, "tail_budget_ratio", "tailBudgetRatio");
+            if (br != null) budgetRatio = br;
+            Double cr = doubleField(n, "tail_ceiling_ratio", "tailCeilingRatio");
+            if (cr != null) ceilingRatio = cr;
+            Integer bt = intField(n, "tail_budget_tokens", "tailBudgetTokens");
+            if (bt != null) budgetTokens = bt;
+            Integer ct = intField(n, "tail_ceiling_tokens", "tailCeilingTokens");
+            if (ct != null) ceilingTokens = ct;
             JsonNode p = n.hasNonNull("preserve_recent_tokens") ? n.get("preserve_recent_tokens")
                     : n.get("preserveRecentTokens");
             if (p == null) p = n.get("preserve_recent");
             if (p != null && p.isNumber()) preserve = p.asInt();
         }
-        return new CompactionCfg(auto, reserved, preserve, prune, threshold, protectLastTurns, tailCeiling);
+        return new CompactionCfg(auto, reserved, preserve, prune, threshold, protectLastTurns,
+                budgetRatio, ceilingRatio, budgetTokens, ceilingTokens);
     }
 
     /** 依次取第一个存在的数字字段（snake_case / camelCase 别名共用），全无则 null。 */
@@ -330,6 +339,15 @@ public final class ModelConfig {
         for (String k : keys) {
             JsonNode v = n.get(k);
             if (v != null && v.isNumber()) return v.asInt();
+        }
+        return null;
+    }
+
+    /** 同上，取 double（用于比例口径字段）。 */
+    private static Double doubleField(JsonNode n, String... keys) {
+        for (String k : keys) {
+            JsonNode v = n.get(k);
+            if (v != null && v.isNumber()) return v.asDouble();
         }
         return null;
     }

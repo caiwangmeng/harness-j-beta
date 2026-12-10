@@ -44,7 +44,8 @@ public record EngineConfig(
     }
 
     /**
-     * 压缩节 {@code compaction{auto,reserved,preserve_recent_tokens,prune,threshold,protect_last_turns,tail_ceiling_tokens}}。
+     * 压缩节 {@code compaction{auto,reserved,preserve_recent_tokens,prune,threshold,protect_last_turns,
+     * tail_budget_ratio,tail_ceiling_ratio,tail_budget_tokens,tail_ceiling_tokens}}。
      * [OC config.ts compaction][详细设计 §9]
      *
      * @param auto                溢出是否自动触发 LLM 摘要压缩（false 时只能 /compact 手动）
@@ -53,15 +54,19 @@ public record EngineConfig(
      * @param prune               循环退出后是否执行机械 prune 轨
      * @param threshold           触发压缩的水位线（占 context 比例）；0=关闭比例口径，纯按 reserved 溢出判定
      * @param protectLastTurns    摘要轨尾部保护轮数下限（floor），≥1 消灭尾部清零；0=纯 token 预算
-     * @param tailCeilingTokens   尾部保护区 token 上限（ceiling），轮数 floor 撑出的保护区超此即回缩；&lt;=0 取内置默认
+     * @param tailBudgetRatio     tail 软目标 = usable×该比例
+     * @param tailCeilingRatio    tail 保护区上限 ceiling = usable×该比例
+     * @param tailBudgetTokens    &gt;0 时覆盖比例，tailBudget 取该绝对 token 值
+     * @param tailCeilingTokens   &gt;0 时覆盖比例，ceiling 取该绝对 token 值
      */
     public record Compaction(boolean auto, int reservedTokens, int preserveRecentTokens, boolean prune,
-                             double threshold, int protectLastTurns, int tailCeilingTokens) {
+                             double threshold, int protectLastTurns, double tailBudgetRatio, double tailCeilingRatio,
+                             int tailBudgetTokens, int tailCeilingTokens) {
 
         public static Compaction defaults() {
             return new Compaction(true, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, true,
                     ContextDefaults.DEF_COMPACTION_THRESHOLD, ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS,
-                    ContextDefaults.DEF_TAIL_CEILING_TOKENS);
+                    ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0);
         }
 
         /** 生效的预留量（供溢出判定与摘要预算共用）。 */

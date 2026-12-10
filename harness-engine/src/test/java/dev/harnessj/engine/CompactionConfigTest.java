@@ -76,7 +76,8 @@ class CompactionConfigTest {
     }
 
     private static EngineConfig.Compaction cmp(boolean auto) {
-        return new EngineConfig.Compaction(auto, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, false, 0.0, 0, 0);
+        return new EngineConfig.Compaction(auto, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, false, 0.0, 0,
+                ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0);
     }
 
     @Test
