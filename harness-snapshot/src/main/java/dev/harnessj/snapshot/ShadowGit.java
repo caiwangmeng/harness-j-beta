@@ -20,6 +20,7 @@ public final class ShadowGit implements SnapshotHook {
     private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(ShadowGit.class);
 
     private final Path workTree;
+    private final Path dataDir;
     private final Path gitDir;
     private volatile String head;
     private volatile boolean inited;
@@ -27,6 +28,7 @@ public final class ShadowGit implements SnapshotHook {
 
     public ShadowGit(Path workDir, Path dataDir) {
         this.workTree = workDir.toAbsolutePath();
+        this.dataDir = dataDir.toAbsolutePath();
         String hash = Integer.toHexString(workTree.toString().hashCode());
         this.gitDir = dataDir.resolve(SnapshotDefaults.DEF_SNAPSHOT_SUBDIR).resolve(hash);
     }
@@ -82,7 +84,29 @@ public final class ShadowGit implements SnapshotHook {
                 Files.writeString(info.resolve("alternates"), userObjects.toString() + "\n", StandardCharsets.UTF_8);
             }
         }
+        ensureExclude();
         inited = true;
+    }
+
+    private void ensureExclude() throws IOException {
+        Path info = gitDir.resolve("info");
+        Files.createDirectories(info);
+        Path exclude = info.resolve("exclude");
+        String cur = Files.exists(exclude) ? Files.readString(exclude, StandardCharsets.UTF_8) : "";
+        List<String> patterns = new ArrayList<>();
+        if (dataDir.startsWith(workTree)) {
+            String rel = workTree.relativize(dataDir).toString();
+            if (!rel.isEmpty()) patterns.add(rel + "/");
+        }
+        patterns.add("node_modules/");
+        StringBuilder add = new StringBuilder();
+        for (String p : patterns) {
+            if (!cur.contains(p)) add.append(p).append('\n');
+        }
+        if (add.length() > 0) {
+            String sep = cur.isEmpty() || cur.endsWith("\n") ? "" : "\n";
+            Files.writeString(exclude, cur + sep + add, StandardCharsets.UTF_8);
+        }
     }
 
     /**
@@ -91,15 +115,7 @@ public final class ShadowGit implements SnapshotHook {
     private String runRaw(Path cwd, String... cmd) throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(cwd.toFile());
-        pb.redirectErrorStream(true);
-        Process p = pb.start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (!p.waitFor(SnapshotDefaults.DEF_GIT_INIT_TIMEOUT_SEC, java.util.concurrent.TimeUnit.SECONDS)) {
-            p.destroyForcibly();
-            throw new IOException("git init timeout");
-        }
-        if (p.exitValue() != 0) throw new IOException("git init fail: " + out);
-        return out;
+        return exec(pb, SnapshotDefaults.DEF_GIT_INIT_TIMEOUT_SEC, cmd);
     }
 
     /**
@@ -158,15 +174,26 @@ public final class ShadowGit implements SnapshotHook {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.environment().put("GIT_DIR", gitDir.toString());
         pb.environment().put("GIT_WORK_TREE", workTree.toString());
-        pb.redirectErrorStream(true);
-        Process p = pb.start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (!p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)) {
-            p.descendants().forEach(ProcessHandle::destroyForcibly);
-            p.destroyForcibly();
-            throw new IOException("git timeout: " + String.join(" ", cmd));
+        return exec(pb, timeoutSec, cmd);
+    }
+
+    private String exec(ProcessBuilder pb, long timeoutSec, String... cmd) throws IOException, InterruptedException {
+        Path outFile = Files.createTempFile("harness-git-", ".out");
+        try {
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(outFile.toFile());
+            Process p = pb.start();
+            if (!p.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.descendants().forEach(ProcessHandle::destroyForcibly);
+                p.destroyForcibly();
+                p.waitFor();
+                throw new IOException("git timeout: " + String.join(" ", cmd));
+            }
+            String out = Files.readString(outFile, StandardCharsets.UTF_8);
+            if (p.exitValue() != 0) throw new IOException("git fail(" + p.exitValue() + "): " + out);
+            return out;
+        } finally {
+            Files.deleteIfExists(outFile);
         }
-        if (p.exitValue() != 0) throw new IOException("git fail(" + p.exitValue() + "): " + out);
-        return out;
     }
 }
