@@ -127,7 +127,9 @@ class CompactionObservabilityTest {
         EngineConfig cfg = new EngineConfig("mock", new ModelLimit(10_000, 0, 2_000), dir,
                 false, false, 3, 1_000L, false,
                 new EngineConfig.Compaction(true, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, false, 0.0, 0,
-                        ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0));
+                        ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0,
+                        ContextDefaults.DEF_VIEW_WATERMARK_RATIO, ContextDefaults.DEF_VIEW_PROTECT_TURNS,
+                        ContextDefaults.DEF_PRUNE_PROTECT_RATIO));
         AgentEngine engine = new AgentEngine(llm, reg, store, new DefaultPermissionEngine(RuleSet.yolo()),
                 new ApprovalManager(bus), bus, cfg, SnapshotHook.noop(), spy);
 

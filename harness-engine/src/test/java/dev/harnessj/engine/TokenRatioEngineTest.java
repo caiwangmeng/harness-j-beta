@@ -104,7 +104,9 @@ class TokenRatioEngineTest {
 
     private static EngineConfig.Compaction cmp(boolean auto) {
         return new EngineConfig.Compaction(auto, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, false, 0.0, 0,
-                ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0);
+                ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0,
+                ContextDefaults.DEF_VIEW_WATERMARK_RATIO, ContextDefaults.DEF_VIEW_PROTECT_TURNS,
+                ContextDefaults.DEF_PRUNE_PROTECT_RATIO);
     }
 
     @Test
@@ -136,8 +138,8 @@ class TokenRatioEngineTest {
     void 纯usage未溢出但增量顶线_发送前触发压缩() {
         // usable = 12000 - reserved(2000) = 10000；turn1 promptTokens=8500 < 10000（旧 total 口径同样不触发）。
         ModelLimit limit = new ModelLimit(12_000, 0, 2_000);
-        assertEquals(10_000, Overflow.usableTokens(limit, limit.maxOutputTokens(), 0));
-        assertTrue(8_500 < Overflow.usableTokens(limit, limit.maxOutputTokens(), 0),
+        assertEquals(10_000, Overflow.usableTokens(limit, limit.maxOutputTokens(), 0, 0.0));
+        assertTrue(8_500 < Overflow.usableTokens(limit, limit.maxOutputTokens(), 0, 0.0),
                 "实测 prompt 本身不溢出，触发只可能来自增量");
 
         MockLlmClient llm = new MockLlmClient()

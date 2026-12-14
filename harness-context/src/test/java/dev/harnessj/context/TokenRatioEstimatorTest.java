@@ -80,7 +80,7 @@ class TokenRatioEstimatorTest {
     void 方案端到端示例_第5步触发压缩() {
         // context=200000, reserved=20000 → usable=180000
         ModelLimit limit = new ModelLimit(200_000, 0, 64_000);
-        assertEquals(180_000, Overflow.usableTokens(limit, 64_000, 20_000));
+        assertEquals(180_000, Overflow.usableTokens(limit, 64_000, 20_000, 0.0));
 
         TokenRatioEstimator e = TokenRatioEstimator.coldStart();
         e.sample(3_000, 750);
@@ -90,12 +90,12 @@ class TokenRatioEstimatorTest {
 
         // 上一轮实测 prompt=170000（output/reasoning 不入基线）：无增量时不溢出
         Message.Usage usage = new Message.Usage(170_000, 500, 0, 0, 0);
-        assertFalse(Overflow.isOverflow(usage, limit, 64_000, 20_000));
+        assertFalse(Overflow.isOverflow(usage, limit, 64_000, 20_000, 0, 0.0));
 
         // 新工具输出等增量 deltaChars=30000 → 判定溢出（原值 170000+10984=180984 亦已越线，未漏判）
         long delta = 30_000;
-        assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estDeltaWithMargin(delta)));
-        assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estTokens(delta)));
+        assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estDeltaWithMargin(delta), 0.0));
+        assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estTokens(delta), 0.0));
     }
 
     @Test
@@ -104,8 +104,8 @@ class TokenRatioEstimatorTest {
         Message.Usage usage = new Message.Usage(170_000, 10, 0, 0, 0); // prompt=170000
         TokenRatioEstimator e = new TokenRatioEstimator(366, 1_000);       // ratio=0.366
         // deltaChars=27050：原值 9901 → 179901 未越线；×1.15=11386 → 181386 越线（余量兜住漏判）
-        assertFalse(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estTokens(27_050)));
-        assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estDeltaWithMargin(27_050)));
+        assertFalse(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estTokens(27_050), 0.0));
+        assertTrue(Overflow.isOverflow(usage, limit, 64_000, 20_000, e.estDeltaWithMargin(27_050), 0.0));
     }
 
     @Test
