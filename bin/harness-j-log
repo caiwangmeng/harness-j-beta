@@ -5,14 +5,54 @@
 #   harness-j-log db [n]     查会话事件表（SQLite event 表，默认 20 条）
 #   harness-j-log trace      最近 3 个 trace 文件
 #   harness-j-log gc [n]     看 JVM GC 日志尾部（默认 30 行，含堆回落）
+#   harness-j-log probe [n]  看进程自述（harness-probe-agent）：心跳/告警 + 最新体征快照 JSON
+#   harness-j-log crash      看 JVM 崩溃现场：hs_err / heap dump（大小与时间，最新的尾部 40 行）
+#   harness-j-log jfr        JFR 录像概览（jdk.jfr 的 jfr 工具，需 JDK 21）
 LOG="${HARNESS_LOG_FILE:-$HOME/.harness-j.log}"
 WS="${HARNESS_WORKSPACE:-$PWD}"
 DB="$WS/.harness/harness.db"
 GCLOG_DIR="${HARNESS_LOG_DIR:-$HOME/.harness/logs}"
+PROBE_DIR="${HARNESS_PROBE_DIR:-$GCLOG_DIR}"
+
+jfr_bin() {   # 依次：PATH → JAVA_HOME → 工程 resolve-jdk.sh；拿不到返回空
+  command -v jfr 2>/dev/null && return 0
+  [ -x "${JAVA_HOME:-}/bin/jfr" ] && { printf '%s' "$JAVA_HOME/bin/jfr"; return 0; }
+  local home="${HARNESS_J_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+  [ -f "$home/bin/resolve-jdk.sh" ] || return 0
+  ( . "$home/bin/resolve-jdk.sh" >/dev/null 2>&1
+    [ -n "${JAVA_BIN:-}" ] && printf '%s' "$(dirname "$JAVA_BIN")/jfr" ) 2>/dev/null
+}
+
 case "${1:-50}" in
   follow|f) tail -f "$LOG" ;;
   gc)  LATEST=$(ls -t "$GCLOG_DIR"/gc-*.log 2>/dev/null | head -1)
        if [ -n "$LATEST" ]; then echo "# $LATEST"; tail -"${2:-30}" "$LATEST"; else echo "无 GC 日志: $GCLOG_DIR"; fi ;;
+  probe) LATEST=$(ls -t "$PROBE_DIR"/probe-*.log 2>/dev/null | head -1)
+       if [ -z "$LATEST" ]; then
+         echo "无探针日志: ${PROBE_DIR}probe-<pid>.log（探针未启用？看 bin/jvm-opts.sh 的 -javaagent 与 HARNESS_PROBE）"
+       else
+         echo "# $LATEST"; tail -"${2:-40}" "$LATEST"
+       fi
+       SNAP="$PROBE_DIR/probe.json"
+       if [ -f "$SNAP" ]; then
+         echo "# $SNAP (改于 $(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$SNAP" 2>/dev/null))"
+         if command -v python3 >/dev/null; then python3 -m json.tool "$SNAP" 2>/dev/null || cat "$SNAP"
+         else cat "$SNAP"; fi
+       fi ;;
+  crash) FILES=$(ls -t "$GCLOG_DIR"/hs_err*.log "$GCLOG_DIR"/*.hprof 2>/dev/null)
+       if [ -z "$FILES" ]; then echo "无崩溃现场: ${GCLOG_DIR}（hs_err*.log / *.hprof 都没生成＝JVM 没崩过）"; else
+         echo "# 大小与时间（新→旧）"; ls -lht $FILES | awk '{print "  "$5"  "$6" "$7" "$8"  "$9}'
+         NEWEST=$(echo "$FILES" | head -1)
+         case "$NEWEST" in
+           *.hprof) echo "# $NEWEST 是 heap dump，用 MAT/JVisualVM 打开；命令行速览：jhsdb jmap --histo --core ... 或 jmap -histo <pid>" ;;
+           *) echo "# 最新 $NEWEST 尾部"; tail -40 "$NEWEST" ;;
+         esac
+       fi ;;
+  jfr)  J=$(ls -t "$GCLOG_DIR"/*.jfr 2>/dev/null | head -1)
+        B=$(jfr_bin)
+        if [ -z "$J" ]; then echo "无 JFR 录像: $GCLOG_DIR/*.jfr（serve 档位才有，见 bin/jvm-opts.sh）"
+        elif [ -z "$B" ]; then echo "未找到 jfr 工具（需要 JDK 21：JAVA_HOME 或 bin/resolve-jdk.sh）；录像在 $J"
+        else echo "# $J"; "$B" summary "$J" 2>&1 | head -40; fi ;;
   db)  if command -v sqlite3 >/dev/null && [ -f "$DB" ]; then
          sqlite3 "$DB" "select datetime(ts/1000,'unixepoch','localtime') t, type, substr(payload,1,90) from event order by seq desc limit ${2:-20};"
        else echo "无 sqlite3 或库不存在: $DB"; fi ;;

@@ -82,6 +82,14 @@
 | 工具失败 / 权限 deny / 人工拒绝 / doom_loop | `engine/AgentEngine` | WARN | tool, reason, blocked, args 摘要(脱敏) |
 | 事件订阅者异常 | `event/EventBus` | ERROR | 订阅者异常本身 |
 | 配置层级与非法项 | `cli/ModelConfig` | INFO/WARN | 生效文件链、被忽略的节 |
+| **进程开机自述** | `d-impl/harness-probe-agent/BootReport` | INFO（崩溃/未干净退出为 WARN） | pid/java/cpu、生效 JVM 参数、heap 上限、gcLog/jfr/hsErr 路径、上次是否硬退出、遗留崩溃现场大小与时间 |
+| **进程心跳读数** | 同上 `Heartbeat` | INFO | `up heap=used/committed/max(%) meta code direct buf fd threads gc cpu load`（变化不足则静默，最长 10 拍必打） |
+| **进程越水位** | 同上 `Alarm` | WARN/ERROR | heap 70/85%、committed 未回落、Metaspace/CodeCache/direct/fd 逼近、两拍 GC 占比、死锁线程名；同源 600s 冷却 |
+| **未捕获异常兜底** | 同上 `Ueh` | ERROR | 线程名（虚拟未命名显式标注）、异常类、顶部帧、有界栈；原有处理器仍被调用 |
+| **进程退出遗言** | 同上 `ExitReport` | INFO | `up ticks alarms sources reason`；同时反射 `Logs.shutdown()` 收尾 bufferedIO |
+
+> 进程级四条走探针自己的 `probe-<pid>.log`，**不经门面**（理由见 CR-11.2 与 README「进程自述探针」：
+> 门面的 Console appender 在首次写入时绑定 `System.err`，预主阶段调用会把全进程日志从会话 tee 里摘走）。
 
 ### 1.7 新增观测节点的验收方式
 
@@ -97,6 +105,7 @@
 - 破环只用接口反转：`AgentRunner` / `AskGateway` / `QuestionGateway` / `TodoSink` / `CompactionService` 这类网关接口，由上层注入实现，下层不反向依赖上层。
 - 观测类能力以**装饰器**插入（`CostTracker implements LlmClient`），引擎不依赖观测模块。
 - 新模块必须同时回答两件事：**谁允许依赖我**、**我在默认级别是否可观测**（`Assemble` 打一行装配 INFO）。
+- 「契约 / 实现」不得与核心代码同目录混放，物理落位见 **CR-11**。
 
 ---
 
@@ -124,8 +133,8 @@ import org.apache.logging.log4j.*;                              // 只允许出�
 LoggerFactory.getLogger(...) / System.err.println(...)          // 诊断用途一律走门面
 ```
 
-- 门面 = `dev.harnessj.log`，纯 JDK，**任何模块可依赖，自己零依赖**。
-- 实现 = `harness-log-log4j2`，只在装配层（`harness-cli`）以 `runtime` 引入；删掉这一行，日志自动退回内置 `simple`（stderr），工程照常跑——这是门面是否真的隔离的试金石。
+- 门面 = `dev.harnessj.log`（模块目录 `d-interface/harness-log`），纯 JDK，**任何模块可依赖，自己零依赖**。
+- 实现 = `d-impl/harness-log-log4j2`，只在装配层（`harness-cli`）以 `runtime` 引入；删掉这一行，日志自动退回内置 `simple`（stderr），工程照常跑——这是门面是否真的隔离的试金石（同款试金石见 CR-11）。
 - 级别唯一真源：`HARNESS_LOG` / `-Dharness.log.level` / `--log-level`，语法 `info,dev.harnessj.context=debug`（前缀最长匹配）。实现方配置不得比它更严（`Log4j2Provider` 已按门面 `minimum()` 同步 root）。
 - 上下文维度用**不可变视图** `log.with(k,v)` 显式传递（可塞进 `Ctx`），**不用 MDC/ThreadLocal**——`EventBus` 在虚拟线程上派发，ThreadLocal 既会丢也白占内存。
 
@@ -185,6 +194,38 @@ LoggerFactory.getLogger(...) / System.err.println(...)          // 诊断用途�
 
 ---
 
+## CR-11 依赖层与核心代码物理隔离（契约 / 实现分目录）
+
+> 一句话：**契约、实现、核心，三者不放在同一个目录层级里。** 核心目录 `harness-*` 只留引擎本体；跨层可复用的契约进 `d-interface/`，可拆走的产品进 `d-impl/`。
+
+### 11.1 三个落位
+
+| 目录 | 放什么 | 允许依赖 | 整目录删掉之后 |
+|---|---|---|---|
+| `d-interface/` | 契约层：纯接口、门面、维度常量、无行为注册表 | 只 `java.*` / `jdk.*` / 同层其他契约 | **编译不过**（有人真在用），说明它是契约不是装饰 |
+| `d-impl/` | 可插拔实现：日志实现、进程探针、未来的导出器 | `d-interface` + 自己在 `harness-deps` 注册的第三方 | **静默降级**（log4j2 缺→`simple`；probe 缺→无进程自述），核心照常跑 |
+| 根目录 `harness-*` | 核心：schema / ctx / event / llm / store / permission / tool / context / agent / engine / snapshot / observability / cli | 向下的核心模块 + `d-interface` | — |
+
+### 11.2 硬性规则
+
+1. 核心模块**不得 `import` 任何 `d-impl` 里的类型**。唯一例外：装配层 `harness-cli` 以 `runtime` scope 声明依赖（`harness-log-log4j2` 是既有先例）。
+2. 新能力若属于「可观测 / 可关断 / 旁路」，必须两段式落位：契约 `d-interface/harness-<name>`，实现 `d-impl/harness-<name>-<impl>`。**不得**把采集、上报、探针实现写进 `harness-engine` / `harness-cli`。
+3. **激活不得要求核心代码调用它**。允许通道只有三条：① `META-INF/services`（shade 已配 `ServicesResourceTransformer`，声明会被合并）；② `-javaagent` 预主；③ 系统属性 / 环境变量。核心代码里出现 `if (probe != null)`、`Probe.start()` 这类调用 = 隔离失败。
+4. 契约层的注册表必须**无实现即空转**：实现缺席或开关 `off` 时写入是 no-op、可安全调用、**且不得刷屏打日志**（没有消费者不是异常，是常态）。
+5. 命名：契约模块用短名（`harness-log`、`harness-probe`），实现模块带实现后缀（`harness-log-log4j2`、`harness-probe-agent`）。一个契约可以有多个实现候选，由 `LogProvider#priority()` 式的排序择一。
+6. 构建：`d-interface/pom.xml`、`d-impl/pom.xml` 是 `packaging=pom` 聚合器，根 pom `<modules>` 只列聚合器 + 核心模块。目录移动属**破坏性变更**，同一个 commit 内必须同步三处：根 pom `<modules>`、`DependencyGateTest.modules()`（现为浅层 `Files.list(root)`，移动后会**静默漏检**）、`DependencyGateTest` 里硬编码的 `harness-log/src/main/java` 路径。门禁漏检比门禁报错更严重——前者会让越界 import 悄悄通过。
+7. 产物隔离：`d-impl` 的 jar **不得**被 shade 进核心 fat jar 之外的方式混入（只有装配层 `runtime` 依赖会带上）；验收方式见 11.3 第 2 条。
+8. 文档：`README.md` 模块地图与详细设计必须画出 interface / impl 分栏，并写明每个 `d-impl` 的降级行为。
+
+### 11.3 剥离验收（每个 `d-impl` 模块必须能过）
+
+1. `mvn -q package` 后 `unzip -l harness-cli/target/*.jar | grep <impl 包名>` 为空（证明没被夹带进别的产物）。
+2. 删除 `d-impl/harness-<name>-<impl>/` + 删装配层那一行 `runtime` 依赖（或 `-javaagent` 那一行）→ `mvn install` 全绿、端到端行为回到基线、`~/.harness*` 下无新增残留。
+3. 开关关闭（`HARNESS_LOG_PROVIDER=simple` / `HARNESS_PROBE=off`）时，与第 2 条同等行为。
+4. 实现内部抛任何异常（含 `Error`）**不得**影响主流程：探针类线程全 `daemon`、包 `catch (Throwable)`，且遵守 CR-7 的一次性化要求。
+
+---
+
 ## 附：PR 自检清单
 
 1. [ ] 新节点是否留了 log / 事件 / Span 之一，且按 CR-1.7 三通道对齐？
@@ -195,5 +236,7 @@ LoggerFactory.getLogger(...) / System.err.println(...)          // 诊断用途�
 6. [ ] 日志文本是否可能带出密钥/长响应体（需要 `Redaction`）？
 7. [ ] 新增第三方是否改了 `harness-deps` 并登记用途？`harness deps` 输出是否符合预期？
 8. [ ] 是否引入循环依赖或用 ThreadLocal 承载跨线程状态？
-9. [ ] 测试：离线可跑？断言带实际值？覆盖新行为？是否有只为测试使用的方法混入生产类/接口？
-10. [ ] `mvn install` 全绿（enforcer + 门禁）。
+9. [ ] 新能力是否按 **CR-11** 两段式落位（契约 `d-interface/`、实现 `d-impl/`）？核心代码里是否出现了对 `d-impl` 类型的 `import` 或直接调用？
+10. [ ] 涉及 `d-impl` 或目录变动：CR-11.3 四条剥离验收是否跑过？`DependencyGateTest` 的模块扫描范围与硬编码路径是否仍有效（**漏检比报错更危险**）？
+11. [ ] 测试：离线可跑？断言带实际值？覆盖新行为？是否有只为测试使用的方法混入生产类/接口？
+12. [ ] `mvn install` 全绿（enforcer + 门禁）。

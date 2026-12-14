@@ -6,6 +6,7 @@
         <groupId>dev.harnessj</groupId>
         <artifactId>harness-j-parent</artifactId>
         <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../../pom.xml</relativePath>
     </parent>
     <artifactId>harness-log-log4j2</artifactId>
     <name>harness-j :: log :: log4j2 impl</name>

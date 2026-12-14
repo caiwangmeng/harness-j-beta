@@ -88,7 +88,7 @@ public final class BashTool implements BaseTool {
         // 滚动缓冲保留尾部行，超限从头部丢弃；reader 独立虚拟线程，主轮询负责超时与取消。[OC shell.ts:439-450]
         Deque<String> tail = new ArrayDeque<>();
         int[] bytes = {0};
-        Thread reader = Thread.ofVirtual().start(() -> {
+        Thread reader = Thread.ofVirtual().name("h-bash-" + p.pid()).start(() -> {
             try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = br.readLine()) != null) {

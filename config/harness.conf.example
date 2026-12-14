@@ -14,6 +14,16 @@ JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
 # HARNESS_TMP_KEEP_DAYS=14  # ~/.harness/tmp/harness/logs 下会话运行日志的保留天数（0=不清理）
 # MAVEN_OPTS=               # 默认 -Xmx512m（自动打包时的 mvn 进程）
 
+# ---------- 进程自述探针（d-impl/harness-probe-agent，-javaagent；整层可摘）----------
+# 只读观测：启动自述（生效 JVM 参数/崩溃现场认领）、周期心跳（heap/meta/direct/fd/threads/gc）、
+# 越水位告警、未捕获异常兜底、退出遗言。详见 README「进程自述探针」与编码要求 CR-11。
+# HARNESS_PROBE=serve           # off=全关 / serve=只挂常驻（默认）/ on=一次性命令也挂
+# HARNESS_PROBE_INTERVAL=60     # 心跳秒数（0=只出启动横幅；数值没变化时会自动静默）
+# HARNESS_PROBE_DIR=            # 默认跟随 HARNESS_LOG_DIR（~/.harness/logs）
+# HARNESS_PROBE_JAR=            # 探针 jar 路径（默认 d-impl/harness-probe-agent/target/…；不存在则静默跳过）
+# HARNESS_PROBE_VERBOSE=1       # jar 缺失时打一行提示（默认静默）
+# 读法：harness-j-log probe / crash / jfr / gc
+
 # ---------- 模型 ----------
 # 模型相关配置已迁移到 opencode 全局 JSON 风格的 config/harness.json（provider/models/model/small_model）。
 # 合并链（后者深覆盖前者）：~/.config/harness/config.json → ~/.config/harness/harness.json

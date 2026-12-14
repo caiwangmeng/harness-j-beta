@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.harnessj</groupId>
+        <artifactId>harness-j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../../pom.xml</relativePath>
+    </parent>
+    <artifactId>harness-probe</artifactId>
+    <name>harness-j :: probe (契约)</name>
+    <description>
+        进程自观测的契约层（CR-11）：只定义「谁能往体检报告里交数据」与「字段叫什么名字」，
+        零第三方、零实现、零行为。采集实现是 d-impl/harness-probe-agent（-javaagent，可整层摘除）。
+        核心模块可以依赖本模块；本模块除了 java.* 不依赖任何东西（DependencyGateTest 拦）。
+        默认值随契约走（CR-5 的有意例外）：实现方摘除后，字段口径与开关名仍要有唯一真源。
+    </description>
+    <dependencies>
+        <!-- 刻意零依赖：契约必须比任何实现更底层，否则又分不开了。 -->
+    </dependencies>
+</project>

@@ -23,8 +23,9 @@
     <modules>
         <module>harness-deps</module>
         <module>harness-common</module>
-        <module>harness-log</module>
-        <module>harness-log-log4j2</module>
+        <!-- 契约层 / 实现层（CR-11：不与核心代码混放）。核心模块只允许依赖 d-interface。 -->
+        <module>d-interface</module>
+        <module>d-impl</module>
         <module>harness-schema</module>
         <module>harness-ctx</module>
         <module>harness-event</module>
@@ -60,6 +61,18 @@
             <dependency>
                 <groupId>dev.harnessj</groupId>
                 <artifactId>harness-log-log4j2</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <!-- 探针两段式（CR-11）：契约 harness-probe 可被核心依赖；实现 harness-probe-agent
+                 只以 -javaagent 挂载，工程内无人 compile 依赖它，版本仍在此统一登记。 -->
+            <dependency>
+                <groupId>dev.harnessj</groupId>
+                <artifactId>harness-probe</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.harnessj</groupId>
+                <artifactId>harness-probe-agent</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

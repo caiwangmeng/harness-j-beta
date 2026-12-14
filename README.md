@@ -13,8 +13,10 @@
 | `harness-schema`     | 通用语言     | Message/Part/ToolCall/LlmEvent/ModelLimit/Ids/错误码                                 | ✅ 实现            |
 | `harness-ctx`        | 横切-上下文   | Ctx 取消/超时/attributes、Span 载体                                                      | ✅ 实现            |
 | `harness-event`      | 横切-事件    | EventBus 进程内 PubSub + 生命周期事件清单                                                    | ✅ 实现            |
-| `harness-log`          | 横切-可观测   | **日志门面**：Log/Levels/LogFmt/Redaction + LogProvider SPI，纯 JDK 零依赖；业务只 import 这里       | ✅ 实现            |
-| `harness-log-log4j2`   | 横切-可观测   | Log4j2 2.24.3 实现（唯一允许 import org.apache.logging 的模块，内置 console/滚动文件配置）              | ✅ 实现（可摘除）      |
+| `d-interface/harness-log`    | 横切-可观测   | **日志门面**：Log/Levels/LogFmt/Redaction + LogProvider SPI，纯 JDK 零依赖；业务只 import 这里       | ✅ 实现            |
+| `d-impl/harness-log-log4j2`  | 横切-可观测   | Log4j2 2.24.3 实现（唯一允许 import org.apache.logging 的模块，内置 console/滚动文件配置）              | ✅ 实现（可摘除）      |
+| `d-interface/harness-probe`  | 横切-可观测   | **进程自述契约**：`ProbeSource`/`ProbeRegistry` + 字段名与开关默认值，纯 JDK 零实现                     | ✅ 契约            |
+| `d-impl/harness-probe-agent` | 横切-可观测   | `-javaagent` 实现：启动自述、心跳读数、越水位告警、未捕获异常兜底、退出遗言（只读 MXBean，不改字节码）          | ✅ 实现（可摘除）      |
 | `harness-deps`         | 构建-依赖治理  | 第三方 jar/sdk 版本唯一真源（BOM）；`harness deps` 可打印实际清单                                     | ✅ 实现            |
 | `harness-store`      | 横切-存储    | SessionStore 接口 + **持久化优先**投影读写；InMemory 实现（SQLite 版同接口替换）                        | 🟡 内存版          |
 | `harness-llm`        | 模型接入     | LlmClient 流式接口 + 错误分类 + RetryPolicy + Retrying + Mock                             | ✅ Anthropic/OpenAI 兼容 |
@@ -146,8 +148,8 @@ java -jar harness-cli/target/harness-cli-*.jar --no-yolo
 
 | 档位 | 用于 | 关键项 |
 |---|---|---|
-| serve | `harness-j`（无参后台控制台）、`harness-j serve` | `-Xms96m -Xmx768m`、G1 + `G1HeapRegionSize=4m`（大字符串别成 humongous）、`SoftMaxHeapSize=384m` + `G1PeriodicGCInterval=300000`（大会话后周期 uncommit）、OOM 时 dump 到 `~/.harness/logs` 并 `+ExitOnOutOfMemoryError`（半死的 serve 占着 48080 会让脚本误判"已在运行"） |
-| cli | `run/repl/sessions/bench/deps/compact…` | `-Xmx256m` + `UseSerialGC` + `TieredStopAtLevel=1` + `-Xshare:auto`：短进程优先省 CPU 与启动耗时（本机 `harness deps` 实测 5.6~6.5s → 4.2~4.4s）。**勿用 `-Xshare:on`**：本机 Temurin 21 映射 archive 失败会直接拒绝启动 |
+| serve | `harness-j`（无参后台控制台）、`harness-j serve` | `-Xms96m -Xmx768m`、G1 + `G1HeapRegionSize=4m`（大字符串别成 humongous）、`SoftMaxHeapSize=384m` + `G1PeriodicGCInterval=300000`（大会话后周期 uncommit）、OOM 时 dump 到 `~/.harness/logs` 并 `+ExitOnOutOfMemoryError`（半死的 serve 占着 48080 会让脚本误判"已在运行"）、**JFR 常开**（`settings=default`，`maxsize=64m maxage=24h` → `~/.harness/logs/serve.jfr`，只读录像 <1% CPU） |
+| cli | `run/repl/sessions/bench/deps/compact…` | `-Xmx256m` + `UseSerialGC` + `TieredStopAtLevel=1` + `-Xshare:auto`：短进程优先省 CPU 与启动耗时（本机 `harness deps` 实测 5.6~6.5s → 4.2~4.4s）。**勿用 `-Xshare:on`**：本机 Temurin 21 映射 archive 失败会直接拒绝启动。崩溃现场（`hs_err_cli_pid%p.log` / heap dump）同样钉到 `~/.harness/logs`，不掉进 git 工作区 |
 
 两类共用系统属性：`-Djava.io.tmpdir/-Dorg.sqlite.tmpdir=~/.harness/tmp`（sqlite-jdbc 解的 native 库放 `/tmp` 会被
 macOS 三天清理掉，而常驻进程常常跑上旬）、`-Dstdout/stderr.encoding=UTF-8`、`-Duser.timezone=Asia/Shanghai`
@@ -157,11 +159,41 @@ macOS 三天清理掉，而常驻进程常常跑上旬）、`-Dstdout/stderr.enc
 
 覆盖（写进 `config/harness.conf` 即可，脚本 `set -a` source）：`HARNESS_JAVA_OPTS` 整套替换、
 `HARNESS_JAVA_OPTS_EXTRA` 追加（同 `-D` 后者赢，排障用 `-Djdk.tracePinnedThreads=full`——本项目
-`SqliteSessionStore` 全方法 `synchronized` 且锁内做 SQLite IO，JDK 21 会钉住载体线程）、
-`HARNESS_TMP_DIR` / `HARNESS_LOG_DIR` / `HARNESS_TMP_KEEP_DAYS` / `MAVEN_OPTS`。
+`SqliteSessionStore` 全方法 `synchronized` 且锁内做 SQLite IO，JDK 21 会钉住载体线程；JDK 21 的 JFR
+还没有 `jdk.VirtualThreadPin` 事件，钉住只能靠它）、
+`HARNESS_TMP_DIR` / `HARNESS_LOG_DIR` / `HARNESS_TMP_KEEP_DAYS` / `MAVEN_OPTS`、
+探针相关见下节。
 
 验证：`jcmd <pid> VM.flags | tr ' ' '\n' | grep -E "MaxHeapSize|G1HeapRegion|SoftMax|PeriodicGC"`、
-`jcmd <pid> GC.heap_info`（看 committed 是否随周期 GC 回落）、`tail ~/.harness/logs/gc-*.log`。
+`jcmd <pid> GC.heap_info`（看 committed 是否随周期 GC 回落）、`tail ~/.harness/logs/gc-*.log`、
+`harness-j-log probe`（进程自述）、`harness-j-log jfr`（录像概览）、`harness-j-log crash`（崩溃现场）。
+
+## 进程自述探针（harness-probe，可整层摘除）
+
+Java 进程对自己的运行状态原本无话可说：GC 日志是 JVM 吐的，`[jvm]` 参数行是 shell 打的，堆/线程/fd/会话数
+没有任何一处自述。`d-impl/harness-probe-agent` 以 `-javaagent` 补上这一段，**只读、不改业务代码、不做字节码
+转换**（落位与摘除规则见 `Harness编码要求-v1.md` CR-11）。
+
+| 说什么 | 内容 |
+|---|---|
+| 开机自述 | 生效的 JVM 参数与上限（`getInputArguments()`，`java -jar` 直启也留痕）、GC 日志/JFR/hs_err 路径、**上次是否硬退出**（`probe-state` 里没有 `exit` 记录＝kill -9 或 OOM 立即退出）、遗留崩溃现场的大小与时间 |
+| 周期心跳 | 默认 60s 一条：`heap=used/committed/max(%) meta code direct buf fd threads gc cpu load`；数值没明显变化就静默，最长 10 拍仍打一条证明活着 |
+| 越水位 | `heap≥70%/85%`、committed 数倍于 used（uncommit 失效）、Metaspace/CodeCache/direct/fd 逼近上限、两拍间 GC 占墙钟 ≥10%、**死锁**（`findDeadlockedThreads`）、线程/fd 突增；同源 600s 冷却，不刷屏 |
+| 未捕获异常 | 装了 `Thread.setDefaultUncaughtExceptionHandler`：带线程名（虚拟线程未命名会显式标注）、异常类、顶部帧、有界栈；原处理器仍被调用 |
+| 退出遗言 | `exit up=… ticks=… alarms=… sources=… reason=shutdown-hook`，并反射收尾 `Logs.shutdown()`（log4j2 的 `bufferedIO` 否则会吞尾部日志）。收尾预算 200ms——绝不能让 `harness-j-stop` 升级到 `kill -9` |
+
+```bash
+HARNESS_PROBE=off          # 全关（默认 serve：只挂常驻进程；on=连一次性命令一起挂）
+HARNESS_PROBE_INTERVAL=60  # 心跳秒数，0=只出启动横幅与告警
+HARNESS_PROBE_DIR=…        # 默认跟随 HARNESS_LOG_DIR（~/.harness/logs）
+harness-j-log probe [n]    # 读自述日志 + probe.json 快照
+```
+
+探针**不走**日志门面：门面的 Console appender 是在首次写入时才抓住 `System.err`，而 `RunLog.install()` 之后才
+把它换成 tee——预主阶段碰门面会让全进程日志从会话文件里消失。所以自述写自己的 `probe-<pid>.log`，
+`HARNESS_LOG_PROVIDER=none` 也照常工作。核心侧若要往体检报告里加字段（当前会话数、SSE 连接数、待审批数），
+实现 `d-interface/harness-probe` 的 `ProbeSource` 并 `ProbeRegistry.register(...)` 即可；探针摘掉后注册动作
+自动变成无人读取的空转，核心代码里不会出现任何 `if (probe != null)`。
 
 ## 设计铁律在代码中的落点
 
@@ -181,10 +213,19 @@ macOS 三天清理掉，而常驻进程常常跑上旬）、`-Dstdout/stderr.enc
 ```
 harness-j/
 ├── pom.xml                 # 父：Java 21、harness-deps(BOM)、enforcer、shade
-├── harness-deps/ harness-log/ harness-log-log4j2/   # 依赖治理 + 日志门面/实现
-├── harness-schema/ ... harness-cli/   # 分层模块
+├── harness-deps/           # 第三方版本唯一真源（BOM）+ 交付清单
+├── d-interface/            # 依赖的「契约层」（d = dependency）：纯接口/门面，零第三方、零实现
+│   ├── harness-log/        #   日志门面 + LogProvider SPI
+│   └── harness-probe/      #   进程自述契约：ProbeSource/ProbeRegistry + 字段名与默认值
+├── d-impl/                 # 依赖的「实现层」：可摘除实现，靠 services / -javaagent / -D 激活，核心代码不 import
+│   ├── harness-log-log4j2/ #   log4j2 2.24.3 实现（唯一允许 import org.apache.logging 的模块）
+│   └── harness-probe-agent/#   -javaagent 进程自述（不进 fat jar，删掉即无自述，其余照常）
+├── harness-schema/ ... harness-cli/   # 核心分层模块（只允许依赖 d-interface）
 └── tools-verify/Check.java # 离线工具层冒烟校验器
 ```
+
+> 落位规矩见 `Harness编码要求-v1.md` **CR-11**：契约 / 实现 / 核心不混放；`d-impl` 整层删掉工程照常跑（静默降级），
+> `d-interface` 整层删掉必然编译失败（真契约）。由 `DependencyGateTest` 在构建期拦反向依赖。
 
 ## Web 控制台
 
@@ -213,7 +254,10 @@ API：/api/{sessions,history,run,stop,approve,answer,event,stats}。
     - CLI run/repl：boot 输出会自动并入 `harness-<sid>.log`，整个进程只产出这一份文件；
     - serve：每个会话独占一份文件，并发互不串台；进程级启动噪声落在 `harness-serve-boot-<ts>.log`。
 - 进程 stdout 镜像（nohup 落点）：`~/.harness-j.log`（`harness-j-log [行数|follow]`）
-- JVM 侧产物：`~/.harness/logs/gc-<时间>.log`（轮转 5×20MB）、heap dump、`hs_err_pid*.log`
+- JVM 侧产物：`~/.harness/logs/gc-<时间>.log`（轮转 5×20MB）、heap dump、`hs_err[_cli]_pid*.log`、
+  `serve.jfr`（录像，`harness-j-log jfr` 或 `jcmd <pid> JFR.dump name=harness-serve` 取段）
+- **进程自述**（探针，见上节）：`~/.harness/logs/probe-<pid>.log`、`probe.json`（体征快照）、
+  `probe-state`（上次是否硬退出）——`harness-j-log probe` / `harness-j-log crash`
 - 事件溯源表: `<工作区>/.harness/harness.db`（`harness-j-log db`）
 - Span trace: `<工作区>/.harness/traces/*.json`（`harness-j-log trace`）
 - 工具输出全文: `<工作区>/.harness/tool-output/`

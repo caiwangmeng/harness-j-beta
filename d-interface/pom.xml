@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.harnessj</groupId>
+        <artifactId>harness-j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+    <artifactId>harness-d-interface</artifactId>
+    <packaging>pom</packaging>
+    <name>harness-j :: d-interface (契约层聚合)</name>
+    <description>
+        依赖的「接口/门面」层（d = dependency）：纯接口 + 常量 + 无行为注册表，零第三方、零实现。
+        任何核心模块都可以依赖它；把它整层删掉必然编译失败，说明这些是真契约而不是装饰。
+        落位规则与剥离验收见 Harness编码要求-v1.md 的 CR-11。
+    </description>
+    <modules>
+        <module>harness-log</module>
+        <module>harness-probe</module>
+    </modules>
+</project>

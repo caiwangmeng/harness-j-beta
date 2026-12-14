@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <ol>
  *   <li>业务代码只允许 JDK + {@code dev.harnessj} + 白名单第三方；
  *       {@code org.apache.logging} 只许出现在 {@code harness-log-log4j2}；</li>
- *   <li>{@code harness-log} 门面必须纯 JDK（它是所有模块的最底层依赖，一旦带实现就分不开了）；</li>
- *   <li>各模块 pom 里的第三方依赖必须无 {@code <version>}（版本唯一真源是 harness-deps）。</li>
+ *   <li>{@code d-interface/} 整层必须纯 JDK（契约一旦带实现就分不开了）；</li>
+ *   <li>核心模块不得 import {@code d-impl/} 里的类型——实现只能靠 services / -javaagent / 系统属性激活；</li>
+ *   <li>各模块 pom 里的第三方依赖必须无 {@code <version>}（版本唯一真源是 harness-deps）；</li>
+ *   <li>模块发现范围本身也要断言：目录重构后若漏扫某一层，宁可红，不能静默放行（CR-11.2）。</li>
  * </ol>
  *
  * <p>新增第三方 = 改 harness-deps 一处 + 在本文件 {@link #THIRD_PARTY} 登记一行，diff 一眼可见。
@@ -40,6 +42,15 @@ class DependencyGateTest {
     /** 允许直接 import org.apache.logging 的模块。 */
     private static final String LOG_IMPL_MODULE = "harness-log-log4j2";
 
+    /** 契约层目录（CR-11）：只放纯接口/门面，零第三方。 */
+    private static final String IFACE_LAYER = "d-interface";
+
+    /** 实现层目录（CR-11）：可摘除实现，核心代码不得 import。 */
+    private static final String IMPL_LAYER = "d-impl";
+
+    /** 模块发现必须覆盖到的模块。漏了说明目录又动了而本文件没跟着改——静默漏检比报错更危险。 */
+    private static final Set<String> MUST_SCAN = Set.of("harness-log", "harness-log-log4j2", "harness-engine", "harness-cli");
+
     private static final Pattern IMPORT = Pattern.compile("^import\\s+(?:static\\s+)?([\\w.$]+)");
 
     @Test
@@ -48,17 +59,10 @@ class DependencyGateTest {
         List<String> violations = new ArrayList<>();
         for (Path module : modules(root)) {
             boolean isImpl = LOG_IMPL_MODULE.equals(module.getFileName().toString());
-            Path src = module.resolve("src/main/java");
-            if (!Files.isDirectory(src)) continue;
-            try (Stream<Path> files = Files.walk(src)) {
-                for (Path f : files.filter(p -> p.toString().endsWith(".java")).toList()) {
-                    for (String line : Files.readAllLines(f)) {
-                        Matcher m = IMPORT.matcher(line.strip());
-                        if (!m.find()) continue;
-                        String pkg = m.group(1);
-                        if (allowed(pkg, isImpl)) continue;
-                        violations.add(root.relativize(f) + " → " + pkg);
-                    }
+            for (Path f : javaFiles(module.resolve("src/main/java"))) {
+                for (String pkg : importsOf(f)) {
+                    if (allowed(pkg, isImpl)) continue;
+                    violations.add(root.relativize(f) + " → " + pkg);
                 }
             }
         }
@@ -68,20 +72,86 @@ class DependencyGateTest {
 
     @Test
     void 门面模块必须纯JDK() throws IOException {
-        Path src = repoRoot().resolve("harness-log/src/main/java");
+        Path src = moduleDir("harness-log").resolve("src/main/java");
         List<String> violations = new ArrayList<>();
-        try (Stream<Path> files = Files.walk(src)) {
-            for (Path f : files.filter(p -> p.toString().endsWith(".java")).toList()) {
-                for (String line : Files.readAllLines(f)) {
-                    Matcher m = IMPORT.matcher(line.strip());
-                    if (!m.find()) continue;
-                    String pkg = m.group(1);
-                    if (pkg.startsWith("java.") || pkg.startsWith("dev.harnessj.log")) continue;
-                    violations.add(root().relativize(f) + " → " + pkg);
-                }
+        for (Path f : javaFiles(src)) {
+            for (String pkg : importsOf(f)) {
+                if (pkg.startsWith("java.") || pkg.startsWith("dev.harnessj.log")) continue;
+                violations.add(root().relativize(f) + " → " + pkg);
             }
         }
         assertTrue(violations.isEmpty(), () -> "harness-log 引入了非 JDK 依赖:\n" + String.join("\n", violations));
+    }
+
+    @Test
+    void 契约层只能依赖JDK与本层() throws IOException {
+        Path root = repoRoot();
+        Set<String> implPkgs = layerPackages(root, IMPL_LAYER);
+        Set<String> apiPkgs = layerPackages(root, IFACE_LAYER);
+        List<String> violations = new ArrayList<>();
+        for (Path module : modules(root)) {
+            if (!IFACE_LAYER.equals(layerOf(module))) continue;
+            for (Path f : javaFiles(module.resolve("src/main/java"))) {
+                for (String pkg : importsOf(f)) {
+                    if (pkg.startsWith("java.")) continue;
+                    boolean inLayer = false;
+                    for (String ap : apiPkgs) {
+                        if (pkg.equals(ap) || pkg.startsWith(ap + ".")) {
+                            inLayer = true;
+                            break;
+                        }
+                    }
+                    if (!inLayer) {
+                        violations.add(root.relativize(f) + " → " + pkg + "（契约层只许 java.* 与 "
+                                + IFACE_LAYER + " 内部包；核心类型或第三方都不许）");
+                        continue;
+                    }
+                    for (String ip : implPkgs) {
+                        if (pkg.equals(ip) || pkg.startsWith(ip + ".")) {
+                            violations.add(root.relativize(f) + " → " + pkg + "（契约反向依赖实现）");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(violations.isEmpty(), () -> IFACE_LAYER + " 不再是纯契约层:\n" + String.join("\n", violations));
+    }
+
+    @Test
+    void 核心代码不得依赖实现层() throws IOException {
+        Path root = repoRoot();
+        Set<String> implPkgs = layerPackages(root, IMPL_LAYER);
+        List<String> violations = new ArrayList<>();
+        for (Path module : modules(root)) {
+            String layer = layerOf(module);
+            // 实现层内部自便；契约层由上一条管。
+            if (IMPL_LAYER.equals(layer) || IFACE_LAYER.equals(layer)) continue;
+            for (Path f : javaFiles(module.resolve("src/main/java"))) {
+                for (String pkg : importsOf(f)) {
+                    for (String ip : implPkgs) {
+                        if (pkg.equals(ip) || pkg.startsWith(ip + ".")) {
+                            violations.add(root.relativize(f) + " → " + pkg);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(violations.isEmpty(), () -> "核心模块 import 了 " + IMPL_LAYER + " 的类型（CR-11.2：实现只能靠"
+                + " META-INF/services / -javaagent / 系统属性激活，删掉即降级）:\n" + String.join("\n", violations));
+    }
+
+    @Test
+    void 模块发现范围不得缩水() throws IOException {
+        Path root = repoRoot();
+        List<String> names = modules(root).stream().map(p -> p.getFileName().toString()).toList();
+        for (String must : MUST_SCAN) {
+            assertTrue(names.contains(must),
+                    "门禁没扫到 " + must + "（目录调整后 modules() 未同步＝静默放行越界 import）实际=" + names);
+        }
+        assertTrue(Files.isDirectory(root.resolve(IFACE_LAYER)), "缺少契约层目录 " + IFACE_LAYER + "（CR-11 落位约定已破坏）");
+        assertTrue(Files.isDirectory(root.resolve(IMPL_LAYER)), "缺少实现层目录 " + IMPL_LAYER + "（CR-11 落位约定已破坏）");
     }
 
     @Test
@@ -129,11 +199,81 @@ class DependencyGateTest {
         return repoRoot();
     }
 
-    private static List<Path> modules(Path root) throws IOException {
-        try (Stream<Path> s = Files.list(root)) {
-            return s.filter(p -> p.getFileName().toString().startsWith("harness-")
-                    && Files.isRegularFile(p.resolve("pom.xml"))).sorted(Comparator.comparing(Path::toString)).toList();
+    private static Path moduleDir(String artifactId) {
+        for (Path p : List.of(Path.of(IFACE_LAYER, artifactId), Path.of(IMPL_LAYER, artifactId), Path.of(artifactId))) {
+            if (Files.isRegularFile(repoRoot().resolve(p).resolve("pom.xml"))) return repoRoot().resolve(p);
         }
+        throw new IllegalStateException("找不到模块 " + artifactId + "（CR-11 落位：契约在 " + IFACE_LAYER
+                + "/，实现在 " + IMPL_LAYER + "/，核心在根下）");
+    }
+
+    /** 模块所属层：根下核心模块返回 ""，契约/实现层返回目录名。 */
+    private static String layerOf(Path module) {
+        Path parent = module.getParent();
+        String name = parent == null ? "" : parent.getFileName().toString();
+        return name.equals(IFACE_LAYER) || name.equals(IMPL_LAYER) ? name : "";
+    }
+
+    /** 某层（d-interface / d-impl）下所有模块声明的包名，用于「谁不许 import 谁」的前缀判定。 */
+    private static Set<String> layerPackages(Path root, String layer) throws IOException {
+        Set<String> out = new java.util.HashSet<>();
+        Path dir = root.resolve(layer);
+        if (!Files.isDirectory(dir)) return out;
+        for (Path module : modulesIn(dir)) {
+            Path src = module.resolve("src/main/java");
+            if (!Files.isDirectory(src)) continue;
+            for (Path f : javaFiles(src)) {
+                Path rel = src.relativize(f.getParent());
+                if (rel.toString().isEmpty()) continue;
+                out.add(rel.toString().replace(java.io.File.separatorChar, '.'));
+            }
+        }
+        return out;
+    }
+
+    private static List<Path> javaFiles(Path src) throws IOException {
+        if (!Files.isDirectory(src)) return List.of();
+        try (Stream<Path> files = Files.walk(src)) {
+            return files.filter(p -> p.toString().endsWith(".java")).toList();
+        }
+    }
+
+    private static List<String> importsOf(Path javaFile) throws IOException {
+        List<String> out = new ArrayList<>();
+        for (String line : Files.readAllLines(javaFile)) {
+            Matcher m = IMPORT.matcher(line.strip());
+            if (m.find()) out.add(m.group(1));
+        }
+        return out;
+    }
+
+    /**
+     * 模块发现：根目录（核心）+ 分层聚合目录（{@code d-interface/}、{@code d-impl/}）下的子模块。
+     * 只走深度 2，且必须覆盖 {@link #MUST_SCAN}——由 {@code 模块发现范围不得缩水} 兜住，
+     * 免得哪天挪了目录这里静默漏扫，让越界 import 悄悄通过。
+     */
+    private static List<Path> modules(Path root) throws IOException {
+        List<Path> out = new ArrayList<>();
+        try (Stream<Path> s = Files.walk(root, 2)) {
+            for (Path p : s.toList()) {
+                if (!p.getFileName().toString().startsWith("harness-")) continue;
+                if (p.startsWith(root.resolve("target"))) continue;
+                if (Files.isRegularFile(p.resolve("pom.xml"))) out.add(p);
+            }
+        }
+        out.sort(Comparator.comparing(Path::toString));
+        return out;
+    }
+
+    private static List<Path> modulesIn(Path layerDir) throws IOException {
+        List<Path> out = new ArrayList<>();
+        try (Stream<Path> s = Files.list(layerDir)) {
+            for (Path p : s.toList()) {
+                if (Files.isRegularFile(p.resolve("pom.xml"))) out.add(p);
+            }
+        }
+        out.sort(Comparator.comparing(Path::toString));
+        return out;
     }
 
     private static Path repoRoot() {

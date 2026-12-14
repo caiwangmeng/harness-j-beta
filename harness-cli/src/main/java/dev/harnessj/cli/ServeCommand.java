@@ -196,7 +196,8 @@ public final class ServeCommand {
 
     public void start() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
-        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        // 每请求一条虚拟线程；名字带序号，日志 [%t] 与 jstack 才能区分「哪条连接」（SSE 会长期占住一条）。
+        server.setExecutor(Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("h-http-", 0).factory()));
 
         server.createContext("/", this::handleStatic);
 
@@ -461,7 +462,7 @@ public final class ServeCommand {
         busy.put(sid, true);
         Ctx runCtx = Ctx.background();
         active.put(sid, runCtx);
-        Thread.ofVirtual().start(() -> {
+        Thread.ofVirtual().name("h-run-" + sid).start(() -> {
             RunLog.setSession(sid); // serve 多会话：本线程输出落到 harness-<sid>.log
             try {
                 AgentEngine.RunResult r = app.engine().run(runCtx, sid, prompt, think);

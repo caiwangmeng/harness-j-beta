@@ -4,9 +4,13 @@
 # 无参启动时 JVM ergonomics 默认给 MaxHeapSize=物理内存1/4=2G，对本机偏大 → 下面显式封顶并让堆可归还。
 #
 # 覆盖方式（写进 config/harness.conf 即可，脚本 set -a source 它）：
-#   HARNESS_JAVA_OPTS="..."       整套替换当前模式的默认参数（自计时用；务必放在 -jar 之前，本脚本已保证）
+#   HARNESS_JAVA_OPTS="..."       整套替换当前模式的默认参数（自计时用；务必放在 -jar 之前，否则会被当成
 #   HARNESS_JAVA_OPTS_EXTRA="..." 在默认参数后追加（推荐：加 -Djdk.tracePinnedThreads=full 之类排障项）
+#   HARNESS_PROBE=off|serve|on    进程自述探针（-javaagent）：off 全关 / serve 只挂常驻（默认）/ on 含一次性命令
+#   HARNESS_PROBE_INTERVAL=60     心跳秒数（0=只出启动横幅与告警判定之外的周期读数）
+#   HARNESS_PROBE_JAR=<路径>      探针 jar 位置（默认 d-impl/harness-probe-agent/target/…）
 # 排障项默认不开：tracePinnedThreads 有可观开销，NativeMemoryTracking 有 5% 左右 native 开销。
+
 
 HARNESS_TMP_DIR="${HARNESS_TMP_DIR:-$HOME/.harness/tmp}"     # sqlite-jdbc 解 libsqlitejdbc.dylib 的地方
 HARNESS_LOG_DIR="${HARNESS_LOG_DIR:-$HOME/.harness/logs}"    # GC 日志 / heap dump / hs_err
@@ -58,7 +62,15 @@ HARNESS_OPTS_SERVE=(
   "-XX:ErrorFile=$HARNESS_LOG_DIR/hs_err_pid%p.log"  # 默认写 cwd（＝Agent 工作区＝git 仓库），崩溃日志会污染 git status
   # GC 日志：轮转 5×20MB。刻意不带 safepoint（本机 2s 就一条 Cleanup，一天十几 MB，会把真正的 GC 历史挤出去）；
   # 要看停顿抖动时用 HARNESS_JAVA_OPTS_EXTRA="-Xlog:safepoint:file=$HOME/.harness/logs/safe.log" 单独加。
-  "-Xlog:gc*:file=$HARNESS_LOG_DIR/gc-%t.log:time,uptime,level,tags:filecount=5,filesize=20m"
+   "-Xlog:gc*:file=$HARNESS_LOG_DIR/gc-%t.log:time,uptime,level,tags:filecount=5,filesize=20m"
+   # JFR 常开（default 配置实测 <1% CPU）：GC/分配/锁竞争/IO/safepoint/线程 全量可回放。
+   # 为什么开：本机只有 2 核，真出事时再挂 arthas/jstack 现场早没了；录像留在盘上是唯一
+   #   「事后还能看当时在干什么」的低成本手段（比默认开着 -Xlog:safepoint 便宜得多）。
+   # 读法：harness-j-log jfr；或直接 jfr summary / jfr print $HARNESS_LOG_DIR/serve.jfr。
+   # 已知边界：JDK 21 的 JFR 没有 jdk.VirtualThreadPin 事件（JDK 24 才有），虚拟线程钉载体
+   #   仍要 HARNESS_JAVA_OPTS_EXTRA="-Djdk.tracePinnedThreads=full" 单独排障。
+   # 关掉：本行删掉即可；JFR 只在 serve 开，短命令进程不值得付启动期开销。
+   "-XX:StartFlightRecording=name=harness-serve,settings=default,disk=true,maxsize=64m,maxage=24h,filename=$HARNESS_LOG_DIR/serve.jfr"
 )
 
 # ---- 一次性/前台命令（run/sessions/bench/deps/compact…）：只活几秒，省 CPU 与启动耗时优先 ----
@@ -70,7 +82,12 @@ HARNESS_OPTS_CLI=(
   -XX:TieredStopAtLevel=1       # 只跑 C1，省掉 profile 阶段的 CPU
   -Xshare:auto                  # 用平台 CDS 减少 JDK 类加载。注意别写 -Xshare:on：本机 Temurin 21 报
                                 # "Unable to map shared spaces" 后直接拒绝启动（archive 映射失败要能降级，不能失败得起不来）
+  # 崩溃现场与 serve 同归 $HARNESS_LOG_DIR：CLI 档位原先没这两项，JVM 崩溃日志/heap dump 会掉进 cwd
+  #   （＝Agent 工作区＝git 仓库），与给 serve 配 ErrorFile 的理由一致。短进程不开 GC 日志与 JFR。
+  "-XX:ErrorFile=$HARNESS_LOG_DIR/hs_err_cli_pid%p.log"
+  -XX:+HeapDumpOnOutOfMemoryError "-XX:HeapDumpPath=$HARNESS_LOG_DIR"
 )
+
 
 # 用法：harness_jvm_opts serve|cli → 结果放进数组 HARNESS_JVM_OPTS
 #   顺序即优先级：NET 属性 → 模式默认（或 HARNESS_JAVA_OPTS 整套替换）→ HARNESS_JAVA_OPTS_EXTRA（同 -D 后者赢）
@@ -90,4 +107,24 @@ harness_jvm_opts() {
   _a=($_s)
   [ "$_wasf" = 1 ] || set +f
   HARNESS_JVM_OPTS=("${_a[@]}")
+  harness_probe_opt "$mode"
+}
+
+# ---- 进程自述探针（d-impl/harness-probe-agent）----
+# 只挂 -javaagent，不改任何业务代码：探针靠 MXBean 只读采样、认领崩溃现场（落位规则见 CR-11）。
+# jar 不存在就静默跳过 —— 与 -Xshare:auto 同理：观测件绝不能把进程挡在门外。
+# 摘除方式（三选一，效果递减）：HARNESS_PROBE=off ／ 删本函数调用 ／ 删 d-impl/harness-probe-agent 目录。
+harness_probe_opt() {
+  local mode="$1" sw="${HARNESS_PROBE:-serve}" jar fd
+  case "$sw" in off|0|no|false) return 0 ;; esac
+  # 默认只在常驻 serve 上挂（一次性命令活几秒，起线程不划算）；HARNESS_PROBE=on 才全开。
+  if [ "$sw" != "on" ] && [ "$sw" != "1" ] && [ "$mode" != "serve" ]; then return 0; fi
+  jar="${HARNESS_PROBE_JAR:-${HARNESS_J_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/d-impl/harness-probe-agent/target/harness-probe-agent-0.1.0-SNAPSHOT.jar}"
+  if [ ! -f "$jar" ]; then
+    [ "${HARNESS_PROBE_VERBOSE:-0}" = "1" ] && echo "[probe] 未挂载：找不到 $jar" >&2
+    return 0
+  fi
+  fd=$(ulimit -n 2>/dev/null || true)             # macOS/Linux 的 fd 上限（软限才是会被撞到的那个）
+  case "$fd" in ''|*[!0-9]*) fd=0 ;; esac
+  HARNESS_JVM_OPTS+=("-javaagent:$jar=mode=$mode,dir=$HARNESS_LOG_DIR" "-Dharness.probe.fdmax=$fd")
 }

@@ -501,7 +501,9 @@ public final class AgentEngine implements AgentRunner {
         ToolOutput[] results = new ToolOutput[calls.size()];
 
         if (allReadOnly && calls.size() > 1) {
-            try (ExecutorService ex = Executors.newVirtualThreadPerTaskExecutor()) {
+            // 批次内每条工具线程带会话与序号：并发批次的日志/栈才能归因到这一轮。
+            try (ExecutorService ex = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("h-tool-" + sessionId + "-", 0).factory())) {
                 List<CompletableFuture<Void>> fs = new ArrayList<>();
                 for (int i = 0; i < calls.size(); i++) {
                     int idx = i;

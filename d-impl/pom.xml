@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.harnessj</groupId>
+        <artifactId>harness-j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+    <artifactId>harness-d-impl</artifactId>
+    <packaging>pom</packaging>
+    <name>harness-j :: d-impl (可插拔实现层聚合)</name>
+    <description>
+        依赖的「实现」层：d-interface 各契约的可摘除实现，靠 META-INF/services / -javaagent / 系统属性激活，
+        核心代码不 import 本层任何类型。本层任一模块删除或关闭，工程必须静默降级照常运行（CR-11.3 试金石）。
+    </description>
+    <modules>
+        <module>harness-log-log4j2</module>
+        <module>harness-probe-agent</module>
+    </modules>
+</project>

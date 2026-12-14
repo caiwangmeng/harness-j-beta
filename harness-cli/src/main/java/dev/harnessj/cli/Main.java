@@ -129,7 +129,8 @@ public final class Main {
         dev.harnessj.ctx.Span root = rootCtx.get(dev.harnessj.ctx.Ctx.SPAN_KEY, dev.harnessj.ctx.Span.class);
         AtomicBoolean done = new AtomicBoolean();
         CountDownLatch latch = new CountDownLatch(1);
-        Thread.ofVirtual().start(() -> {
+        // 线程名进日志 [%t] 位与 jstack：虚拟线程不命名就是空白，多会话并发时无法归因。
+        Thread.ofVirtual().name("h-run-" + sid).start(() -> {
             try {
                 app.engine().run(rootCtx, sid, prompt);
             } catch (Exception e) {
@@ -213,7 +214,7 @@ public final class Main {
         Ctx rootCtx = dev.harnessj.ctx.Span.start(Ctx.background(), "CLI.Root");
         current[0] = rootCtx;
         dev.harnessj.ctx.Span root = rootCtx.get(dev.harnessj.ctx.Ctx.SPAN_KEY, dev.harnessj.ctx.Span.class);
-        Thread.ofVirtual().start(() -> {
+        Thread.ofVirtual().name("h-run-" + sid).start(() -> {
             try {
                 app.engine().run(rootCtx, sid, input);
             } catch (Exception e) {
