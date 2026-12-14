@@ -353,7 +353,9 @@ public final class AgentEngine implements AgentRunner {
         // 循环退出后 prune（机械剪枝轨，免费常态化）。[OC prompt.ts:1337]
         if (compactionService != null && config.compaction().prune()) {
             try {
-                SummaryCompactor.prune(store, sessionId, config.compaction().preserveRecentTokens());
+                // prune 保护区走 usable 比例（与摘要/视图轨同基数），跳过最近 N 轮与视图轨对齐（P1-3/4）。
+                SummaryCompactor.prune(store, sessionId, config.compaction().pruneProtect(config.limit()),
+                        config.compaction().viewProtectTurns());
             } catch (Exception e) {
                 clog.session(sessionId).warn(e, "prune 轨失败（不影响主流程）");
             }

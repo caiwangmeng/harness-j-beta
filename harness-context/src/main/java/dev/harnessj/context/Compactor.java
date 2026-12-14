@@ -35,11 +35,14 @@ public final class Compactor {
     }
 
     /**
-     * 估算 token 量：Σ tokens(|content|) + Σ tokens(|toolName|+|arguments|)。ratio 为无余量 chars→tokens 密度。
+     * 估算 token 量：**只计可被掩码的部分**（非 SYSTEM 消息）——Σ tokens(|text|) + Σ tokens(|toolName|+|arguments|)。
+     * 水位必须与"能压的量"同源：system 神圣不可侵犯、永远不参与掩码，若把它算进水位，
+     * 光靠大 system 段就会长期顶线、把历史往死里掩却永远降不下来（过度且无谓的信息损失）。ratio 为无余量密度。
      */
     static int estimateTokens(List<Message> msgs, double ratio) {
         long len = 0;
         for (Message m : msgs) {
+            if (m.role() == Message.Role.SYSTEM) continue;
             len += m.text().length();
             for (Part p : m.parts()) {
                 if (p instanceof Part.ToolCallPart tc) {

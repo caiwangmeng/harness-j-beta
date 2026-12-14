@@ -4,6 +4,7 @@
 > 设计依据：`Harness概要设计-v2.md` / `Harness详细设计-v2.md`（融合 go-tiny-claw 课程 + opencode 1.17 源码 + Claude
 > Code/Codex/pi/Aider/SWE-agent 经验）。
 > **分层即模块**：架构每一层对应一个独立 Maven 模块，层间单向依赖、零循环。
+> **编码要求**：`Harness编码要求-v1.md`（CR-1 起首条即"重要节点、策略、变更必须有 log 或可观测节点"）。
 
 ## 模块地图（层 → Java 模块）
 
@@ -59,15 +60,16 @@
     "auto": true,                 // 溢出发起 LLM 语义摘要；false 时只能 /compact 手动
     "prune": true,                // 循环退出后跑机械剪枝轨
     "reserved": 20000,            // 溢出判定预留 token；0 = min(40000, maxOutputTokens)
-    "preserve_recent_tokens": 40000, // prune 的最近保护区
-    "threshold": 0.6,             // 触发水位线=用到 context 的比例；0=关闭比例口径纯按 reserved 溢出。默认 0.6
+    "threshold": 0.6,             // 触发水位线=usable×该比例（usable=context-reserved）；0=纯溢出。默认 0.6
     "protect_last_turns": 2,      // 摘要轨尾部保护「轮数」下限(floor)，≥1 消灭尾部清零；0=纯 token 预算。默认 2
     "tail_budget_ratio": 0.1,     // tail 软目标 = usable×该比例（usable=整窗口-reserved，非触发线）。默认 0.1
     "tail_ceiling_ratio": 0.2,    // tail 保护区上限 ceiling = usable×该比例；floor 撑出的保护区超此按整轮回缩。默认 0.2
     "tail_budget_tokens": 0,      // >0 时覆盖 tail_budget_ratio，直接给绝对 token 值。默认 0（关闭）
     "tail_ceiling_tokens": 0,     // >0 时覆盖 tail_ceiling_ratio，直接给绝对 token 值。默认 0（关闭）
-    "view_watermark_ratio": 0.3,  // 视图整形水位=usable×该比例(token)，须<threshold；下限12k。默认 0.3
-    "view_protect_turns": 2       // 视图整形保护区：最近 N 个 user 轮不整段掩码。默认 2
+    "view_watermark_ratio": 0.3,  // 视图整形水位=usable×该比例(token)，须<threshold；夹[12k, usable]。默认 0.3
+    "view_protect_turns": 2,      // 视图整形保护区：最近 N 个 user 轮不整段掩码；prune skip 轮数同此对齐。默认 2
+    "prune_protect_ratio": 0.2,   // prune 最近保护区 = usable×该比例。默认 0.2（200k→~40k，与旧固定值持平）
+    "preserve_recent_tokens": 0   // prune 保护区绝对覆盖；>0 时优先于 prune_protect_ratio。默认 0（走比例）
   },
 
   "permission": {                 // 追加在内置默认集/yolo 之后，同 tool+pattern 后者赢
@@ -181,3 +183,7 @@ HARNESS_WEB_DIR=/Users/apple/soft/ai/harness-front/harness-h5 \
 - 事件溯源表: `<工作区>/.harness/harness.db`（`harness-j-log db`）
 - Span trace: `<工作区>/.harness/traces/*.json`（`harness-j-log trace`）
 - 工具输出全文: `<工作区>/.harness/tool-output/`
+- 运行日志（门面 `dev.harnessj.log`，实现 log4j2 可换）：默认 stderr，被上面的 RunLog tee 一并落盘。
+    - 级别：`HARNESS_LOG=info,dev.harnessj.compaction=debug` 或 `harness --log-level ...`（前缀最长匹配）；
+    - 换实现/关掉：`HARNESS_LOG_PROVIDER=simple|none`；另落滚动文件：`-Dharness.log.file=~/.harness-j/harness.log`；
+    - 自带配置：`HARNESS_LOG_CONFIG=<路径|URL>`；第三方 jar 清单与日志绑定自检：`harness deps`。

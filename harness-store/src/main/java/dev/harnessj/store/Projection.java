@@ -40,9 +40,13 @@ public final class Projection {
                 out.add(summary);
                 after++;
             }
-            // tail：从 tailStartId 指向的消息到 marker 前（跳过更老的压缩残骸）
-            int t = 0;
-            if (task.tailStartId() != null) {
+            // tail：从 tailStartId 指向的消息到 marker 前（跳过更老的压缩残骸）。
+            // 铁律：无 summary 顶上时（降级/无摘要服务）绝不清空 head——整段历史原样保留（t=0）。
+            int t;
+            if (summary == null) {
+                t = 0;                       // 没有摘要替身，保留全部历史
+            } else if (task.tailStartId() != null) {
+                t = marker;                  // 找不到 tailStartId 时安全退化为空 tail
                 for (int i = 0; i < marker; i++) {
                     if (all.get(i).id().equals(task.tailStartId())) {
                         t = i;
@@ -50,7 +54,7 @@ public final class Projection {
                     }
                 }
             } else {
-                t = marker;
+                t = marker;                  // 有 summary 且 tailStartId=null：合法空 tail（全部已摘要）
             }
             for (int i = t; i < marker; i++) {
                 Message m = all.get(i);

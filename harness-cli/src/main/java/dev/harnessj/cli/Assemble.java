@@ -211,8 +211,8 @@ public final class Assemble {
         if (c == null) return EngineConfig.Compaction.defaults();
         return new EngineConfig.Compaction(c.auto() == null || c.auto(),
                 c.reserved() == null ? 0 : c.reserved(),
-                c.preserveRecentTokens() == null ? dev.harnessj.common.ContextDefaults.DEF_PRUNE_PROTECT_TOKENS
-                        : c.preserveRecentTokens(),
+                // 未声明 → 0（不覆盖），让 prune 保护区走 usable×prune_protect_ratio；显式配置才用绝对值。
+                c.preserveRecentTokens() == null ? 0 : c.preserveRecentTokens(),
                 c.prune() == null || c.prune(),
                 c.threshold() == null ? dev.harnessj.common.ContextDefaults.DEF_COMPACTION_THRESHOLD
                         : c.threshold(),
@@ -227,7 +227,9 @@ public final class Assemble {
                 c.viewWatermarkRatio() == null ? dev.harnessj.common.ContextDefaults.DEF_VIEW_WATERMARK_RATIO
                         : c.viewWatermarkRatio(),
                 c.viewProtectTurns() == null ? dev.harnessj.common.ContextDefaults.DEF_VIEW_PROTECT_TURNS
-                        : c.viewProtectTurns());
+                        : c.viewProtectTurns(),
+                c.pruneProtectRatio() == null ? dev.harnessj.common.ContextDefaults.DEF_PRUNE_PROTECT_RATIO
+                        : c.pruneProtectRatio());
     }
 
     /** mock：无网络 demo（顶层 permission/compaction 节仍然生效）。 */

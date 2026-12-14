@@ -32,8 +32,10 @@ public final class ContextDefaults {
     public static final double DEF_TAIL_BUDGET_RATIO = 0.10;
     /** tail 保护区上限（ceiling）= usable × 该比例。可被 tail_ceiling_ratio 覆盖，绝对值 tail_ceiling_tokens 优先。 */
     public static final double DEF_TAIL_CEILING_RATIO = 0.20;
-    /** prune 保护最近 token。 */
+    /** prune 保护最近 token（绝对值覆盖；&gt;0 时优先于 prune_protect_ratio）。 */
     public static final int DEF_PRUNE_PROTECT_TOKENS = 40_000;
+    /** prune 最近保护区 = usable×该比例（P1-3/4：与摘要/视图同基数）。默认 0.2（200k 下 ≈40k，与旧固定值持平）。 */
+    public static final double DEF_PRUNE_PROTECT_RATIO = 0.2;
     /** prune 候选下限 token。 */
     public static final int DEF_PRUNE_MIN_TOKENS = 20_000;
     /** prune 跳过最近 user turn 数。 */

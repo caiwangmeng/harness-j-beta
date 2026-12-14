@@ -19,34 +19,12 @@ public final class Overflow {
     }
 
     /**
-     * usable = limit>0 ? context - reserved : ...; reserved 默认 min(20k, maxOutput)。
-     */
-    public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens) {
-        return isOverflow(usage, limit, maxOutputTokens, 0, 0);
-    }
-
-    /**
-     * @param reservedTokens 配置显式预留（compaction.reserved）；&lt;=0 时回退 min(默认上限, maxOutputTokens)
-     */
-    public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens, int reservedTokens) {
-        return isOverflow(usage, limit, maxOutputTokens, reservedTokens, 0);
-    }
-
-    /**
      * 溢出判定。extraTokens=0 即"仅实测基线对比水位线"（流内 Finish 触发点语义：本轮 prompt 自己贴线）。
+     * threshold&gt;0 时水位线 = min(usable, usable×threshold)，早于纯溢出触发；&lt;=0 退化为纯 reserved 口径。
      *
-     * @param extraTokens 发送前增量的换算结果 {@code TokenRatioEstimator.estDeltaWithMargin(deltaChars)}；无增量传 0
-     */
-    public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens, int reservedTokens,
-                                     long extraTokens) {
-        return isOverflow(usage, limit, maxOutputTokens, reservedTokens, extraTokens, 0.0);
-    }
-
-    /**
-     * 溢出判定（带比例水位线）。threshold&gt;0 时水位线 = min(context - reserved, context×threshold)，
-     * 即"用到 context×threshold 就压"，早于纯溢出触发；&lt;=0 退化为纯 reserved 口径。
-     *
-     * @param threshold compaction.threshold（0=关闭比例口径，沿用溢出触发）
+     * @param reservedTokens 配置显式预留（compaction.reserved）；&lt;=0 时回退 min(默认上限, maxOutputTokens)
+     * @param extraTokens    发送前增量的换算结果 {@code TokenRatioEstimator.estDeltaWithMargin(deltaChars)}；无增量传 0
+     * @param threshold      compaction.threshold（0=关闭比例口径，沿用溢出触发）
      */
     public static boolean isOverflow(Message.Usage usage, ModelLimit limit, int maxOutputTokens, int reservedTokens,
                                      long extraTokens, double threshold) {
@@ -54,21 +32,15 @@ public final class Overflow {
         if (usage == null) return false;
         long count = usage.promptTokens() + extraTokens;
 
-        // 溢出阈值 = min(上下文长度 - 预留输出token, 上下文长度 × threshold)。
+        // 溢出阈值 = usable；threshold>0 时与 usable×threshold 取小（统一基数 usable，P1-7）。
         long usable = usableTokens(limit, maxOutputTokens, reservedTokens, threshold);
 
         return count >= usable;
     }
 
     /**
-     * 生效水位线：usable = context - reserved（limit 未声明则不设限）。
-     */
-    public static long usableTokens(ModelLimit limit, int maxOutputTokens, int reservedTokens) {
-        return usableTokens(limit, maxOutputTokens, reservedTokens, 0.0);
-    }
-
-    /**
-     * 生效水位线：context - reserved，threshold&gt;0 时再与 context×threshold 取小（比例口径，早触发）。
+     * 生效水位线：base = context - reserved（limit 未声明则不设限）。threshold&gt;0 时再与 base×threshold 取小
+     * （比例口径，早触发）。比例基数统一用 base(=usable)，与视图/tail/prune 三轨同一把尺（P1-7），不再混用满窗口。
      */
     public static long usableTokens(ModelLimit limit, int maxOutputTokens, int reservedTokens, double threshold) {
         if (limit == null || limit.context() <= 0) return Long.MAX_VALUE;
@@ -77,7 +49,7 @@ public final class Overflow {
                 : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOutputTokens);
         long base = (long) limit.context() - reserved;
         if (threshold > 0) {
-            long byRatio = (long) (limit.context() * threshold);
+            long byRatio = (long) (base * threshold);
             return Math.min(base, byRatio);
         }
         return base;

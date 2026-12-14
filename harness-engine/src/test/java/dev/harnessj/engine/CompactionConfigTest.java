@@ -109,7 +109,17 @@ class CompactionConfigTest {
         assertEquals(12_000, cmp.viewWatermark(new ModelLimit(30_000, 0, 2_000)));
         // 比例可配：ratio=0.5 → 198000×0.5=99000。
         var c5 = new EngineConfig.Compaction(true, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, true,
-                0.6, 2, 0.1, 0.2, 0, 0, 0.5, 2);
+                0.6, 2, 0.1, 0.2, 0, 0, 0.5, 2, ContextDefaults.DEF_PRUNE_PROTECT_RATIO);
         assertEquals(99_000, c5.viewWatermark(new ModelLimit(200_000, 0, 2_000)));
+    }
+
+    @Test
+    void pruneProtect按usable比例且绝对值优先() {
+        // 默认：preserveRecentTokens=0（不覆盖）→ usable×0.2。200k usable=198000 → 39600。
+        var d = EngineConfig.Compaction.defaults();
+        assertEquals(39_600, d.pruneProtect(new ModelLimit(200_000, 0, 2_000)));
+        // 绝对值优先：preserveRecentTokens=40000 → 直接用，不走比例。
+        var abs = new EngineConfig.Compaction(true, 0, 40_000, true, 0.6, 2, 0.1, 0.2, 0, 0, 0.3, 2, 0.2);
+        assertEquals(40_000, abs.pruneProtect(new ModelLimit(200_000, 0, 2_000)));
     }
 }

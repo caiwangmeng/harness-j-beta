@@ -19,8 +19,9 @@ class OverflowTest {
     @Test
     void 未配置reserved时按min默认上限与maxOutput() {
         // maxOutputTokens=min(2000,32000)=2000 → reserved=min(40000,2000)=2000 → usable=8000 → 已溢出
-        assertTrue(Overflow.isOverflow(USAGE, LIMIT, LIMIT.maxOutputTokens()));
-        assertFalse(Overflow.isOverflow(new Message.Usage(7_000, 10, 0, 0, 0), LIMIT, LIMIT.maxOutputTokens()));
+        assertTrue(Overflow.isOverflow(USAGE, LIMIT, LIMIT.maxOutputTokens(), 0, 0, 0.0));
+        assertFalse(Overflow.isOverflow(new Message.Usage(7_000, 10, 0, 0, 0), LIMIT,
+                LIMIT.maxOutputTokens(), 0, 0, 0.0));
     }
 
     @Test
@@ -67,18 +68,20 @@ class OverflowTest {
 
     @Test
     void threshold_比例水位线早于溢出触发() {
-        // context=10000, threshold=0.6 → usable=min(8000, 6000)=6000：6500 即算溢出，5500 不算。
-        assertEquals(6_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.6));
-        assertTrue(Overflow.isOverflow(new Message.Usage(6_500, 10, 0, 0, 0), LIMIT,
+        // base=usable=8000，threshold=0.6 → 8000×0.6=4800（早于 8000 溢出）：5000 即算溢出，4000 不算。
+        assertEquals(4_800, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.6));
+        assertTrue(Overflow.isOverflow(new Message.Usage(5_000, 10, 0, 0, 0), LIMIT,
                 LIMIT.maxOutputTokens(), 0, 0, 0.6));
-        assertFalse(Overflow.isOverflow(new Message.Usage(5_500, 10, 0, 0, 0), LIMIT,
+        assertFalse(Overflow.isOverflow(new Message.Usage(4_000, 10, 0, 0, 0), LIMIT,
                 LIMIT.maxOutputTokens(), 0, 0, 0.6));
     }
 
     @Test
-    void threshold_与reserved取小且不放松水位线() {
-        // threshold=0.9 → context×0.9=9000；reserved 默认口径 usable=8000，取小仍 8000（比例只收紧不放松）。
-        assertEquals(8_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.9));
+    void threshold_基数为usable且只收紧不放松水位线() {
+        // threshold=0.9 → base(8000)×0.9=7200（比溢出线 8000 更早，符合"早触发"）。
+        assertEquals(7_200, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.9));
+        // threshold=1.2 → 8000×1.2=9600 > base → 取小回 8000（只收紧不放松）。
+        assertEquals(8_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 1.2));
         // threshold=0（关闭）→ 退化纯 reserved 口径。
         assertEquals(8_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.0));
     }

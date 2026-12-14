@@ -64,7 +64,7 @@ public final class ModelConfig {
     public record CompactionCfg(Boolean auto, Integer reserved, Integer preserveRecentTokens, Boolean prune,
                                 Double threshold, Integer protectLastTurns, Double tailBudgetRatio,
                                 Double tailCeilingRatio, Integer tailBudgetTokens, Integer tailCeilingTokens,
-                                Double viewWatermarkRatio, Integer viewProtectTurns,
+                                Double viewWatermarkRatio, Integer viewProtectTurns, Double pruneProtectRatio,
                                 Map<String, String> sources) {
 
         /** 声明层的来源串；未声明的字段列在 {@code =default} 里。 */
@@ -332,6 +332,7 @@ public final class ModelConfig {
         Double threshold = null, budgetRatio = null, ceilingRatio = null;
         Integer viewProtectTurns = null;
         Double viewWatermarkRatio = null;
+        Double pruneProtectRatio = null;
         for (int li = 0; li < layers.length; li++) {
             JsonNode n = layers[li];
             String tag = labels != null && li < labels.length ? labels[li] : "layer" + li;
@@ -388,6 +389,11 @@ public final class ModelConfig {
                 viewProtectTurns = vp;
                 src.put("view_protect_turns", tag);
             }
+            Double pr = doubleField(n, "prune_protect_ratio", "pruneProtectRatio");
+            if (pr != null) {
+                pruneProtectRatio = pr;
+                src.put("prune_protect_ratio", tag);
+            }
             JsonNode p = n.hasNonNull("preserve_recent_tokens") ? n.get("preserve_recent_tokens")
                     : n.get("preserveRecentTokens");
             if (p == null) p = n.get("preserve_recent");
@@ -397,7 +403,8 @@ public final class ModelConfig {
             }
         }
         return new CompactionCfg(auto, reserved, preserve, prune, threshold, protectLastTurns,
-                budgetRatio, ceilingRatio, budgetTokens, ceilingTokens, viewWatermarkRatio, viewProtectTurns, src);
+                budgetRatio, ceilingRatio, budgetTokens, ceilingTokens, viewWatermarkRatio, viewProtectTurns,
+                pruneProtectRatio, src);
     }
 
     /** 依次取第一个存在的数字字段（snake_case / camelCase 别名共用），全无则 null。 */

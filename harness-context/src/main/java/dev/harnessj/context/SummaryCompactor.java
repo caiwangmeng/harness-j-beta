@@ -27,27 +27,26 @@ public final class SummaryCompactor {
 
     /**
      * 压缩双轨之二：机械 Prune（免费而常态，正交于摘要）。循环退出后异步调用。
-     * [OC compaction.ts:241-287]：倒序、跳过最近 2 个 user turn、保护最近 40k token、候选 >20k 才动手、只打标记。
+     * [OC compaction.ts:241-287]：倒序、跳过最近 skipTurns 个 user turn、保护最近 protectTokens、候选 >20k 才动手、只打标记。
+     *
+     * @param protectTokens 最近保护区（引擎按 usable×prune_protect_ratio 计算后传入，P1-3）；&lt;=0 回退内置默认
+     * @param skipTurns     跳过最近 N 个 user turn 不剪（与视图轨 {@code view_protect_turns} 对齐，P1-4）；&lt;=0 回退内置默认
+     * @return 实际打标（pruned）的工具输出数
      */
-    public static int prune(SessionStore store, String sessionId) {
-        return prune(store, sessionId, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS);
-    }
-
-    /**
-     * @param protectTokens 最近保护区（harness.json 的 compaction.preserve_recent_tokens）
-     */
-    public static int prune(SessionStore store, String sessionId, int protectTokens) {
+    public static int prune(SessionStore store, String sessionId, int protectTokens, int skipTurns) {
         final int PROTECT_TOKENS = protectTokens > 0 ? protectTokens : ContextDefaults.DEF_PRUNE_PROTECT_TOKENS,
                 MIN_TOKENS = ContextDefaults.DEF_PRUNE_MIN_TOKENS,
-                SKIP_TURNS = ContextDefaults.DEF_PRUNE_SKIP_TURNS;
+                SKIP_TURNS = skipTurns > 0 ? skipTurns : ContextDefaults.DEF_PRUNE_SKIP_TURNS;
         List<Message> all = store.messages(sessionId);
         double ratio = currentRatio(store, sessionId);   // tail/prune 预算用无余量原值
-        int userTurns = 0, acc = 0, pruned = 0;
-        long[] accLogged = {0};
-        boolean hitSummary = false;
-        for (int i = all.size() - 1; i >= 0 && !hitSummary; i--) {
+
+        // Phase 1：倒序收集候选（跳过最近 skipTurns 个 user 轮；遇 summary 停）。轮定义三轨统一：USER 且非 observation。
+        int userTurns = 0;
+        long total = 0;
+        List<Object[]> cand = new java.util.ArrayList<>();   // [Message m, Part.ToolCallPart tc, int est]
+        for (int i = all.size() - 1; i >= 0; i--) {
             Message m = all.get(i);
-            if (m.summary()) hitSummary = true;
+            if (m.summary()) break;
             if (m.role() == Message.Role.USER && !m.isObservation()) userTurns++;
             if (userTurns <= SKIP_TURNS) continue;
             for (Part p : m.parts()) {
@@ -55,31 +54,36 @@ public final class SummaryCompactor {
                         && tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() == null
                         && !tc.name().equals(ToolNames.READ_SKILL) && c.output() != null) {
                     int est = TokenRatioEstimator.tokensOf(c.output().length(), ratio);
-                    acc += est;
-                    if (acc > PROTECT_TOKENS) {
-                        store.updateToolState(sessionId, m.id(), tc.callId(),
-                                new Part.ToolState.Completed(c.completedAt(), System.currentTimeMillis(), c.output()));
-                        pruned++;
-                        accLogged[0] += est;
-                    }
+                    total += est;
+                    cand.add(new Object[]{m, tc, est});
                 }
             }
         }
-        if (pruned > 0) {
-            log.session(sessionId).info("prune 打标 prunedOutputs={} approxTokens={} protectTokens={} ratio={}",
-                    pruned, accLogged[0], PROTECT_TOKENS, ratio);
-        } else {
-            log.session(sessionId).debug("prune 无候选（保护区内或量不足） protectTokens={} ratio={}",
-                    PROTECT_TOKENS, ratio);
+        // 候选总量 < MIN_TOKENS：不值得动手（"prune 常态化只压可压部分"，即文档所称"候选>20k才动手"那道闸）。
+        if (total <= MIN_TOKENS) {
+            log.session(sessionId).debug("prune 候选不足 totalTokens={} <= minTokens={}", total, MIN_TOKENS);
+            return 0;
         }
+
+        // Phase 2：cand 从新到旧，先保护最近 PROTECT_TOKENS，其余打 compactedAt 标记（只标记不删文）。
+        int acc = 0, pruned = 0;
+        for (Object[] e : cand) {
+            acc += (int) e[2];
+            if (acc <= PROTECT_TOKENS) continue;          // 仍在保护区
+            Message m = (Message) e[0];
+            Part.ToolCallPart tc = (Part.ToolCallPart) e[1];
+            Part.ToolState.Completed c = (Part.ToolState.Completed) tc.state();
+            store.updateToolState(sessionId, m.id(), tc.callId(),
+                    new Part.ToolState.Completed(c.completedAt(), System.currentTimeMillis(), c.output()));
+            pruned++;
+        }
+        log.session(sessionId).info("prune 打标 prunedOutputs={} candTokens={} protectTokens={} ratio={}",
+                pruned, total, PROTECT_TOKENS, ratio);
         return pruned;
     }
 
     public interface CompactionService {
         void compact(Ctx ctx, String sessionId, Task.Compaction task) throws Exception;
-
-        default void prune(String sessionId) {
-        }
     }
 
     /**
