@@ -24,6 +24,22 @@ public final class Events {
     }
 
     /**
+     * 上下文窗口占用快照（页面顶部仪表的数据源，后台唯一口径，前端只做除法与上色）。
+     * 口径见 {@code harness-context/ContextMeter}：锚点=最近一次实测 prompt 三桶，增量=锚点后新增文本×动态密度。
+     *
+     * @param phase pre_request=发请求前的预测（含未实测增量） / measured=本轮 usage 回传后的实测值
+     *              / after_compact=手动 {@code /compact} 结束后按新投影重算（无 LLM step 也要让页面回落）
+     * @param used  显示值（无余量）；guarded=判定值（增量含安全余量，与 Overflow 同算式）
+     * @param limit 生效输入窗口（未声明为 0）；known=false 时页面显示「—」而非 0%
+     * @param watermark 触发压缩的水位线（known=false 时为 0）
+     */
+    public record ContextWindow(String sessionId, String phase, int turn,
+                                long anchorTokens, long deltaChars, long delta, long used, long guarded,
+                                long limit, long watermark, boolean known, boolean estimated,
+                                int messages, double ratio) implements EventBus.Event {
+    }
+
+    /**
      * 推理增量。{@code phase} 区分两个来源，UI 据此分开标注：
      * "plan" = 引擎 Phase1 慢思考（我们强制的无工具规划轮，受页面开关控制）；
      * "model" = 模型自己在行动轮吐出的 thinking 块（不受该开关控制）。

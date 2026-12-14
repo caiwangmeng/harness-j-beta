@@ -36,6 +36,11 @@ if [ -z "${https_proxy:-}" ] && [ -z "${HTTPS_PROXY:-}" ] && command -v scutil >
     echo "[proxy] 子进程继承系统代理: $PXY"
   fi
 fi
+# 注：上面那组 *_proxy/no_proxy 环境变量只给 bash 子进程（curl/git/mvn）用，JVM 不认。
+# JVM 侧走 macOS 系统代理，例外项由 -Dhttp.nonProxyHosts 给（见 bin/jvm-opts.sh）。
+
+# ---- JVM 参数（本机 2核4线程/8GB 定档；逐项说明见 bin/jvm-opts.sh）----
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jvm-opts.sh"
 
 # ---- Maven 打包（jar 缺失时自动构建；HARNESS_AUTO_BUILD=0 关闭，harness-j build 强制重建）----
 build_hint() {
@@ -59,6 +64,8 @@ build_jar() {
     echo "自动打包需要 JDK ${NEED_JDK} 的 JAVA_HOME（当前 JAVA_HOME=${JAVA_HOME:-未设置}）" >&2
     return 1
   fi
+  # mvn 自身也是 JDK 21 进程，默认 Xmx=物理内存1/4=2G；本机空闲只剩百来 MB，这里封顶
+  export MAVEN_OPTS="${MAVEN_OPTS:--Xmx512m -XX:MaxMetaspaceSize=192m -Djava.io.tmpdir=$HARNESS_TMP_DIR}"
   echo "[build] cd $HARNESS_J_HOME && mvn -q package -DskipTests（JAVA_HOME=${JAVA_HOME}，首次约 1 分钟）"
   ( cd "$HARNESS_J_HOME" && mvn -q package -DskipTests ) || { echo "[build] 打包失败，见上方 maven 输出" >&2; return 1; }
   [ -f "$JAR" ] || { echo "[build] 打包完成但没找到 $JAR" >&2; return 1; }
@@ -79,7 +86,9 @@ fi
 # ---- 带参数：透传 CLI（前台） ----
 if [ "$#" -gt 0 ]; then
   ensure_jar || exit 1
-  exec "$JAVA_BIN" -jar "$JAR" "$@"
+  # serve 子命令用常驻档，其余一次性命令用省启动档
+  if [ "$1" = serve ]; then harness_jvm_opts serve; else harness_jvm_opts cli; fi
+  exec "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" -jar "$JAR" "$@"
 fi
 
 # ---- 无参数：启动/复用后台 Web 控制台 ----
@@ -95,7 +104,9 @@ fi
 
 export HARNESS_WEB_DIR="$WEB_DIR"
 # 后台启动 serve；当前工作目录即 Agent 工作区
-nohup "$JAVA_BIN" -jar "$JAR" serve "$PORT" >>"$LOG_FILE" 2>&1 &
+harness_jvm_opts serve
+echo "[jvm] ${HARNESS_JVM_OPTS[*]}" >>"$LOG_FILE"
+nohup "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" -jar "$JAR" serve "$PORT" >>"$LOG_FILE" 2>&1 &
 echo $! > "$PID_FILE"
 
 # 等待就绪（最多 25s）

@@ -33,8 +33,8 @@ import java.util.concurrent.TimeUnit;
  *
  * <pre>
  * GET  /                    前端页面（webDir 默认 ../harness-h5 或 $HARNESS_WEB_DIR）
- * GET  /sessions            会话列表（含 turns/input/cacheRead/cacheWrite/output/hit）
- * GET  /stats?session=      会话累计计量（轮次 + 四档 token + 缓存命中率，服务端持久化）
+ * GET  /sessions            会话列表（含 turns/input/cacheRead/cacheWrite/output/hit/ctx）
+ * GET  /stats?session=      会话累计计量（轮次 + 四档 token + 缓存命中率，服务端持久化）+ 上下文窗口快照 ctx
  * POST /delete {session}    删除会话（连消息/事件/任务/待办一起清；运行中的会话拒绝删）
  * GET  /api/asr-status      当前 ASR 后端可用性 {ready,engine,model,reason}
  * POST /api/asr             音频裸字节 → {text}（识别结果只回填输入框，不进消息历史）
@@ -171,6 +171,17 @@ public final class ServeCommand {
                 + ",\"model\":\"" + (s == null ? "" : esc(s.model())) + "\"";
     }
 
+    /**
+     * 上下文窗口快照（引擎每步两帧写 event 表，这里读回最后一条）。页面只拿数：
+     * used/limit/watermark/guarded/estimated…，百分比与上色在前端算，口径全在后台 {@code ContextMeter}。
+     *
+     * @return {@code "ctx":{...}} 对象 JSON；该会话还没跑过（无快照）返回 {@code "ctx":null}
+     */
+    private String ctxJson(String sid) {
+        String payload = sid == null ? null : app.store().latestEventPayload(sid, "context_window");
+        return "\"ctx\":" + (payload == null || payload.isBlank() ? "null" : payload);
+    }
+
     // ---------- helpers ----------
 
     private String defaultSession() {
@@ -210,6 +221,7 @@ public final class ServeCommand {
                 sb.append("{\"id\":\"").append(s.id()).append("\",\"title\":\"").append(esc(s.title()))
                         .append("\",\"workdir\":\"").append(esc(s.workDir()))
                         .append("\",").append(usageJson(s))
+                        .append(",").append(ctxJson(s.id()))
                         .append(",\"updated\":\"").append(s.updatedAt()).append("\"}");
             }
             json(ex, 200, sb.append(']').toString());
@@ -219,7 +231,8 @@ public final class ServeCommand {
             String sid = query(ex, "session");
             Session s = sid == null ? null : app.store().session(sid).orElse(null);
             json(ex, 200, "{\"session\":\"" + esc(sid) + "\",\"workdir\":\""
-                    + (s == null ? "" : esc(s.workDir())) + "\"," + usageJson(s) + "}");
+                    + (s == null ? "" : esc(s.workDir())) + "\"," + usageJson(s)
+                    + "," + ctxJson(sid) + "}");
         });
 
         // 工作目录：页面显示当前会话工作目录，并支持用户反复指定（对后续运行生效，运行中拒绝改）。

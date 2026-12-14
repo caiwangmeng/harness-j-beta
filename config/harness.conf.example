@@ -4,6 +4,16 @@
 # ---------- Java 21 ----------
 JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
 
+# ---------- JVM 参数（默认档位与逐项说明见 bin/jvm-opts.sh，本机按 2核4线程/8GB 定档）----------
+# 不设就用脚本内置档位：serve 常驻 -Xmx768m + G1 + 周期归还内存；一次性命令 -Xmx256m + SerialGC。
+# 本文件被 set -a source，所以这里的赋值都会变成环境变量传给 java。
+# HARNESS_JAVA_OPTS=        # 整套替换（连内置系统属性一起不要），自己兜全责时用
+# HARNESS_JAVA_OPTS_EXTRA=  # 在默认档位后追加（同 -D 后者赢）。排障例：-Djdk.tracePinnedThreads=full
+# HARNESS_TMP_DIR=          # 默认 ~/.harness/tmp（sqlite-jdbc 解 native 库处，别放 /tmp：系统会清）
+# HARNESS_LOG_DIR=          # 默认 ~/.harness/logs（GC 日志 / heap dump / hs_err）
+# HARNESS_TMP_KEEP_DAYS=14  # ~/.harness/tmp/harness/logs 下会话运行日志的保留天数（0=不清理）
+# MAVEN_OPTS=               # 默认 -Xmx512m（自动打包时的 mvn 进程）
+
 # ---------- 模型 ----------
 # 模型相关配置已迁移到 opencode 全局 JSON 风格的 config/harness.json（provider/models/model/small_model）。
 # 合并链（后者深覆盖前者）：~/.config/harness/config.json → ~/.config/harness/harness.json

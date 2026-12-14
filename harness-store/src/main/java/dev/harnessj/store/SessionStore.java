@@ -72,6 +72,14 @@ public interface SessionStore {
 
     void appendEvent(String sessionId, String type, String payloadJson);
 
+    /**
+     * 读某类事件的最后一条 payload（append-only 日志上的"当前状态"投影，供 /api/stats 之类只读接口用）。
+     * 事件溯源真源仍在 event 表：任何缓存都可从它重建，不额外开列。
+     *
+     * @return payload JSON；该会话从未发过此类事件返回 null
+     */
+    String latestEventPayload(String sessionId, String type);
+
     // ---- 扩展 ----
 
     /**

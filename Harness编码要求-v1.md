@@ -75,6 +75,7 @@
 | 压缩完成/失败 | `runCompaction` | INFO/ERROR | ms, messages before→after, mode(llm-summary/marker-only) |
 | prune 轨 | `SummaryCompactor.prune` | INFO/DEBUG | 打标条数、approxTokens、protectTokens、ratio |
 | 视图整形命中 | `buildHistory` | INFO | watermark, maskedMessages, history, ratio |
+| 上下文窗口快照 | `engine/emitContextWindow` | 不占日志（每步两帧，走事件+`event`表+Span） | phase, anchorTokens, deltaChars, delta, used, guarded, limit, watermark, known, estimated, messages, ratio |
 | 密度估算触边 | `context/TokenRatioEstimator` | WARN | ratio, sTokens, sChars |
 | LLM 重试/放弃 | `llm/RetryingLlmClient` | WARN/ERROR | attempt, delayMs, type, model |
 | 快照探活失败/熔断/revert | `snapshot/ShadowGit` | WARN/ERROR | workTree, to, head |

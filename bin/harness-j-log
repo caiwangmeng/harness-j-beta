@@ -4,11 +4,15 @@
 #   harness-j-log follow     实时跟踪
 #   harness-j-log db [n]     查会话事件表（SQLite event 表，默认 20 条）
 #   harness-j-log trace      最近 3 个 trace 文件
+#   harness-j-log gc [n]     看 JVM GC 日志尾部（默认 30 行，含堆回落）
 LOG="${HARNESS_LOG_FILE:-$HOME/.harness-j.log}"
 WS="${HARNESS_WORKSPACE:-$PWD}"
 DB="$WS/.harness/harness.db"
+GCLOG_DIR="${HARNESS_LOG_DIR:-$HOME/.harness/logs}"
 case "${1:-50}" in
   follow|f) tail -f "$LOG" ;;
+  gc)  LATEST=$(ls -t "$GCLOG_DIR"/gc-*.log 2>/dev/null | head -1)
+       if [ -n "$LATEST" ]; then echo "# $LATEST"; tail -"${2:-30}" "$LATEST"; else echo "无 GC 日志: $GCLOG_DIR"; fi ;;
   db)  if command -v sqlite3 >/dev/null && [ -f "$DB" ]; then
          sqlite3 "$DB" "select datetime(ts/1000,'unixepoch','localtime') t, type, substr(payload,1,90) from event order by seq desc limit ${2:-20};"
        else echo "无 sqlite3 或库不存在: $DB"; fi ;;

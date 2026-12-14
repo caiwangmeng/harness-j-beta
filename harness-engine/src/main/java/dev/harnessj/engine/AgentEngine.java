@@ -380,6 +380,11 @@ public final class AgentEngine implements AgentRunner {
         List<Message> body = HistoryFlattener.normalize(history);
         PromptSizer.Budget budget = PromptSizer.measure(body, tools);
         publishBudget(sessionId, budget, body.size(), ratioOf(sessionId));
+        // 上下文快照（发请求前）：锚点=最后一条带实测 usage 的 assistant，其后新增按动态密度补齐；
+        // 没有任何实测基线（首轮/恢复未跑过）则整段 body 按密度估，快照标 estimated 供页面打「~」。
+        Message anchor = usageAnchor(body);
+        emitContextWindow(ctx, sessionId, "pre_request", rs.turn, anchor == null ? null : anchor.usage(),
+                anchor == null ? budget.total() : PromptSizer.deltaSince(body, anchor), body.size());
         List<Call> calls = new ArrayList<>();
         StringBuilder textBuf = new StringBuilder();
         StringBuilder reasonBuf = new StringBuilder();
@@ -466,7 +471,16 @@ public final class AgentEngine implements AgentRunner {
             if (usageRef.get() != null) stepSpan.attribute("prompt_tokens", usageRef.get().promptTokens());
         }
         String finish = calls.isEmpty() ? Message.FINISH_STOP : Message.FINISH_TOOL_CALLS;
-        store.replaceMessage(sessionId, assistant.withParts(List.copyOf(newParts)).withFinish(finish, usageRef.get()));
+        Message done = assistant.withParts(List.copyOf(newParts)).withFinish(finish, usageRef.get());
+        store.replaceMessage(sessionId, done);
+        // 上下文快照（本轮实测回传后）：锚点即本次真实 prompt，增量=刚落库这条 assistant 会被回放的部分
+        // （推理不回放，故不计）。这一帧是页面在 run 结束后看到的最终占用。
+        // provider 没回 usage 时不发帧——pre_request 那帧的整段估算仍是更可信的当前值。
+        Message.Usage measured = usageRef.get();
+        if (measured != null) {
+            emitContextWindow(ctx, sessionId, "measured", rs.turn, measured,
+                    PromptSizer.messageChars(done), body.size());
+        }
 
         if (thinking) return false; // Phase1 不执行工具
 
@@ -743,6 +757,21 @@ public final class AgentEngine implements AgentRunner {
         triggerCompaction(ctx, sessionId, "manual", false, false, lastUsage(sessionId), 0L, new RunState());
         List<Task> tasks = store.peekTasks(sessionId);
         if (!tasks.isEmpty()) handleTasks(ctx, sessionId, tasks);
+        // 压完就地补一帧：/compact 是唯一"没有 LLM step 却把窗口大幅降下来"的状态变更，
+        // 不补的话页面要等下次运行才回落（用户会以为没压）。
+        emitWindowNow(ctx, sessionId, "after_compact");
+    }
+
+    /**
+     * 以当前投影视图即时算一帧快照（没有正在组装的 body 时用：手动压缩后、事后观测）。
+     * 与 {@code streamOnce} 两处同口径：先 normalize 再计量，锚点取投影内最后一条带实测 usage 的 assistant。
+     */
+    private void emitWindowNow(Ctx ctx, String sessionId, String phase) {
+        List<Message> body = HistoryFlattener.normalize(buildHistory(sessionId));
+        Message anchor = usageAnchor(body);
+        PromptSizer.Budget b = PromptSizer.measure(body, visibleTools());
+        emitContextWindow(ctx, sessionId, phase, 0, anchor == null ? null : anchor.usage(),
+                anchor == null ? b.total() : PromptSizer.deltaSince(body, anchor), body.size());
     }
 
     private void enqueueCompaction(String sessionId, boolean auto, boolean overflow) {
@@ -769,6 +798,63 @@ public final class AgentEngine implements AgentRunner {
     private long watermark() {
         return Overflow.usableTokens(config.limit(), config.limit().maxOutputTokens(),
                 config.compaction().reservedTokens(), config.compaction().threshold());
+    }
+
+    /**
+     * 观测锚点：视图里最后一条<b>带实测 usage</b> 的 assistant。压缩摘要/中断占位等 usage=null 的消息
+     * 不能当基线（否则把未度量过的旧值当真实占用）。[Codex history.rs:last_server_reported_usage_item_count]
+     *
+     * <p>另一条更隐蔽的规则：锚点必须<b>不早于视图里最近一次摘要</b>。压缩重写了历史，那次实测对应的
+     * 是"被摘要掉的旧内容"，再拿它当基线会让页面压完仍显示高位（Crush 在 applyCheckpointCounters 里
+     * 同样把计数换成压缩后的估算并标 estimated）。返回 null 即"当前视图没有可信实测基线"，整段按密度估。
+     */
+    private static Message usageAnchor(List<Message> msgs) {
+        Message found = null;
+        for (Message m : msgs) {
+            if (m.role() != Message.Role.ASSISTANT || m.usage() == null) continue;
+            if (found == null || m.id().compareTo(found.id()) > 0) found = m;
+        }
+        if (found == null) return null;
+        for (Message m : msgs) {
+            if (m.summary() && m.id().compareTo(found.id()) > 0) return null;
+        }
+        return found;
+    }
+
+    /**
+     * 上下文窗口快照发射（每步两帧：pre_request 预测 / measured 实测）。三通道：
+     * 事件流（SSE → 页面实时仪表）、{@code event} 表（刷新/回放经 {@code /api/stats} 读回）、
+     * 当前 Span（单次 run 的耗时树上可见窗口）。数值口径全部出自 {@link ContextMeter}，
+     * 页面只做除法与上色——不在前端复现判定逻辑。
+     *
+     * <p>与 {@code overflow_check}（判定过程留痕）分工不同：本节点是"当前状态"，那条是"为什么判成/没判成"。
+     */
+    private void emitContextWindow(Ctx ctx, String sessionId, String phase, int turn,
+                                   Message.Usage anchor, long deltaChars, int messages) {
+        try {
+            ContextMeter.Snapshot s = ContextMeter.measure(anchor, deltaChars, ratioOf(sessionId),
+                    config.limit(), config.compaction().reservedTokens(), config.compaction().threshold(),
+                    messages);
+            bus.publish(new Events.ContextWindow(sessionId, phase, turn, s.anchorTokens(), s.deltaChars(),
+                    s.delta(), s.used(), s.guarded(), s.limit(), s.watermark(), s.known(), s.estimated(),
+                    s.messages(), s.ratio()));
+            // 键名与 SSE 事件字段严格一致：前端同一套渲染吃两条来源（实时事件 / /api/stats 读回）。
+            store.appendEvent(sessionId, "context_window",
+                    obj("phase", phase, "turn", turn, "anchorTokens", s.anchorTokens(),
+                            "deltaChars", s.deltaChars(),
+                            "delta", s.delta(), "used", s.used(), "guarded", s.guarded(), "limit", s.limit(),
+                            "watermark", s.watermark(), "known", s.known(), "estimated", s.estimated(),
+                            "messages", s.messages(), "ratio", Math.round(s.ratio() * 10000) / 10000d));
+            Span sp = ctx.get(Ctx.SPAN_KEY, Span.class);
+            if (sp != null) {
+                sp.attribute("ctx_used", s.used());
+                sp.attribute("ctx_limit", s.limit());
+                sp.attribute("ctx_watermark", s.watermark());
+                sp.attribute("ctx_estimated", s.estimated());
+            }
+        } catch (Exception ignore) {
+            // 观测失败绝不阻断主循环
+        }
     }
 
     /** 会话最后一次实测 usage（观测用）。 */

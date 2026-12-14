@@ -195,6 +195,21 @@ public final class InMemorySessionStore implements SessionStore {
     }
 
     @Override
+    public String latestEventPayload(String sessionId, String type) {
+        if (sessionId == null || type == null) return null;
+        List<String> list = events.get(sessionId);
+        if (list == null) return null;
+        String prefix = type + "\t";
+        synchronized (list) {
+            for (int i = list.size() - 1; i >= 0; i--) {
+                String row = list.get(i);
+                if (row.startsWith(prefix)) return row.substring(prefix.length());
+            }
+        }
+        return null;
+    }
+
+    @Override
     public void addUsage(String sessionId, double cost, long in, long cacheRd, long cacheWr, long out) {
         Session s = sessions.get(sessionId);
         if (s != null) sessions.put(sessionId, s.addUsage(cost, in, cacheRd, cacheWr, out));

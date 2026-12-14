@@ -51,6 +51,8 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                         CREATE TABLE IF NOT EXISTS event(
                           seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT,
                           payload TEXT, ts INTEGER)""");
+                // 只读回"某类事件最后一条"（/api/stats 的上下文快照）靠它，否则长会话要全表扫。
+                st.execute("CREATE INDEX IF NOT EXISTS event_sid_type ON event(session_id, type, seq)");
                 st.execute("""
                         CREATE TABLE IF NOT EXISTS task(
                           id TEXT PRIMARY KEY, session_id TEXT, data TEXT NOT NULL)""");
@@ -364,6 +366,21 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             ps.setString(3, payload);
             ps.setLong(4, System.currentTimeMillis());
             ps.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public String latestEventPayload(String sessionId, String type) {
+        if (sessionId == null || type == null) return null;
+        try (PreparedStatement ps = db.prepareStatement("SELECT payload FROM event WHERE session_id=? AND type=?"
+                + " ORDER BY seq DESC LIMIT 1")) {
+            ps.setString(1, sessionId);
+            ps.setString(2, type);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

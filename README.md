@@ -137,6 +137,32 @@ java -jar harness-cli/target/harness-cli-*.jar --no-yolo
 > ①可执行 jar 端到端冒烟，②`tools-verify/Check.java` 独立校验工具层（write/read行号/edit
 > L1+L4+多处安全底线+CAS防陈旧/bash合并输出/未知工具兜底，全 PASS）。联网后 `mvn test` 即启用 JUnit 5 用例。
 
+## JVM 参数（本机定档）
+
+`bin/harness-j` 与 `config/harness.sh` 经 `bin/jvm-opts.sh` 注入 JVM 参数（**必须落在 `-jar` 之前**，否则会被当成
+`String[] args` 传给 `Main`）。档位按本机 `macOS 12.7 x86_64 / 2核4线程 / 8GB` 实测标定：无参启动时 ergonomics 给的
+默认上限是 `MaxHeapSize=物理内存1/4=2G`，而本机长期只剩百来 MB 空闲，且实测空载 serve 只用 26MB 堆 / 33MB Metaspace
+—— 所以「封顶 + 能把内存还给系统」是主要目标。逐项理由见 `bin/jvm-opts.sh` 行内注释。
+
+| 档位 | 用于 | 关键项 |
+|---|---|---|
+| serve | `harness-j`（无参后台控制台）、`harness-j serve` | `-Xms96m -Xmx768m`、G1 + `G1HeapRegionSize=4m`（大字符串别成 humongous）、`SoftMaxHeapSize=384m` + `G1PeriodicGCInterval=300000`（大会话后周期 uncommit）、OOM 时 dump 到 `~/.harness/logs` 并 `+ExitOnOutOfMemoryError`（半死的 serve 占着 48080 会让脚本误判"已在运行"） |
+| cli | `run/repl/sessions/bench/deps/compact…` | `-Xmx256m` + `UseSerialGC` + `TieredStopAtLevel=1` + `-Xshare:auto`：短进程优先省 CPU 与启动耗时（本机 `harness deps` 实测 5.6~6.5s → 4.2~4.4s）。**勿用 `-Xshare:on`**：本机 Temurin 21 映射 archive 失败会直接拒绝启动 |
+
+两类共用系统属性：`-Djava.io.tmpdir/-Dorg.sqlite.tmpdir=~/.harness/tmp`（sqlite-jdbc 解的 native 库放 `/tmp` 会被
+macOS 三天清理掉，而常驻进程常常跑上旬）、`-Dstdout/stderr.encoding=UTF-8`、`-Duser.timezone=Asia/Shanghai`
+（与 `harness-j-log db` 的 `datetime(...,'localtime')` 对齐）、`-Dhttp.nonProxyHosts=localhost|127.*|[::1]|*.aliyuncs.com`
+（macOS 的 JDK 启动即读系统代理，实测会把百炼网关流量塞进 `127.0.0.1:7897`；国内网关直连更快，且代理软件退出后
+常驻进程不会再读新配置）、`-Djdk.httpclient.keepalive.timeout=30`（默认 1200s 会留陈旧连接，表现为首次调用 reset）。
+
+覆盖（写进 `config/harness.conf` 即可，脚本 `set -a` source）：`HARNESS_JAVA_OPTS` 整套替换、
+`HARNESS_JAVA_OPTS_EXTRA` 追加（同 `-D` 后者赢，排障用 `-Djdk.tracePinnedThreads=full`——本项目
+`SqliteSessionStore` 全方法 `synchronized` 且锁内做 SQLite IO，JDK 21 会钉住载体线程）、
+`HARNESS_TMP_DIR` / `HARNESS_LOG_DIR` / `HARNESS_TMP_KEEP_DAYS` / `MAVEN_OPTS`。
+
+验证：`jcmd <pid> VM.flags | tr ' ' '\n' | grep -E "MaxHeapSize|G1HeapRegion|SoftMax|PeriodicGC"`、
+`jcmd <pid> GC.heap_info`（看 committed 是否随周期 GC 回落）、`tail ~/.harness/logs/gc-*.log`。
+
 ## 设计铁律在代码中的落点
 
 - **持久化优先**：`AgentEngine.buildHistory()` 每轮从 `store.workingMemory()` 重载，内存不持有真源。[§2]
@@ -171,15 +197,23 @@ HARNESS_WEB_DIR=/Users/apple/soft/ai/harness-front/harness-h5 \
 ```
 
 能力：多会话侧栏 / SSE 流式打字机 / 思考块 / 工具卡片(状态+输出展开) / 审批卡片(once/always/reject) /
-提问卡片(选项+自答) / 运行中输入=注入转向 / 停止按钮 / 花费统计。API：/api/{sessions,history,run,stop,approve,answer,event}。
+提问卡片(选项+自答) / 运行中输入=注入转向 / 停止按钮 / 花费统计 / **上下文窗口占用仪表（顶部 `~63% 189k/1M`）**。
+API：/api/{sessions,history,run,stop,approve,answer,event,stats}。
+
+> 上下文占用口径全在后台（`harness-context/ContextMeter`，与 `Overflow` 判定同算式）：引擎每步发两帧
+> `context_window`（`pre_request` 预测 / `measured` 实测），同时进事件流（SSE 实时）与 `event` 表
+> （`/api/stats` 的 `ctx` 字段，页面刷新后读回）。前端只做 `used/limit` 的除法与 70%/90% 上色，
+> 未知窗口显示 `—` 而非 0%，估算值打 `~`；悬停可见锚点/增量/密度/水位线/余量。
 
 ## 日志在哪里
 
-- **会话日志**（每个 session 一份）：`<系统临时目录>/harness/logs/harness-<sid>.log`
-    - macOS 下系统临时目录即 `$TMPDIR`（如 `/var/folders/.../T/`），可用 `harness-j-log` 直接看最近会话；
+- **会话日志**（每个 session 一份）：`~/.harness/tmp/harness/logs/harness-<sid>.log`
+    - 即 `java.io.tmpdir`（由 `bin/jvm-opts.sh` 从 `/tmp` 钉到 `~/.harness/tmp`，原因见「JVM 参数」节；
+      改回系统临时目录：`HARNESS_TMP_DIR=$TMPDIR`，超期文件由 `HARNESS_TMP_KEEP_DAYS` 清理）；
     - CLI run/repl：boot 输出会自动并入 `harness-<sid>.log`，整个进程只产出这一份文件；
     - serve：每个会话独占一份文件，并发互不串台；进程级启动噪声落在 `harness-serve-boot-<ts>.log`。
 - 进程 stdout 镜像（nohup 落点）：`~/.harness-j.log`（`harness-j-log [行数|follow]`）
+- JVM 侧产物：`~/.harness/logs/gc-<时间>.log`（轮转 5×20MB）、heap dump、`hs_err_pid*.log`
 - 事件溯源表: `<工作区>/.harness/harness.db`（`harness-j-log db`）
 - Span trace: `<工作区>/.harness/traces/*.json`（`harness-j-log trace`）
 - 工具输出全文: `<工作区>/.harness/tool-output/`
