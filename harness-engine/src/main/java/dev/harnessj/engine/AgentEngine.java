@@ -12,6 +12,8 @@ import dev.harnessj.ctx.Span;
 import dev.harnessj.event.EventBus;
 import dev.harnessj.event.Events;
 import dev.harnessj.llm.HistoryFlattener;
+import dev.harnessj.log.Log;
+import dev.harnessj.log.Logs;
 import dev.harnessj.llm.LlmClient;
 import dev.harnessj.llm.LlmException;
 import dev.harnessj.permission.*;
@@ -51,6 +53,10 @@ public final class AgentEngine implements AgentRunner {
     private final PermissionEngine permission;
     private final ApprovalManager approvals;
     private final PromptComposer composer;
+    private static final Log log = Logs.get(AgentEngine.class);
+    /** 压缩专线：级别可单独调（HARNESS_LOG=dev.harnessj.compaction=debug）。 */
+    private static final Log clog = Logs.get("dev.harnessj.compaction");
+
     private final Compactor compactor;
     private final EngineConfig config;
     private final EventBus bus;
@@ -162,6 +168,10 @@ public final class AgentEngine implements AgentRunner {
             autoTitleFromFirstMessage(sessionId, userText);
         }
         Path wd = workDirOf(sessionId);
+        log.session(sessionId).info("run start model={} workdir={} contextLimit={} maxTurns={} plan={} "
+                        + "continueOnDeny={} compaction[{}]", config.model(), wd, config.limit().context(),
+                config.maxTurns(), config.planMode(), config.continueLoopOnDeny(),
+                config.compaction().describe(config.limit()));
         bus.publish(new Events.RunStarted(sessionId, wd.toString(), userText));
         Ctx runCtx = Span.start(ctx, "Agent.Run");
         Span root = runCtx.get(Ctx.SPAN_KEY, Span.class);
@@ -274,16 +284,23 @@ public final class AgentEngine implements AgentRunner {
                     if (Overflow.isOverflow(lastAssistant.usage(), config.limit(),
                             config.limit().maxOutputTokens(), config.compaction().reservedTokens(),
                             est.estDeltaWithMargin(deltaChars), config.compaction().threshold())) {
-                        logOverflowCheck(sessionId, lastAssistant.usage(), deltaChars, est);
                         if (!config.compaction().auto()) {
                             // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
                             if (!rs.autoOffWarned) {
                                 rs.autoOffWarned = true;
+                                clog.session(sessionId).with("turn", turn)
+                                        .warn("已触线但 compaction.auto=false，跳过自动压缩（可手动 /compact）"
+                                                        + " estimated={} watermark={}",
+                                                lastAssistant.usage().promptTokens() + est.estDeltaWithMargin(deltaChars),
+                                                watermark());
                                 bus.publish(new Events.ErrorOccurred(sessionId, "compaction",
                                         "上下文已溢出但 compaction.auto=false：可用 /compact 手动压缩"));
+                                store.appendEvent(sessionId, "compaction_skip",
+                                        obj("reason", "auto_off", "turn", turn, "watermark", watermark()));
                             }
                         } else {
-                            enqueueCompaction(sessionId, true, false);
+                            triggerCompaction(ctx, sessionId, "pre_check", true, false,
+                                    lastAssistant.usage(), deltaChars, rs);
                             continue;
                         }
                     }
@@ -291,6 +308,7 @@ public final class AgentEngine implements AgentRunner {
 
                 // 走到这里才是一次真实 LLM 轮次（任务/退出/溢出分支已 continue，不计数）。
                 turn++;
+                rs.turn = turn;
                 store.addTurns(sessionId, 1);   // 轮次落库（服务端真源累加，页面刷新后仍可见）
                 Ctx turnCtx = Span.start(ctx, "Turn-" + turn);
                 Span ts = turnCtx.get(Ctx.SPAN_KEY, Span.class);
@@ -336,7 +354,8 @@ public final class AgentEngine implements AgentRunner {
         if (compactionService != null && config.compaction().prune()) {
             try {
                 SummaryCompactor.prune(store, sessionId, config.compaction().preserveRecentTokens());
-            } catch (Exception ignore) {
+            } catch (Exception e) {
+                clog.session(sessionId).warn(e, "prune 轨失败（不影响主流程）");
             }
         }
         RunResult r = summarize(store.session(sessionId).orElse(null), turn, stopReason);
@@ -437,6 +456,13 @@ public final class AgentEngine implements AgentRunner {
         if (!textBuf.isEmpty())
             newParts.add(thinking ? 0 : countToolPrefix(newParts), new Part.Text(textBuf.toString(), false));
         if (!thinking) newParts.add(new Part.StepFinish(usageRef.get(), snapHash));
+        // 关键节点补齐（详细设计 §7.2 的 attr 清单）：快照 hash 与中断标记直接进 trace。
+        Span stepSpan = ctx.get(Ctx.SPAN_KEY, Span.class);
+        if (stepSpan != null) {
+            stepSpan.attribute("snapshot_hash", snapHash == null ? "off" : snapHash);
+            stepSpan.attribute("interrupted", ctx.isCancelled());
+            if (usageRef.get() != null) stepSpan.attribute("prompt_tokens", usageRef.get().promptTokens());
+        }
         String finish = calls.isEmpty() ? Message.FINISH_STOP : Message.FINISH_TOOL_CALLS;
         store.replaceMessage(sessionId, assistant.withParts(List.copyOf(newParts)).withFinish(finish, usageRef.get()));
 
@@ -447,7 +473,7 @@ public final class AgentEngine implements AgentRunner {
         }
         // 流内溢出：落一个压缩任务，下一轮循环顶部优先处理（三触发点之一）。[OC processor.ts:475]
         if (needsCompaction.get()) {
-            enqueueCompaction(sessionId, true, true);
+            triggerCompaction(ctx, sessionId, "stream_finish", true, true, usageRef.get(), 0L, rs);
         }
         return !calls.isEmpty();
     }
@@ -506,8 +532,11 @@ public final class AgentEngine implements AgentRunner {
                         c.name, String.format(EnginePrompts.DOOM_LOOP_ASK, n), config.approvalTimeoutMs());
                 if (!dd.allowed()) {
                     rs.blocked = !config.continueLoopOnDeny();
+                    log.session(sessionId).warn("doom_loop 拒绝执行 tool={} 连续次数={} blocked={}（同工具同参数重复）",
+                            c.name, n, rs.blocked);
                     return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_BLOCKED, n));
                 }
+                log.session(sessionId).warn("doom_loop 人工放行 tool={} 连续次数={}", c.name, n);
             }
             // ② 权限决策：bash 走拆链 + arity；其余按工具键。工具内部可再细粒度 ask。
             BaseTool.AskGateway ask = (tool, resource) -> gateFor(ctx, sessionId, c.callId, tool, resource, rs);
@@ -516,6 +545,8 @@ public final class AgentEngine implements AgentRunner {
                 Rule.Decision d = permission.decideCommand(cmd);
                 if (d.action() == Rule.Action.DENY) {
                     rs.blocked = !config.continueLoopOnDeny();
+                    log.session(sessionId).warn("权限拒绝 tool=bash reason={} blocked={} cmd={}", d.reason(),
+                            rs.blocked, dev.harnessj.log.Redaction.truncate(cmd, 120));
                     return ToolOutput.error(EnginePrompts.PERM_DENIED_PREFIX + d.reason());
                 }
                 if (d.action() == Rule.Action.ASK) {
@@ -523,6 +554,7 @@ public final class AgentEngine implements AgentRunner {
                             config.approvalTimeoutMs());
                     if (!r.allowed()) {
                         rs.blocked = !config.continueLoopOnDeny();
+                        log.session(sessionId).warn("人工拒绝 tool=bash reason={} blocked={}", r.reason(), rs.blocked);
                         return ToolOutput.error(EnginePrompts.HUMAN_REJECTED_PREFIX + r.reason());
                     }
                 }
@@ -534,6 +566,11 @@ public final class AgentEngine implements AgentRunner {
                 out = ToolOutput.error(Recovery.enhance(c.name, out.output()));
             }
             if (sp != null) sp.attribute("is_error", out.isError());
+            if (out.isError()) {
+                log.session(sessionId).with("tool", c.name).warn("工具执行失败 args={} output={}",
+                        dev.harnessj.log.Redaction.truncate(c.args, 120),
+                        dev.harnessj.log.Redaction.truncate(out.output(), 240));
+            }
             return out;
         } finally {
             if (sp != null) sp.end();
@@ -562,11 +599,17 @@ public final class AgentEngine implements AgentRunner {
     private void logOverflowCheck(String sessionId, Message.Usage usage, long deltaChars, TokenRatioEstimator est) {
         try {
             long rawExtra = est.estTokens(deltaChars);
+            long wm = watermark();
             store.appendEvent(sessionId, "overflow_check",
                     "{\"prompt\":" + usage.promptTokens() + ",\"deltaChars\":" + deltaChars
                             + ",\"ratio\":" + est.ratio()
                             + ",\"rawExtra\":" + rawExtra
-                            + ",\"estimated\":" + (usage.promptTokens() + rawExtra) + "}");
+                            + ",\"estimated\":" + (usage.promptTokens() + rawExtra)
+                            + ",\"watermark\":" + wm
+                            + ",\"threshold\":" + config.compaction().threshold() + "}");
+            clog.session(sessionId).debug("overflow 预检 prompt={} rawExtra={} estimated={} watermark={} 余量={}",
+                    usage.promptTokens(), rawExtra, usage.promptTokens() + rawExtra, wm,
+                    wm - usage.promptTokens() - rawExtra);
         } catch (Exception ignore) {
             // 观测失败绝不阻断主循环
         }
@@ -612,8 +655,22 @@ public final class AgentEngine implements AgentRunner {
         }
         msgs.addAll(store.workingMemory(sessionId));
         // 视图整形：token 比例水位（usable×view_watermark_ratio，含下限）+ 按轮保护区。[JC F-12]
-        return compactor.compact(msgs, ratioOf(sessionId).ratio(),
-                config.compaction().viewWatermark(config.limit()), config.compaction().viewProtectTurns());
+        double ratio = ratioOf(sessionId).ratio();
+        int wm = config.compaction().viewWatermark(config.limit());
+        List<Message> shaped = compactor.compact(msgs, ratio, wm, config.compaction().viewProtectTurns());
+        if (shaped != msgs) {
+            int masked = 0;
+            for (int i = 0; i < shaped.size() && i < msgs.size(); i++) {
+                if (shaped.get(i) != msgs.get(i)) masked++;
+            }
+            clog.session(sessionId).info("view shaped watermark={} maskedMessages={} history={} ratio={}",
+                    wm, masked, msgs.size(), ratio);
+            try {
+                bus.publish(new Events.ViewShaped(sessionId, wm, masked, msgs.size()));
+            } catch (Exception ignore) {
+            }
+        }
+        return shaped;
     }
 
     private List<ToolDefinition> visibleTools() {
@@ -680,23 +737,79 @@ public final class AgentEngine implements AgentRunner {
      * 与 auto=false 解耦——配置关掉自动压缩时，手动入口仍可用。
      */
     public void compactNow(Ctx ctx, String sessionId) throws Exception {
-        enqueueCompaction(sessionId, false, false);
+        clog.session(sessionId).info("手动压缩请求 /compact");
+        triggerCompaction(ctx, sessionId, "manual", false, false, lastUsage(sessionId), 0L, new RunState());
         List<Task> tasks = store.peekTasks(sessionId);
         if (!tasks.isEmpty()) handleTasks(ctx, sessionId, tasks);
     }
 
     private void enqueueCompaction(String sessionId, boolean auto, boolean overflow) {
-        store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow));
+        store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow, "restart"));
+    }
+
+    /** 观测用极简 JSON 对象（字符串值自动加引号并转义，数字/布尔原样）。 */
+    private static String obj(Object... kv) {
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i + 1 < kv.length; i += 2) {
+            if (i > 0) sb.append(',');
+            sb.append('"').append(kv[i]).append("\":");
+            Object v = kv[i + 1];
+            if (v instanceof String str) {
+                sb.append('"').append(str.replace("\\", "\\\\").replace("\"", "\\\"")).append('"');
+            } else {
+                sb.append(v);
+            }
+        }
+        return sb.append('}').toString();
+    }
+
+    /** 生效水位线（观测统一口径：日志/事件与判定同源，不在别处再算一遍）。 */
+    private long watermark() {
+        return Overflow.usableTokens(config.limit(), config.limit().maxOutputTokens(),
+                config.compaction().reservedTokens(), config.compaction().threshold());
+    }
+
+    /** 会话最后一次实测 usage（观测用）。 */
+    private Message.Usage lastUsage(String sessionId) {
+        List<Message> all = store.messages(sessionId);
+        for (int i = all.size() - 1; i >= 0; i--) {
+            if (all.get(i).usage() != null) return all.get(i).usage();
+        }
+        return null;
+    }
+
+    /**
+     * 压缩触发点归一（轮前预检 / 流内触线 / 手动）：事件 + 日志 + 任务入队一处收口。
+     * 观测写失败绝不阻断主循环。
+     */
+    private void triggerCompaction(Ctx ctx, String sessionId, String reason, boolean auto, boolean overflow,
+                                   Message.Usage usage, long deltaChars, RunState rs) {
+        TokenRatioEstimator est = ratioOf(sessionId);
+        long prompt = usage == null ? 0L : usage.promptTokens();
+        long rawExtra = est.estTokens(deltaChars);
+        long extra = est.estDeltaWithMargin(deltaChars);
+        long wm = watermark();
+        int messages = store.workingMemory(sessionId).size();
+        Log l = clog.session(sessionId).with("turn", rs.turn).with("reason", reason);
+        l.info("trigger prompt={} deltaChars={} extra={} estimated={} watermark={} ratio={} messages={} auto={} overflow={}",
+                prompt, deltaChars, extra, prompt + rawExtra, wm, est.ratio(), messages, auto, overflow);
+        try {
+            bus.publish(new Events.CompactionStarted(sessionId, reason, auto, overflow, rs.turn, prompt, wm,
+                    est.ratio(), messages));
+            store.appendEvent(sessionId, "compaction_start",
+                    obj("reason", reason, "auto", auto, "overflow", overflow, "turn", rs.turn,
+                            "prompt", prompt, "deltaChars", deltaChars, "extra", extra,
+                            "estimated", prompt + rawExtra, "watermark", wm, "ratio", est.ratio(),
+                            "messages", messages));
+        } catch (Exception ignore) {
+        }
+        store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow, reason));
     }
 
     private void handleTasks(Ctx ctx, String sessionId, List<Task> tasks) throws Exception {
         for (Task t : tasks) {
             if (t instanceof Task.Compaction c) {
-                if (compactionService != null) {
-                    compactionService.compact(ctx, sessionId, c); // LLM 语义摘要轨。[F-24]
-                } else {
-                    runCompactionMarker(sessionId, c);
-                }
+                runCompaction(ctx, sessionId, c);
             } else if (t instanceof Task.Subtask st) {
                 Agent sub = Agent.subagent(config.model());
                 String report = runSubagent(ctx, sub, st.prompt(), workDirOf(sessionId), sessionId);
@@ -704,6 +817,62 @@ public final class AgentEngine implements AgentRunner {
                         String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report)));
             }
             store.completeTask(sessionId, taskIdOf(t));
+        }
+    }
+
+    /**
+     * 摘要轨执行：挂 Compaction span（Tracer 零改动即进 trace JSON）+ 耗时 + 前后消息量事件。
+     * 细节决策（tailBudget/tailStart/headChars）由 harness-context 的专线日志给出，这里不重复。
+     */
+    private void runCompaction(Ctx ctx, String sessionId, Task.Compaction c) throws Exception {
+        String reason = c.reason() == null ? "restart" : c.reason();
+        int before = store.messages(sessionId).size();
+        long beforePrompt = c.taskId() != null && lastUsage(sessionId) != null ? lastUsage(sessionId).promptTokens() : 0L;
+        Ctx cctx = Span.start(ctx, "Compaction");
+        Span cs = cctx.get(Ctx.SPAN_KEY, Span.class);
+        long t0 = System.nanoTime();
+        boolean ok = false;
+        String err = null;
+        try {
+            if (compactionService != null) {
+                compactionService.compact(cctx, sessionId, c); // LLM 语义摘要轨。[F-24]
+            } else {
+                runCompactionMarker(sessionId, c);
+            }
+            ok = true;
+        } catch (Exception e) {
+            err = String.valueOf(e);
+            throw e;
+        } finally {
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            int after = store.messages(sessionId).size();
+            int dropped = Math.max(0, before + 2 - after);   // 新增 marker/summary 两条
+            if (cs != null) {
+                cs.attribute("reason", reason);
+                cs.attribute("auto", c.auto());
+                cs.attribute("overflow", c.overflow());
+                cs.attribute("messages_before", before);
+                cs.attribute("messages_after", after);
+                cs.attribute("ok", ok);
+                cs.end();
+            }
+            Log l = clog.session(sessionId).with("reason", reason);
+            if (ok) {
+                l.info("done ms={} messages={}→{} promptBefore={} mode={}", ms, before, after, beforePrompt,
+                        compactionService != null ? "llm-summary" : "marker-only");
+            } else {
+                l.error("failed ms={} mode={} error={}", ms, compactionService != null ? "llm-summary" : "marker-only",
+                        dev.harnessj.log.Redaction.truncate(err, 200));
+            }
+            try {
+                bus.publish(new Events.CompactionFinished(sessionId, reason, ok, ms, beforePrompt, 0L, dropped,
+                        0, err));
+                store.appendEvent(sessionId, "compaction_done",
+                        obj("reason", reason, "ok", ok, "ms", ms, "messagesBefore", before,
+                                "messagesAfter", after, "promptBefore", beforePrompt,
+                                "droppedApprox", dropped));
+            } catch (Exception ignore) {
+            }
         }
     }
 
@@ -734,6 +903,7 @@ public final class AgentEngine implements AgentRunner {
         final Map<String, Integer> doom = new ConcurrentHashMap<>();
         volatile boolean blocked;
         volatile boolean autoOffWarned;   // compaction.auto=false 的溢出提示只发一次
+        int turn;                         // 仅观测用：事件/日志带轮次
     }
 
     private record Call(String callId, String name, String args) {

@@ -23,25 +23,27 @@ import java.util.List;
 public final class SummaryCompactor {
 
     private static final String SYSTEM = SummaryPrompts.SYSTEM;
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get("dev.harnessj.compaction");
 
     /**
      * 压缩双轨之二：机械 Prune（免费而常态，正交于摘要）。循环退出后异步调用。
      * [OC compaction.ts:241-287]：倒序、跳过最近 2 个 user turn、保护最近 40k token、候选 >20k 才动手、只打标记。
      */
-    public static void prune(SessionStore store, String sessionId) {
-        prune(store, sessionId, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS);
+    public static int prune(SessionStore store, String sessionId) {
+        return prune(store, sessionId, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS);
     }
 
     /**
      * @param protectTokens 最近保护区（harness.json 的 compaction.preserve_recent_tokens）
      */
-    public static void prune(SessionStore store, String sessionId, int protectTokens) {
+    public static int prune(SessionStore store, String sessionId, int protectTokens) {
         final int PROTECT_TOKENS = protectTokens > 0 ? protectTokens : ContextDefaults.DEF_PRUNE_PROTECT_TOKENS,
                 MIN_TOKENS = ContextDefaults.DEF_PRUNE_MIN_TOKENS,
                 SKIP_TURNS = ContextDefaults.DEF_PRUNE_SKIP_TURNS;
         List<Message> all = store.messages(sessionId);
         double ratio = currentRatio(store, sessionId);   // tail/prune 预算用无余量原值
-        int userTurns = 0, acc = 0;
+        int userTurns = 0, acc = 0, pruned = 0;
+        long[] accLogged = {0};
         boolean hitSummary = false;
         for (int i = all.size() - 1; i >= 0 && !hitSummary; i--) {
             Message m = all.get(i);
@@ -57,10 +59,20 @@ public final class SummaryCompactor {
                     if (acc > PROTECT_TOKENS) {
                         store.updateToolState(sessionId, m.id(), tc.callId(),
                                 new Part.ToolState.Completed(c.completedAt(), System.currentTimeMillis(), c.output()));
+                        pruned++;
+                        accLogged[0] += est;
                     }
                 }
             }
         }
+        if (pruned > 0) {
+            log.session(sessionId).info("prune 打标 prunedOutputs={} approxTokens={} protectTokens={} ratio={}",
+                    pruned, accLogged[0], PROTECT_TOKENS, ratio);
+        } else {
+            log.session(sessionId).debug("prune 无候选（保护区内或量不足） protectTokens={} ratio={}",
+                    PROTECT_TOKENS, ratio);
+        }
+        return pruned;
     }
 
     public interface CompactionService {
@@ -276,6 +288,7 @@ public final class SummaryCompactor {
                     ? SummaryPrompts.PREV_SUMMARY_OPEN + previousSummary + SummaryPrompts.PREV_SUMMARY_CLOSE_AND_instr + tail(head, headMax)
                     : SummaryPrompts.FIRST_SUMMARY_INSTRUCTION + tail(head, headMax);
             StringBuilder sb = new StringBuilder();
+            long t0 = System.nanoTime();
             try {
                 llm.stream(ctx, new LlmClient.Request(model,
                                 List.of(Message.system(Ids.next(), SYSTEM), Message.user(Ids.next(), userPrompt)),
@@ -284,8 +297,24 @@ public final class SummaryCompactor {
                             if (ev instanceof LlmEvent.TextDelta td) sb.append(td.delta());
                         });
             } catch (LlmException.ContextOverflowError coe) {
+                log.session(sessionId).error("摘要自身溢出（head 太大且 tail 保护不足）：headChars={} usable={} → 交引擎终止",
+                        head.length(), usable);
                 throw coe; // 不可救药：交引擎终止，勿静默降级。[OC compaction.ts:404-413]
+            } catch (RuntimeException e) {
+                log.session(sessionId).warn(e, "摘要模型调用失败 model={} headChars={}", model, head.length());
+                throw e;
             }
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            if (ms > 2000) {
+                log.session(sessionId).warn("摘要模型偏慢 ms={} model={}（small_model 未配置时用的是主模型）", ms, model);
+            } else {
+                log.session(sessionId).debug("摘要模型返回 ms={} summaryChars={}", ms, sb.length());
+            }
+
+            log.session(sessionId).info("summary tailStart={}/{} tailBudget={} ceiling={} protectTurns={} "
+                            + "headChars={} reusePrevSummary={} ratio={} usable={}",
+                    tailStart, all.size(), tailBudget, tailCeiling, protectLastTurns, head.length(),
+                    previousSummary != null, ratio, usable);
 
             // 3) 落 [marker, summary]，把 marker 置 completed 并记 tailStartId。
             String tailStartId = tailStart < all.size() ? all.get(tailStart).id() : null;

@@ -19,6 +19,8 @@ import java.util.stream.Stream;
  */
 public final class PromptComposer {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(PromptComposer.class);
+
     private static final String KERNEL = SystemPrompts.KERNEL;
     private static final String PLAN_MODE_PROTOCOL = SystemPrompts.PLAN_MODE_PROTOCOL;
 
@@ -122,10 +124,10 @@ public final class PromptComposer {
     public static List<SkillLoader.Skill> reloadSkills(String sessionId, Path workDir) {
         List<SkillLoader.Skill> skills = SkillLoader.discover(workDir);
         long global = skills.stream().filter(s -> "global".equals(SkillLoader.scope(s.path()))).count();
-        System.err.println("[skills] 会话 " + sessionId + " 工作目录 " + workDir
-                + " 重载技能 " + skills.size() + " 个（全局 " + global + " / 项目 " + (skills.size() - global) + "）");
+        log.info("skills 会话 {} 工作目录 {} 命中 {} 个（全局 {} / 项目 {}）",
+                sessionId, workDir, skills.size(), global, skills.size() - global);
         for (SkillLoader.Skill s : skills) {
-            System.err.println("[skills]   - " + s.name() + " [" + SkillLoader.scope(s.path()) + "] " + s.path());
+            log.info("skills   - {} [{}] {}", s.name(), SkillLoader.scope(s.path()), s.path());
         }
         return skills;
     }

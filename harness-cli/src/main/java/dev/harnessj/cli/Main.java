@@ -19,15 +19,18 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * harness-j 入口。子命令：run(默认) | serve | bench | revert | sessions。
+ * harness-j 入口。子命令：run(默认) | serve | bench | revert | sessions | deps。
  * 审批/提问不阻塞输入：引擎跑在虚拟线程，主线程泵 stdin（/approve /reject /answer）。[JC F-22/18][OC cli]
  */
 public final class Main {
 
     public static void main(String[] args) throws Exception {
+        // 全局开关先落：级别必须早于第一次 Logs.get（绑定后 logger 会快照实现）。
+        String lv = optValue(args, "--log-level");
+        if (lv != null) dev.harnessj.log.Logs.setLevelSpec(lv);
         String mode = args.length > 0 && (args[0].equals("serve") || args[0].equals("bench")
                 || args[0].equals("revert") || args[0].equals("sessions")
-                || args[0].equals("delete")) ? args[0] : "run";
+                || args[0].equals("delete") || args[0].equals("deps")) ? args[0] : "run";
         Path logFile = RunLog.install(mode); // 运行日志 → <tmpdir>/harness/logs
         if (logFile != null) System.err.println("[runlog] " + logFile);
         if (args.length > 0) {
@@ -54,6 +57,10 @@ public final class Main {
                 }
                 case "compact" -> {
                     compact(parse(slice(args)));
+                    return;
+                }
+                case "deps" -> {
+                    DepsCommand.main(slice(args));
                     return;
                 }
                 default -> {
@@ -419,6 +426,14 @@ public final class Main {
         }
     }
 
+    /** 取 {@code --flag value} 形式的值（不存在返回 null）。 */
+    private static String optValue(String[] args, String flag) {
+        for (int i = 0; i + 1 < args.length; i++) {
+            if (args[i].equals(flag)) return args[i + 1];
+        }
+        return null;
+    }
+
     private static String[] slice(String[] args) {
         return java.util.Arrays.copyOfRange(args, 1, args.length);
     }
@@ -435,6 +450,11 @@ public final class Main {
                   harness sessions
                   harness compact [-s sid]  # 手动跑一次摘要压缩（REPL 内 /compact 同义）
                   harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
+                  harness deps               # 除 JDK 外的第三方 jar/sdk 清单 + 日志实现绑定
+                日志（门面 dev.harnessj.log，实现 log4j2 可换）：
+                        --log-level "info,dev.harnessj.context=debug"（等价环境变量 HARNESS_LOG）；
+                        HARNESS_LOG_PROVIDER=simple|none|log4j2 换实现；-Dharness.log.file=<path> 另落滚动文件；
+                        HARNESS_LOG_CONFIG=<path> 自带 log4j2 配置。
                 模型配置：harness.json（opencode 全局 JSON 风格：provider/models/model/small_model），
                         合并链 ~/.harness/config/{config,harness}.json → $HARNESS_CONFIG（排他）→
                         cwd 向上至 git root 每级 harness.json|harness.jsonc|.harness/|config/ →

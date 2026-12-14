@@ -13,6 +13,7 @@ public final class TerminalReporter {
     private static final String GREEN = "\033[32m";
     private static final String YELLOW = "\033[33m";
     private static final String RED = "\033[31m";
+    private static final String MAGENTA = "\033[35m";
     private static final String BOLD = "\033[1m";
     private static final String RESET = "\033[0m";
 
@@ -59,6 +60,20 @@ public final class TerminalReporter {
         });
         bus.subscribe(Events.ErrorOccurred.class, e ->
                 System.out.println(RED + "  错误@" + e.where() + ": " + e.message() + RESET));
+        // 压缩会改变模型看到的内容，必须让用户当场知道（细节目表在日志/trace 里）。
+        bus.subscribe(Events.CompactionStarted.class, e ->
+                System.out.println(MAGENTA + "  ◐ 上下文压缩" + RESET + DIM + " 触发=" + e.reason()
+                        + " prompt=" + e.promptTokens() + "/" + e.watermark()
+                        + " 水位比=" + (e.watermark() > 0
+                        ? String.format("%.0f%%", e.promptTokens() * 100.0 / e.watermark()) : "?")
+                        + " 消息=" + e.messages() + RESET));
+        bus.subscribe(Events.CompactionFinished.class, e ->
+                System.out.println((e.ok() ? GREEN + "  ✓ 压缩完成" : RED + "  ✗ 压缩失败") + RESET + DIM
+                        + " " + e.ms() + "ms 丢弃≈" + e.droppedMessages() + " 条"
+                        + (e.error() == null ? "" : " " + e.error()) + RESET));
+        bus.subscribe(Events.ViewShaped.class, e ->
+                System.out.println(DIM + "  ◌ 视图整形：掩码 " + e.maskedMessages() + " 条（水位 "
+                        + e.watermarkTokens() + " tokens）" + RESET));
         bus.subscribe(Events.RunDone.class, e -> {
             System.out.println("\n" + BOLD + "■ 结束" + RESET + " 原因=" + e.stopReason()
                     + " 轮数=" + e.turns() + DIM + String.format(" in=%d out=%d",

@@ -20,6 +20,8 @@ import java.util.Map;
  */
 public final class McpLoader {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(McpLoader.class);
+
     private static final String MCP_DESC_PREFIX = " 提供: ";
     private static final List<McpClient> CLIENTS = new ArrayList<>();
 
@@ -53,11 +55,11 @@ public final class McpLoader {
                         count++;
                     }
                 } catch (Exception serverFail) {
-                    System.err.println("[mcp] server " + server + " 接入失败(跳过): " + serverFail.getMessage());
+                    log.warn("MCP server 接入失败（跳过）server={} err={}", server, serverFail.toString());
                 }
             }
         } catch (IOException bad) {
-            System.err.println("[mcp] 配置解析失败: " + bad.getMessage());
+            log.warn("MCP 配置解析失败（整段忽略）err={}", bad.toString());
         }
         return count;
     }

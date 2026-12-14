@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.harnessj</groupId>
+        <artifactId>harness-j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>harness-log</artifactId>
+    <name>harness-j :: log (facade)</name>
+    <description>
+        日志门面：全工程唯一允许业务代码 import 的日志包。零第三方依赖（纯 JDK），
+        实现经 META-INF/services 的 LogProvider 挂载（默认 harness-log-log4j2，缺失则内置 simple）。
+    </description>
+    <dependencies>
+        <!-- 刻意零依赖：门面必须比任何实现更底层，不得引用 harness-common 之外的本工程模块。 -->
+    </dependencies>
+</project>

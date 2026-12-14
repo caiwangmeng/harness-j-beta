@@ -18,6 +18,8 @@ public final class RetryingLlmClient implements LlmClient {
         this.policy = policy;
     }
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(RetryingLlmClient.class);
+
     @Override
     public void stream(Ctx ctx, Request req, LlmEventHandler handler) throws LlmException {
         int attempt = 0;
@@ -28,9 +30,20 @@ public final class RetryingLlmClient implements LlmClient {
                 return;
             } catch (LlmException e) {
                 boolean canRetry = policy.retryable(e) && !policy.shouldGiveUp(attempt) && !ctx.isCancelled();
-                if (!canRetry) throw e;
+                if (!canRetry) {
+                    if (attempt > 0 || policy.retryable(e)) {
+                        log.with("model", req.model()).error(e, "LLM 调用放弃重试 attempt={} type={}",
+                                attempt, e.getClass().getSimpleName());
+                    }
+                    throw e;
+                }
+                long delayMs = policy.delay(e, attempt).toMillis();
+                log.with("model", req.model())
+                        .warn("LLM 调用失败将重试 attempt={} delay={}ms type={} msg={}", attempt + 1, delayMs,
+                                e.getClass().getSimpleName(),
+                                dev.harnessj.log.Redaction.truncate(String.valueOf(e.getMessage()), 180));
                 try {
-                    Thread.sleep(policy.delay(e, attempt).toMillis());
+                    Thread.sleep(delayMs);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     throw new LlmException.AbortedError(LlmDefaults.DEF_INTERRUPTED_BACKOFF_REASON);

@@ -10,4 +10,11 @@
     <artifactId>harness-common</artifactId>
     <name>harness-j :: common</name>
     <description>全局默认值常量（DEF_ 前缀）与提示词常量</description>
+    <dependencies>
+        <!-- 日志门面（业务只 import dev.harnessj.log）。实现由 cli 侧 harness-log-log4j2 提供。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-log</artifactId>
+        </dependency>
+    </dependencies>
 </project>

@@ -17,10 +17,14 @@
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <junit.version>5.10.2</junit.version>
+        <harness.version>0.1.0-SNAPSHOT</harness.version>
     </properties>
 
     <modules>
+        <module>harness-deps</module>
         <module>harness-common</module>
+        <module>harness-log</module>
+        <module>harness-log-log4j2</module>
         <module>harness-schema</module>
         <module>harness-ctx</module>
         <module>harness-event</module>
@@ -40,19 +44,23 @@
 
     <dependencyManagement>
         <dependencies>
+            <!-- 第三方版本唯一真源（jackson/log4j2/sqlite/junit 全在此声明，见该文件注释）。 -->
             <dependency>
-                <groupId>org.junit</groupId>
-                <artifactId>junit-bom</artifactId>
-                <version>${junit.version}</version>
+                <groupId>dev.harnessj</groupId>
+                <artifactId>harness-deps</artifactId>
+                <version>${harness.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
             <dependency>
-                <groupId>com.fasterxml.jackson</groupId>
-                <artifactId>jackson-bom</artifactId>
-                <version>2.17.2</version>
-                <type>pom</type>
-                <scope>import</scope>
+                <groupId>dev.harnessj</groupId>
+                <artifactId>harness-log</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.harnessj</groupId>
+                <artifactId>harness-log-log4j2</artifactId>
+                <version>${project.version}</version>
             </dependency>
             <dependency>
                 <groupId>dev.harnessj</groupId>
@@ -158,7 +166,47 @@
                     <artifactId>maven-shade-plugin</artifactId>
                     <version>3.5.3</version>
                 </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-dependency-plugin</artifactId>
+                    <version>3.6.1</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-enforcer-plugin</artifactId>
+                    <version>3.4.1</version>
+                </plugin>
             </plugins>
         </pluginManagement>
+
+        <plugins>
+            <!-- 依赖卫生：Java 21 起步、pom 不得重复声明同一依赖、传递版本不得倒退。
+                 「谁引入了第三方」由 harness-deps（版本）+ DependencyGateTest（import 白名单）双重收口。 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>dep-hygiene</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[21,)</version>
+                                </requireJavaVersion>
+                                <requireMavenVersion>
+                                    <version>[3.6.3,)</version>
+                                </requireMavenVersion>
+                                <banDuplicatePomDependencyVersions/>
+                                <requireUpperBoundDeps/>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
     </build>
 </project>

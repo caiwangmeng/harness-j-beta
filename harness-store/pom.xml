@@ -10,6 +10,12 @@
     <artifactId>harness-store</artifactId>
     <name>harness-j :: store</name>
     <dependencies>
+        <!-- 日志门面（业务只 import dev.harnessj.log）。实现由 cli 侧 harness-log-log4j2 提供。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-log</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>dev.harnessj</groupId>
             <artifactId>harness-common</artifactId>
@@ -20,10 +26,10 @@
             <artifactId>harness-schema</artifactId>
         </dependency>
 
+        <!-- 版本来自 harness-deps（sqlite.version）。 -->
         <dependency>
             <groupId>org.xerial</groupId>
             <artifactId>sqlite-jdbc</artifactId>
-            <version>3.45.3.0</version>
         </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>

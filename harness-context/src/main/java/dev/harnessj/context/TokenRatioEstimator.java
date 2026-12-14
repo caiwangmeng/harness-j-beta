@@ -1,6 +1,8 @@
 package dev.harnessj.context;
 
 import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.log.Log;
+import dev.harnessj.log.Logs;
 
 /**
  * 动态 Tokenizer：chars→tokens 密度（tokens/char）的指数衰减估算器。[详细设计 §4.3 定稿]
@@ -38,8 +40,22 @@ public final class TokenRatioEstimator {
     }
 
     public double ratio() {
-        return ratioOf(sTokens, sChars);
+        double r = ratioOf(sTokens, sChars);
+        // 顶到钳制边界说明 chars↔tokens 密度估算已经不可信（多为中英混排/超长代码块），
+        // 这时溢出判定会系统性偏大或偏小，必须留一条 WARN 供事后复盘。
+        if (sChars >= ContextDefaults.DEF_TOKEN_RATIO_MIN_SAMPLE_CHARS
+                && (r <= ContextDefaults.DEF_TOKEN_RATIO_MIN || r >= ContextDefaults.DEF_TOKEN_RATIO_MAX)) {
+            Log log = Logs.get(TokenRatioEstimator.class);
+            if (log.isWarnEnabled() && r != lastWarned) {
+                lastWarned = r;
+                log.warn("token 密度触边 ratio={} sTokens={} sChars={}（溢出判定可能失准，检查模型分词口径）",
+                        r, (long) sTokens, (long) sChars);
+            }
+        }
+        return r;
     }
+
+    private double lastWarned = Double.NaN;
 
     /**
      * 采样一个 LLM step（粒度=本次请求）。无效样本（promptChars&lt;500 或 promptTokens&lt;=0）直接跳过，

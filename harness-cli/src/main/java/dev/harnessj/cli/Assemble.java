@@ -34,6 +34,8 @@ import java.util.Map;
  */
 public final class Assemble {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(Assemble.class);
+
     private static Map<String, String> fileVars;
     private static Map<String, String> jsonVars;
 
@@ -91,14 +93,14 @@ public final class Assemble {
         // 权限：内置默认集/yolo + harness.json permission 节（后者赢）+ 持久化 always 授权。
         RuleSet rules = o.yolo ? RuleSet.yolo() : RuleSet.defaults();
         int cfgRules = rules.applyPermission(permissionEntries(r.permission));
-        if (cfgRules > 0) System.err.println("[permission] harness.json 覆盖 " + cfgRules + " 条规则");
+        if (cfgRules > 0) log.info("permission 节生效 {} 条覆盖规则（内置默认集之后追加）", cfgRules);
         DefaultPermissionEngine permission = new DefaultPermissionEngine(rules, store.loadGrants(), store::saveGrant);
         ApprovalManager approvals = new ApprovalManager(bus);
         approvals.bindGrant(permission);
 
         // 快照钩子：家目录工作区自动关闭（防 git add -A 全盘扫描）。
         boolean homeDir = workDir.toAbsolutePath().equals(Path.of(System.getProperty("user.home")).toAbsolutePath());
-        if (homeDir && !o.noSnapshot) System.err.println("[config] 工作区=家目录，快照已自动关闭（请在项目目录启动）");
+        if (homeDir && !o.noSnapshot) log.warn("工作区=家目录，快照已自动关闭（请在项目目录启动，避免 git add -A 全盘扫描）");
         SnapshotHook snapshots = (o.noSnapshot || homeDir) ? SnapshotHook.noop() : new ShadowGit(workDir, dataDir);
 
         ModelLimit limit = r.limit != null ? r.limit : ModelLimits.of(o.model);
@@ -112,6 +114,15 @@ public final class Assemble {
                         r.compaction.reserved(compLimit), r.compaction.protectLastTurns(),
                         r.compaction.tailBudgetRatio(), r.compaction.tailCeilingRatio(),
                         r.compaction.tailBudgetTokens(), r.compaction.tailCeilingTokens());
+
+        // 生效配置快照（每次装配一条 INFO）：层级 merge 后的最终值 + 每个字段的来源层 + 两个派生量，
+        // 让「运行时到底按哪份配置在压缩」可被直接回答，而不是靠猜 harness.json 的覆盖顺序。
+        log.info("effective config model={} protocol={} limit={} small={} snapshot={} yolo={} plan={} "
+                        + "thinking={} maxTurns={} | compaction[{}] | sources={}",
+                o.model, r.protocol, r.limit == null ? "unknown" : r.limit.context(), o.smallModel == null ? o.model : o.smallModel,
+                homeDir || o.noSnapshot ? "off" : "shadow-git", o.yolo, o.plan, o.thinking, o.turns,
+                cfg.compaction().describe(cfg.limit()),
+                r.compactionSources);
 
         AgentEngine engine = new AgentEngine(llm, registry, store, permission, approvals, bus, cfg,
                 snapshots, compaction);
@@ -153,8 +164,7 @@ public final class Assemble {
                     o.model = b.modelId();
                     if (o.scriptedClient == null) o.scriptedClient = demoScript();
                     // mock 也吃 permission/compaction/limit 三节（离线演示同样可验证配置）
-                    System.err.println("[config] model=" + b.ref() + " protocol=mock permission+="
-                            + b.permission().size());
+                    log.debug("binding ref={} protocol=mock permission+={}", b.ref(), b.permission().size());
                     return new Resolved(CliDefaults.PROTOCOL_MOCK, "n/a", "n/a", b.modelId(),
                             b.limit().context() > 0 ? b.limit() : null,
                             toCompaction(b.compaction()), b.permission());
@@ -174,14 +184,13 @@ public final class Assemble {
                     o.smallLimit = s.limit().context() > 0 ? s.limit() : ModelLimits.of(s.modelId());
                 }
                 EngineConfig.Compaction cmp = toCompaction(b.compaction());
-                System.err.println("[config] model=" + b.ref() + " protocol=" + b.protocol()
-                        + " ctx=" + lim.context() + " out=" + lim.output()
-                        + (o.smallModel != null ? " small=" + o.smallModel : "")
-                        + " compaction(auto=" + cmp.auto() + ",reserved=" + cmp.reserved(lim)
-                        + ",threshold=" + cmp.threshold() + ",prune=" + cmp.prune() + ") permission+=" + b.permission().size());
+                log.debug("binding ref={} protocol={} ctx={} out={} small={} permission+={} compaction.auto={}",
+                        b.ref(), b.protocol(), lim.context(), lim.output(), o.smallModel,
+                        b.permission().size(), cmp.auto());
                 if (!cmp.auto())
-                    System.err.println("[config] compaction.auto=false：溢出不自动压缩，必要时用 /compact 手动触发");
-                return new Resolved(b.protocol(), base, key, b.modelId(), lim, cmp, b.permission());
+                    log.warn("compaction.auto=false：溢出不自动压缩，必要时用 /compact 手动触发");
+                return new Resolved(b.protocol(), base, key, b.modelId(), lim, cmp, b.permission(),
+                        b.compactionSources());
             }
         }
         return legacy(o);
@@ -282,9 +291,17 @@ public final class Assemble {
         final ModelLimit limit;
         final EngineConfig.Compaction compaction;
         final List<ModelConfig.PermissionRule> permission;
+        /** compaction 各字段的来源层（观测用；无 harness.json 时为「内置默认」）。 */
+        final String compactionSources;
 
         Resolved(String protocol, String baseUrl, String apiKey, String model, ModelLimit limit,
                  EngineConfig.Compaction compaction, List<ModelConfig.PermissionRule> permission) {
+            this(protocol, baseUrl, apiKey, model, limit, compaction, permission, "内置默认");
+        }
+
+        Resolved(String protocol, String baseUrl, String apiKey, String model, ModelLimit limit,
+                 EngineConfig.Compaction compaction, List<ModelConfig.PermissionRule> permission,
+                 String compactionSources) {
             this.protocol = protocol;
             this.baseUrl = baseUrl;
             this.apiKey = apiKey;
@@ -292,6 +309,7 @@ public final class Assemble {
             this.limit = limit;
             this.compaction = compaction != null ? compaction : EngineConfig.Compaction.defaults();
             this.permission = permission != null ? permission : List.of();
+            this.compactionSources = compactionSources != null ? compactionSources : "内置默认";
         }
     }
 
@@ -346,7 +364,7 @@ public final class Assemble {
                     m.put(l.substring(0, eq).strip(),
                             l.substring(eq + 1).strip().replaceAll("^\"|\"$|'$", ""));
                 }
-                System.err.println("[config] 已加载 " + f);
+                log.info("已加载 legacy 配置 {}", f);
                 return m;
             } catch (Exception ignore) {
             }

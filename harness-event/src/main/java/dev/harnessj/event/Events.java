@@ -79,6 +79,32 @@ public final class Events {
     public record RetryScheduled(String sessionId, int attempt, long delayMs, String reason) implements EventBus.Event {
     }
 
+    /**
+     * 压缩开始（三触发点归一后统一发这一个事件）。[详细设计 §7.3 compaction.*]
+     *
+     * @param reason pre_check=轮前预检 / stream_finish=流内 usage 触线 / manual=/compact 手动 / auto_off=配置关闭被跳过
+     */
+    public record CompactionStarted(String sessionId, String reason, boolean auto, boolean overflow,
+                                    int turn, long promptTokens, long watermark, double ratio,
+                                    int messages) implements EventBus.Event {
+    }
+
+    /**
+     * 压缩结束。
+     *
+     * @param droppedMessages 被摘要吸收掉的消息条数（tail 之前的部分）
+     * @param afterTokens     压缩后再次估算的 prompt 体量（拿不到实测时为 0）
+     */
+    public record CompactionFinished(String sessionId, String reason, boolean ok, long ms,
+                                     long beforeTokens, long afterTokens, int droppedMessages,
+                                     int tailStart, String error) implements EventBus.Event {
+    }
+
+    /** 视图整形（token 水位触发的整段掩码），排障「为什么模型看到的是这样」。 */
+    public record ViewShaped(String sessionId, int watermarkTokens, int maskedMessages, int messages)
+            implements EventBus.Event {
+    }
+
     public record ErrorOccurred(String sessionId, String where, String message) implements EventBus.Event {
     }
 

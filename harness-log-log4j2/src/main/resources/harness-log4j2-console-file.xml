@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  内置默认日志配置（控制台 + 滚动文件）。启用条件：解析出 harness.log.file
+  （系统属性 harness.log.file 或环境变量 HARNESS_LOG_TARGET，支持波浪号展开）。
+  轮转：单文件 20MB，保留 5 份（filePattern 的 %i 序号）。
+-->
+<Configuration name="harness-file" status="WARN" monitorInterval="0">
+    <Appenders>
+        <Console name="stderr" target="SYSTEM_ERR" ignoreExceptions="true">
+            <PatternLayout pattern="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%t] %c{1.} - %msg%n"/>
+        </Console>
+        <RollingFile name="file" fileName="${sys:harness.log.file}" filePattern="${sys:harness.log.file}.%i"
+                     append="true" bufferedIO="true" ignoreExceptions="true">
+            <PatternLayout pattern="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%t] %c{1.} - %msg%n"/>
+            <Policies>
+                <SizeBasedTriggeringPolicy size="20 MB"/>
+            </Policies>
+            <DefaultRolloverStrategy max="5"/>
+        </RollingFile>
+    </Appenders>
+
+    <Loggers>
+        <Root level="info">
+            <AppenderRef ref="stderr"/>
+            <AppenderRef ref="file"/>
+        </Root>
+        <Logger name="org.xerial" level="warn" additivity="false">
+            <AppenderRef ref="file"/>
+        </Logger>
+    </Loggers>
+</Configuration>

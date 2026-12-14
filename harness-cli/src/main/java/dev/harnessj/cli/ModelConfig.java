@@ -34,6 +34,8 @@ import java.util.regex.Pattern;
  */
 public final class ModelConfig {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(ModelConfig.class);
+
     private static final Pattern ENV_REF = Pattern.compile("\\{env:([A-Za-z_][A-Za-z0-9_]*)}");
     private static final Pattern FILE_REF = Pattern.compile("\\{file:([^}]+)}");
     private static final ObjectMapper MAPPER = JsonMapper.builder()
@@ -53,11 +55,23 @@ public final class ModelConfig {
     public record PermissionRule(String tool, String pattern, String action) {
     }
 
-    /** compaction 节合并结果；字段为 null 表示该层未声明，由装配层取默认值。 */
+    /**
+     * compaction 节合并结果；字段为 null 表示该层未声明，由装配层取内置默认。
+     *
+     * @param sources 每个字段最终由哪一层决定（{@code threshold=model,prune=provider,…}），
+     *                观测必须能回答「运行时到底取的是哪份配置」——只看最终值看不出层级覆盖。
+     */
     public record CompactionCfg(Boolean auto, Integer reserved, Integer preserveRecentTokens, Boolean prune,
                                 Double threshold, Integer protectLastTurns, Double tailBudgetRatio,
                                 Double tailCeilingRatio, Integer tailBudgetTokens, Integer tailCeilingTokens,
-                                Double viewWatermarkRatio, Integer viewProtectTurns) {
+                                Double viewWatermarkRatio, Integer viewProtectTurns,
+                                Map<String, String> sources) {
+
+        /** 声明层的来源串；未声明的字段列在 {@code =default} 里。 */
+        public String describeSources() {
+            if (sources == null || sources.isEmpty()) return "全部内置默认";
+            return sources.toString();
+        }
     }
 
     /** 解析出的可装配信息：一条 provider+model 的完整绑定（含该模型的 permission/compaction 生效值）。 */
@@ -72,6 +86,11 @@ public final class ModelConfig {
 
         public boolean anthropic() {
             return CliDefaults.PROTOCOL_ANTHROPIC.equals(protocol);
+        }
+
+        /** compaction 各字段的最终来源层（观测用）。 */
+        public String compactionSources() {
+            return compaction == null ? "默认" : compaction.describeSources();
         }
     }
 
@@ -94,7 +113,7 @@ public final class ModelConfig {
 
     /** 顶层 {@code compaction} 节。 */
     public CompactionCfg compaction() {
-        return compactionCfg(root.path("compaction"));
+        return compactionCfg(new String[]{"config"}, root.path("compaction"));
     }
 
     /** 进程级单例：首次访问时读盘，之后复用（CLI/serve 共用一份配置）。 */
@@ -137,7 +156,7 @@ public final class ModelConfig {
                     inlined = true;
                 }
             } catch (Exception e) {
-                System.err.println("[config] " + CliDefaults.DEF_CONFIG_CONTENT_ENV + " 解析失败: " + e.getMessage());
+                log.warn("环境变量 {} 的 inline JSON 解析失败（忽略该层）: {}", CliDefaults.DEF_CONFIG_CONTENT_ENV, e.toString());
             }
         }
         expandPlaceholders(root);
@@ -146,10 +165,10 @@ public final class ModelConfig {
         String def = text(root.path("model"));
         String small = text(root.path("small_model"));
         if (used.isEmpty() && !inlined && def == null && providers.isEmpty()) {
-            System.err.println("[config] 未找到 " + CliDefaults.DEF_CONFIG_FILE
-                    + "（可放 ~/" + CliDefaults.DEF_GLOBAL_CONFIG_DIR + "/ 或项目 config/ 或设 $" + CliDefaults.DEF_CONFIG_ENV + "）：退回环境变量/mock");
+            log.warn("未找到 {}（可放 ~/{} 或项目 config/ 或设 ${}）：退回环境变量/mock",
+                    CliDefaults.DEF_CONFIG_FILE, CliDefaults.DEF_GLOBAL_CONFIG_DIR, CliDefaults.DEF_CONFIG_ENV);
         } else if (!used.isEmpty()) {
-            System.err.println("[config] 模型配置 " + String.join(" + ", used.stream().map(Path::toString).toList()));
+            log.info("模型配置层级（后者覆盖前者）: {}", String.join(" ← ", used.stream().map(Path::toString).toList()));
         }
         return new ModelConfig(providers, root, def, small);
     }
@@ -238,7 +257,8 @@ public final class ModelConfig {
         return new Binding(pid, mid, protocol(p, npm, base), base, key, ml, title,
                 // 层级：顶层 < provider < model（后者追加在后，findLast 自然赢）
                 merged(root.path("permission"), p.path("permission"), model.path("permission")),
-                compactionCfg(root.path("compaction"), p.path("compaction"), model.path("compaction")));
+                compactionCfg(new String[]{"config", "provider:" + pid, "model:" + mid},
+                        root.path("compaction"), p.path("compaction"), model.path("compaction")));
     }
 
     /** 多层 permission 节展开成有序规则表（后层排在后面＝优先级更高）。 */
@@ -303,42 +323,81 @@ public final class ModelConfig {
         };
     }
 
-    /** 多层 compaction 节合并：后层的显式字段覆盖前层。 */
-    private static CompactionCfg compactionCfg(JsonNode... layers) {
+    /** 多层 compaction 节合并：后层的显式字段覆盖前层，并记录最终来源层。 */
+    private static CompactionCfg compactionCfg(String[] labels, JsonNode... layers) {
+        Map<String, String> src = new LinkedHashMap<>();
         Boolean auto = null, prune = null;
         Integer reserved = null, preserve = null, protectLastTurns = null;
         Integer budgetTokens = null, ceilingTokens = null;
         Double threshold = null, budgetRatio = null, ceilingRatio = null;
         Integer viewProtectTurns = null;
         Double viewWatermarkRatio = null;
-        for (JsonNode n : layers) {
+        for (int li = 0; li < layers.length; li++) {
+            JsonNode n = layers[li];
+            String tag = labels != null && li < labels.length ? labels[li] : "layer" + li;
             if (n == null || !n.isObject()) continue;
-            if (n.hasNonNull("auto")) auto = n.get("auto").asBoolean();
-            if (n.hasNonNull("prune")) prune = n.get("prune").asBoolean();
-            if (n.hasNonNull("reserved")) reserved = n.get("reserved").asInt();
-            if (n.hasNonNull("threshold")) threshold = n.get("threshold").asDouble();
+            if (n.hasNonNull("auto")) {
+                auto = n.get("auto").asBoolean();
+                src.put("auto", tag);
+            }
+            if (n.hasNonNull("prune")) {
+                prune = n.get("prune").asBoolean();
+                src.put("prune", tag);
+            }
+            if (n.hasNonNull("reserved")) {
+                reserved = n.get("reserved").asInt();
+                src.put("reserved", tag);
+            }
+            if (n.hasNonNull("threshold")) {
+                threshold = n.get("threshold").asDouble();
+                src.put("threshold", tag);
+            }
             // 尾部保护：语义为「轮」，兼容旧 protect_last_n 键名（同样按轮解释）。
             Integer turns = intField(n, "protect_last_turns", "protectLastTurns", "protect_last_n", "protectLastN");
-            if (turns != null) protectLastTurns = turns;
+            if (turns != null) {
+                protectLastTurns = turns;
+                src.put("protect_last_turns", tag);
+            }
             Double br = doubleField(n, "tail_budget_ratio", "tailBudgetRatio");
-            if (br != null) budgetRatio = br;
+            if (br != null) {
+                budgetRatio = br;
+                src.put("tail_budget_ratio", tag);
+            }
             Double cr = doubleField(n, "tail_ceiling_ratio", "tailCeilingRatio");
-            if (cr != null) ceilingRatio = cr;
+            if (cr != null) {
+                ceilingRatio = cr;
+                src.put("tail_ceiling_ratio", tag);
+            }
             Integer bt = intField(n, "tail_budget_tokens", "tailBudgetTokens");
-            if (bt != null) budgetTokens = bt;
+            if (bt != null) {
+                budgetTokens = bt;
+                src.put("tail_budget_tokens", tag);
+            }
             Integer ct = intField(n, "tail_ceiling_tokens", "tailCeilingTokens");
-            if (ct != null) ceilingTokens = ct;
+            if (ct != null) {
+                ceilingTokens = ct;
+                src.put("tail_ceiling_tokens", tag);
+            }
             Double vw = doubleField(n, "view_watermark_ratio", "viewWatermarkRatio");
-            if (vw != null) viewWatermarkRatio = vw;
+            if (vw != null) {
+                viewWatermarkRatio = vw;
+                src.put("view_watermark_ratio", tag);
+            }
             Integer vp = intField(n, "view_protect_turns", "viewProtectTurns");
-            if (vp != null) viewProtectTurns = vp;
+            if (vp != null) {
+                viewProtectTurns = vp;
+                src.put("view_protect_turns", tag);
+            }
             JsonNode p = n.hasNonNull("preserve_recent_tokens") ? n.get("preserve_recent_tokens")
                     : n.get("preserveRecentTokens");
             if (p == null) p = n.get("preserve_recent");
-            if (p != null && p.isNumber()) preserve = p.asInt();
+            if (p != null && p.isNumber()) {
+                preserve = p.asInt();
+                src.put("preserve_recent_tokens", tag);
+            }
         }
         return new CompactionCfg(auto, reserved, preserve, prune, threshold, protectLastTurns,
-                budgetRatio, ceilingRatio, budgetTokens, ceilingTokens, viewWatermarkRatio, viewProtectTurns);
+                budgetRatio, ceilingRatio, budgetTokens, ceilingTokens, viewWatermarkRatio, viewProtectTurns, src);
     }
 
     /** 依次取第一个存在的数字字段（snake_case / camelCase 别名共用），全无则 null。 */
@@ -420,7 +479,7 @@ public final class ModelConfig {
             JsonNode n = MAPPER.readTree(Files.readString(f));
             return n != null && n.isObject() ? n : null;
         } catch (Exception e) {
-            System.err.println("[config] 解析失败 " + f + ": " + e.getMessage());
+            log.warn("配置解析失败，跳过该层 file={} err={}", f, e.toString());
             return null;
         }
     }
@@ -473,7 +532,7 @@ public final class ModelConfig {
                 try {
                     v = Files.readString(Path.of(m.group(1).strip())).strip();
                 } catch (Exception e) {
-                    System.err.println("[config] {file:" + m.group(1) + "} 读取失败: " + e.getMessage());
+                    log.warn("{file:...} 占位读取失败 path={} err={}", m.group(1), e.toString());
                     v = m.group(0);
                 }
                 m.appendReplacement(sb, Matcher.quoteReplacement(v));

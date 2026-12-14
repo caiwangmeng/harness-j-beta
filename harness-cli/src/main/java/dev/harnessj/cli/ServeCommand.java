@@ -53,6 +53,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class ServeCommand {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(ServeCommand.class);
+
     private static final ObjectMapper M = new ObjectMapper();
 
     private final int port;
@@ -452,7 +454,7 @@ public final class ServeCommand {
                 AgentEngine.RunResult r = app.engine().run(runCtx, sid, prompt, think);
                 System.out.println("[serve] done " + sid + " " + r.stopReason() + " turns=" + r.turns());
             } catch (Exception e) {
-                System.err.println("[serve] run error " + e);
+                log.error(e, "serve run 失败 sid={}", sid);
             } finally {
                 RunLog.clearSession();
                 active.remove(sid);

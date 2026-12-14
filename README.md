@@ -12,6 +12,9 @@
 | `harness-schema`     | 通用语言     | Message/Part/ToolCall/LlmEvent/ModelLimit/Ids/错误码                                 | ✅ 实现            |
 | `harness-ctx`        | 横切-上下文   | Ctx 取消/超时/attributes、Span 载体                                                      | ✅ 实现            |
 | `harness-event`      | 横切-事件    | EventBus 进程内 PubSub + 生命周期事件清单                                                    | ✅ 实现            |
+| `harness-log`          | 横切-可观测   | **日志门面**：Log/Levels/LogFmt/Redaction + LogProvider SPI，纯 JDK 零依赖；业务只 import 这里       | ✅ 实现            |
+| `harness-log-log4j2`   | 横切-可观测   | Log4j2 2.24.3 实现（唯一允许 import org.apache.logging 的模块，内置 console/滚动文件配置）              | ✅ 实现（可摘除）      |
+| `harness-deps`         | 构建-依赖治理  | 第三方 jar/sdk 版本唯一真源（BOM）；`harness deps` 可打印实际清单                                     | ✅ 实现            |
 | `harness-store`      | 横切-存储    | SessionStore 接口 + **持久化优先**投影读写；InMemory 实现（SQLite 版同接口替换）                        | 🟡 内存版          |
 | `harness-llm`        | 模型接入     | LlmClient 流式接口 + 错误分类 + RetryPolicy + Retrying + Mock                             | ✅ Anthropic/OpenAI 兼容 |
 | `harness-permission` | 权限安全     | Rule/RuleSet(findLast+wildcard) + PermissionEngine + ApprovalManager(挂起/级联reject) | 🟡 简化 arity     |
@@ -24,6 +27,11 @@
 > 未建模块（后续里程碑）：`harness-im`、`harness-mcp`（`harness-tool` 内的 McpClient/McpLoader 保留但**暂未接入装配**，
 > `harness.json` 的 `mcp` 段被忽略）。`harness-observability`/`harness-eval`/`harness-snapshot` 已落地；
 > `harness.json` 的 `permission`/`compaction` 两节已接入（分别驱动 `RuleSet` 与压缩三轨：视图整形 / 机械 prune / LLM 摘要）。
+>
+> **日志与依赖治理**：业务代码一律 `Logs.get(X.class)` 取门面（`dev.harnessj.log`），不 import log4j2；
+> 级别用 `HARNESS_LOG=info,dev.harnessj.compaction=debug` 或 `--log-level`，实现可用
+> `HARNESS_LOG_PROVIDER=simple|none` 切换（摘掉 `harness-log-log4j2` 依赖即退回内置 stderr 实现）。
+> 第三方清单看 `harness deps`，版本只在 `harness-deps/pom.xml` 声明（`DependencyGateTest` + enforcer 拦越界）。
 
 ## 配置
 
@@ -144,8 +152,9 @@ java -jar harness-cli/target/harness-cli-*.jar --no-yolo
 
 ```
 harness-j/
-├── pom.xml                 # 父：Java 21、jackson-bom、junit-bom、shade
-├── harness-schema/ ... harness-cli/   # 11 个分层模块
+├── pom.xml                 # 父：Java 21、harness-deps(BOM)、enforcer、shade
+├── harness-deps/ harness-log/ harness-log-log4j2/   # 依赖治理 + 日志门面/实现
+├── harness-schema/ ... harness-cli/   # 分层模块
 └── tools-verify/Check.java # 离线工具层冒烟校验器
 ```
 

@@ -14,6 +14,8 @@ import java.util.function.Consumer;
  */
 public final class EventBus {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(EventBus.class);
+
     private final Map<Class<?>, List<Consumer<Object>>> subs = new ConcurrentHashMap<>();
     private final List<Consumer<Event>> wildcard = new CopyOnWriteArrayList<>();
 
@@ -21,7 +23,7 @@ public final class EventBus {
         try {
             r.run();
         } catch (Throwable t) {
-            System.err.println("[event] 订阅者异常(忽略): " + t);
+            log.error(t, "订阅者异常（已忽略，不影响主流程）");
         }
     }
 

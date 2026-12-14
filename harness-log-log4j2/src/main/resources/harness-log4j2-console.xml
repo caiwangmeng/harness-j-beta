@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  内置默认日志配置（stderr 控制台）。由 Log4j2Provider 从 jar 内加载，
+  刻意不占用 log4j2 这个全局配置文件名，避免污染宿主应用。
+  root 级别只是兜底：装载后由门面 Levels 覆写，级别唯一真源在 HARNESS_LOG。
+-->
+<Configuration name="harness" status="WARN" monitorInterval="0">
+    <Appenders>
+        <Console name="stderr" target="SYSTEM_ERR" ignoreExceptions="true">
+            <PatternLayout pattern="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%t] %c{1.} - %msg%n"/>
+        </Console>
+    </Appenders>
+
+    <Loggers>
+        <Root level="info">
+            <AppenderRef ref="stderr"/>
+        </Root>
+        <Logger name="org.xerial" level="warn" additivity="false">
+            <AppenderRef ref="stderr"/>
+        </Logger>
+    </Loggers>
+</Configuration>

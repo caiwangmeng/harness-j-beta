@@ -18,6 +18,8 @@ import java.util.*;
  */
 public final class ToolRegistry {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(ToolRegistry.class);
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final Map<String, BaseTool> tools = new LinkedHashMap<>();
@@ -41,7 +43,7 @@ public final class ToolRegistry {
 
     public void register(BaseTool tool) {
         if (tools.containsKey(tool.name())) {
-            System.err.println("[registry] 工具重名覆盖: " + tool.name());
+            log.warn("工具重名覆盖 name={}（后注册者赢，检查工具注册顺序）", tool.name());
         }
         tools.put(tool.name(), tool);
     }

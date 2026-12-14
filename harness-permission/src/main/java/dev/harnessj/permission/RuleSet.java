@@ -10,6 +10,8 @@ import java.util.List;
  */
 public final class RuleSet {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(RuleSet.class);
+
     private final List<Rule> rules = new ArrayList<>();
 
     public static RuleSet defaults() {
@@ -92,7 +94,7 @@ public final class RuleSet {
             try {
                 act = Rule.Action.valueOf(e[2].strip().toUpperCase());
             } catch (IllegalArgumentException bad) {
-                System.err.println("[permission] 忽略非法 action：" + e[0] + "/" + e[1] + "=" + e[2] + "（应为 allow|ask|deny）");
+                log.warn("忽略非法 permission action（应为 allow|ask|deny）tool={} pattern={} action={}", e[0], e[1], e[2]);
                 continue;
             }
             rules.removeIf(r -> r.tool().equalsIgnoreCase(e[0]) && r.pattern().equals(e[1]));

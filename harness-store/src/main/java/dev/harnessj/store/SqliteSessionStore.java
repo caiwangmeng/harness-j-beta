@@ -309,7 +309,7 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             ps.setString(1, id);
             ps.setString(2, sessionId);
             ps.setString(3, task instanceof Task.Compaction c
-                    ? "c:" + c.auto() + ":" + c.overflow()
+                    ? "c:" + c.auto() + ":" + c.overflow() + ":" + (c.reason() == null ? "restart" : c.reason())
                     : "s:" + ((Task.Subtask) task).subagentType());
             ps.executeUpdate();
         } catch (Exception e) {
@@ -328,7 +328,9 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 String data = rs.getString("data");
                 if (data.startsWith("c:")) {
                     String[] f = data.split(":");
-                    out.add(new Task.Compaction(id, Boolean.parseBoolean(f[1]), Boolean.parseBoolean(f[2])));
+                    out.add(new Task.Compaction(id, Boolean.parseBoolean(f[1]),
+                            f.length > 2 && Boolean.parseBoolean(f[2]),
+                            f.length > 3 && !f[3].isBlank() ? f[3] : "restart"));
                 } else {
                     out.add(new Task.Subtask(id, "", "", null));
                 }

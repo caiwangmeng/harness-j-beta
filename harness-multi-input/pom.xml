@@ -11,6 +11,12 @@
     <name>harness-j :: multi-input</name>
     <description>非文本输入通道：语音 → 文字（ASR）。只依赖 JDK + Jackson，不反向依赖 engine（保持分层单向）。</description>
     <dependencies>
+        <!-- 日志门面（业务只 import dev.harnessj.log）。实现由 cli 侧 harness-log-log4j2 提供。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-log</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>dev.harnessj</groupId>
             <artifactId>harness-common</artifactId>

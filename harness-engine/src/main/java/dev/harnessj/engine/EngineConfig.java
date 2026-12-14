@@ -98,5 +98,24 @@ public record EngineConfig(
             long w = Math.round(usable * viewWatermarkRatio);
             return (int) Math.max(ContextDefaults.DEF_VIEW_WATERMARK_MIN_TOKENS, w);
         }
+
+        /**
+         * 生效值一行摘要（观测用）。带上依赖 limit 的两个派生量：预留与视图水位——
+         * 排障时真正想知道的就是「运行时到底按哪个数在砍」。
+         */
+        public String describe(ModelLimit lim) {
+            return "auto=" + auto + ",prune=" + prune + ",threshold=" + threshold
+                    + ",reserved=" + reserved(lim) + "(cfg=" + reservedTokens + ")"
+                    + ",preserveRecent=" + preserveRecentTokens
+                    + ",protectLastTurns=" + protectLastTurns
+                    + ",tailBudget=" + tailBudgetRatio + "/" + tailBudgetTokens
+                    + ",tailCeiling=" + tailCeilingRatio + "/" + tailCeilingTokens
+                    + ",viewWatermark=" + viewWatermark(lim) + "(ratio=" + viewWatermarkRatio + ")"
+                    + ",viewProtectTurns=" + viewProtectTurns;
+        }
+
+        public String describe() {
+            return describe(null);
+        }
     }
 }

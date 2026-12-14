@@ -17,6 +17,8 @@ import java.util.List;
  */
 public final class ShadowGit implements SnapshotHook {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(ShadowGit.class);
+
     private final Path workTree;
     private final Path gitDir;
     private volatile String head;
@@ -42,6 +44,7 @@ public final class ShadowGit implements SnapshotHook {
             run(SnapshotDefaults.DEF_GIT_PROBE_TIMEOUT_SEC, "git", "--version");
             return Files.isDirectory(workTree);
         } catch (Exception e) {
+            log.warn("git 不可用，快照关闭（probe 失败）: {}", e);
             disabled = true;
             return false;
         }
@@ -61,6 +64,7 @@ public final class ShadowGit implements SnapshotHook {
             return commit;
         } catch (Exception e) {
             disabled = true; // 一次超时/失败即熔断，避免每轮重复卡主循环
+            log.warn(e, "快照 track 失败，本会话快照已熔断（revert 不再可用）workTree={}", workTree);
             return null;
         }
     }
@@ -130,8 +134,10 @@ public final class ShadowGit implements SnapshotHook {
                 }
             }
             head = toCommit;
-        } catch (Exception ignore) {
-            /* best effort */
+            log.info("revert 完成 to={}", toCommit);
+        } catch (Exception e) {
+            // best effort：失败必须可见，否则用户以为已回滚。
+            log.error(e, "revert 失败 to={} head={}（可能只回滚了一部分文件）", toCommit, head);
         }
     }
 

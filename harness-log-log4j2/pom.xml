@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.harnessj</groupId>
+        <artifactId>harness-j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>harness-log-log4j2</artifactId>
+    <name>harness-j :: log :: log4j2 impl</name>
+    <description>
+        Apache Log4j2 实现模块：全工程唯一允许 import org.apache.logging.* 的模块（由
+        DependencyGateTest 拦断其它模块）。业务代码只依赖 harness-log 门面。
+    </description>
+    <dependencies>
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-log</artifactId>
+        </dependency>
+        <!-- 版本只在 harness-deps 出现（log4j-bom 2.24.3）。 -->
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-core</artifactId>
+        </dependency>
+        <!-- SLF4J 收编：sqlite-jdbc 自带 slf4j-api 调用，缺绑定会在启动打
+             "SLF4J: Defaulting to no-operation (NOP) logger"，且驱动自己的告警全部丢失。
+             走 log4j2 绑定后：噪声消失 + 驱动日志进同一条线。绑定只在本模块出现。 -->
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-slf4j2-impl</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+    </dependencies>
+</project>

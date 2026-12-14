@@ -10,6 +10,12 @@
     <artifactId>harness-cli</artifactId>
     <name>harness-j :: cli</name>
     <dependencies>
+        <!-- 日志门面（业务只 import dev.harnessj.log）。实现由 cli 侧 harness-log-log4j2 提供。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-log</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>dev.harnessj</groupId>
             <artifactId>harness-common</artifactId>
@@ -75,9 +81,37 @@
             <groupId>dev.harnessj</groupId>
             <artifactId>harness-multi-input</artifactId>
         </dependency>
+
+        <!-- 日志实现（运行期绑定，业务模块不感知）。排除策略刻意不做：门面已隔离，
+             想去掉 log4j2 只需在本 pom 删这一行，日志自动回退内置 simple。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-log-log4j2</artifactId>
+            <scope>runtime</scope>
+        </dependency>
     </dependencies>
     <build>
         <plugins>
+            <!-- 第三方清单：把解析出的 runtime 依赖落进 jar 内，供 `harness deps` 直接读。
+                 这是「除 JDK 外引了什么」的最终答案（含传递依赖）。 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>third-party-manifest</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>list</goal>
+                        </goals>
+                        <configuration>
+                            <includeScope>runtime</includeScope>
+                            <includeGroupIds>com.fasterxml.jackson.core,org.apache.logging.log4j,org.xerial,org.slf4j</includeGroupIds>
+                            <outputFile>${project.build.outputDirectory}/META-INF/harness/third-party.txt</outputFile>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
@@ -93,7 +127,21 @@
                                         implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>dev.harnessj.cli.Main</mainClass>
                                 </transformer>
+                                <!-- 必须：log4j2 provider 靠 META-INF/services 被门面发现，
+                                     不做合并会在 fat jar 里静默丢声明、日志退回 simple。 -->
+                                <transformer
+                                        implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                             </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
                         </configuration>
                     </execution>
                 </executions>
