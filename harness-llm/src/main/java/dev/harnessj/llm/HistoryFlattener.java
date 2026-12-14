@@ -14,7 +14,7 @@ import java.util.*;
  *   <li>无内容且无工具调用的占位 assistant（崩溃残留）丢弃；</li>
  *   <li>非终态 tool part → 改写为 Failed(interrupted) 并合成 "[Tool execution was interrupted]" 观察结果；</li>
  *   <li>找不到对应 tool call 的孤儿 observation 剔除；</li>
- *   <li>Completed 且打了 compactedAt 标记的工具输出渲染为占位文本（prune"标记不删除"的读取侧）。[OC message-v2.ts:293]</li>
+ *   <li>Completed/Failed 且打了 compactedAt 标记的工具输出渲染为占位文本（prune"标记不删除"的读取侧）。[OC message-v2.ts:293]</li>
  * </ol>
  */
 public final class HistoryFlattener {
@@ -34,6 +34,8 @@ public final class HistoryFlattener {
                     callIds.add(tc.callId());
                     if (tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() != null) {
                         pruned.put(tc.callId(), c.compactedAt());
+                    } else if (tc.state() instanceof Part.ToolState.Failed f && f.compactedAt() != null) {
+                        pruned.put(tc.callId(), f.compactedAt());
                     }
                 }
             }

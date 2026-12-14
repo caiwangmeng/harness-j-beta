@@ -23,8 +23,8 @@ public final class SummaryPrompts {
     public static final String COMPACTION_MARKER = "What did we do so far?";
     /** 自动压缩后的续跑提示（发给模型）。 */
     public static final String COMPACT_CONTINUE = "（上下文已压缩）Continue if you have next steps.";
-    /** 超长前缀省略标记。 */
-    public static final String OMITTED_PREFIX_MARK = "…(前文过长已略)…";
+    /** 超长 head 中段省略标记（头尾双保留，首部 Goal/Constraints 与尾部近况都是锚点）。 */
+    public static final String OMITTED_MIDDLE_MARK = "…(中段过长已略)…";
 
     private SummaryPrompts() {
     }

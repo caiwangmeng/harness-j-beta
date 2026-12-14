@@ -5,6 +5,7 @@ import dev.harnessj.common.EngineDefaults;
 import dev.harnessj.common.ToolNames;
 import dev.harnessj.common.prompts.SummaryPrompts;
 import dev.harnessj.ctx.Ctx;
+import dev.harnessj.llm.HistoryFlattener;
 import dev.harnessj.llm.LlmClient;
 import dev.harnessj.llm.LlmException;
 import dev.harnessj.schema.*;
@@ -19,6 +20,10 @@ import java.util.List;
  * <p>顺序：切 tail（预算 clamp(2k..8k, usable*25)，以 user 消息为界）→ head 送 hidden
  * compaction agent 生成 summary（模板化 + previous-summary 增量合并）→ 落
  * [marker, summary, continue]。压不下 → 上抛 ContextOverflow 停机（明示不可救药）。
+ *
+ * <p>tail 切点与 head 构建一律作用于 {@code HistoryFlattener.normalize} 后的视图（与真实 body 同源）：
+ * 已 prune 的 observation 按占位符计量/入 head，避免尾部保护被高估压缩、摘要分析模型看不到的全文。
+ * head 同时收录工具调用 arguments（动作/文件路径记录）与取样后的工具结果；超长 head 头尾双保留。
  */
 public final class SummaryCompactor {
 
@@ -28,6 +33,7 @@ public final class SummaryCompactor {
     /**
      * 压缩双轨之二：机械 Prune（免费而常态，正交于摘要）。循环退出后异步调用。
      * [OC compaction.ts:241-287]：倒序、跳过最近 skipTurns 个 user turn、保护最近 protectTokens、候选 >20k 才动手、只打标记。
+     * 候选含 Completed 输出与 Failed 错误输出（错误堆栈同样是上下文增长大户）；中断合成回填除外。
      *
      * @param protectTokens 最近保护区（引擎按 usable×prune_protect_ratio 计算后传入，P1-3）；&lt;=0 回退内置默认
      * @param skipTurns     跳过最近 N 个 user turn 不剪（与视图轨 {@code view_protect_turns} 对齐，P1-4）；&lt;=0 回退内置默认
@@ -50,13 +56,12 @@ public final class SummaryCompactor {
             if (m.role() == Message.Role.USER && !m.isObservation()) userTurns++;
             if (userTurns <= SKIP_TURNS) continue;
             for (Part p : m.parts()) {
-                if (p instanceof Part.ToolCallPart tc
-                        && tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() == null
-                        && !tc.name().equals(ToolNames.READ_SKILL) && c.output() != null) {
-                    int est = TokenRatioEstimator.tokensOf(c.output().length(), ratio);
-                    total += est;
-                    cand.add(new Object[]{m, tc, est});
-                }
+                if (!(p instanceof Part.ToolCallPart tc) || tc.name().equals(ToolNames.READ_SKILL)) continue;
+                String out = prunableOutput(tc);
+                if (out == null) continue;
+                int est = TokenRatioEstimator.tokensOf(out.length(), ratio);
+                total += est;
+                cand.add(new Object[]{m, tc, est});
             }
         }
         // 候选总量 < MIN_TOKENS：不值得动手（"prune 常态化只压可压部分"，即文档所称"候选>20k才动手"那道闸）。
@@ -72,14 +77,27 @@ public final class SummaryCompactor {
             if (acc <= PROTECT_TOKENS) continue;          // 仍在保护区
             Message m = (Message) e[0];
             Part.ToolCallPart tc = (Part.ToolCallPart) e[1];
-            Part.ToolState.Completed c = (Part.ToolState.Completed) tc.state();
-            store.updateToolState(sessionId, m.id(), tc.callId(),
-                    new Part.ToolState.Completed(c.completedAt(), System.currentTimeMillis(), c.output()));
+            long now = System.currentTimeMillis();
+            Part.ToolState marked;
+            if (tc.state() instanceof Part.ToolState.Completed c) {
+                marked = new Part.ToolState.Completed(c.completedAt(), now, c.output());
+            } else {
+                Part.ToolState.Failed f = (Part.ToolState.Failed) tc.state();
+                marked = new Part.ToolState.Failed(f.at(), f.error(), f.interrupted(), now);
+            }
+            store.updateToolState(sessionId, m.id(), tc.callId(), marked);
             pruned++;
         }
         log.session(sessionId).info("prune 打标 prunedOutputs={} candTokens={} protectTokens={} ratio={}",
                 pruned, total, PROTECT_TOKENS, ratio);
         return pruned;
+    }
+
+    /** prune 候选输出：未剪枝的 Completed.output 或 Failed.error（中断合成回填除外）；否则 null。 */
+    private static String prunableOutput(Part.ToolCallPart tc) {
+        if (tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() == null) return c.output();
+        if (tc.state() instanceof Part.ToolState.Failed f && f.compactedAt() == null && !f.interrupted()) return f.error();
+        return null;
     }
 
     public interface CompactionService {
@@ -154,10 +172,19 @@ public final class SummaryCompactor {
             return null;
         }
 
-        private static String tail(StringBuilder sb, int max) {
-            int len = sb.length();
-            return len <= max ? sb.toString() : SummaryPrompts.OMITTED_PREFIX_MARK + sb.substring(len - max);
-        }
+    /** 超长截断：头尾双保留（首部 Goal/Constraints 与尾部近况都是锚点），中段打省略标记。 */
+    private static String clipHeadTail(StringBuilder sb, int max) {
+        int len = sb.length();
+        if (len <= max) return sb.toString();
+        int headLen = max / 2;
+        return sb.substring(0, headLen) + SummaryPrompts.OMITTED_MIDDLE_MARK + sb.substring(len - (max - headLen));
+    }
+
+    /** 工具输出/参数送摘要的取样上限（字符）。 */
+    private static String sample(String s) {
+        if (s == null) return "";
+        return s.substring(0, Math.min(ContextDefaults.DEF_SUMMARY_TOOL_SAMPLE_CHARS, s.length()));
+    }
 
         /**
          * 切点边界对齐：tailStart 必须是某轮 user 消息的起点（非 observation），否则回退到最近的安全起点，
@@ -251,7 +278,9 @@ public final class SummaryCompactor {
         private static int regionTokens(List<Message> all, double ratio, int from, int to) {
             int acc = 0;
             for (int i = from; i < to; i++)
-                acc += TokenRatioEstimator.tokensOf(all.get(i).text().length(), ratio);
+                // body 同源计量：assistant 计 Text+toolName+arguments（text() 不含 arguments 会低估），
+                // observation 计其文本（规范化视图里已 prune 的是占位符）。
+                acc += TokenRatioEstimator.tokensOf(PromptSizer.messageChars(all.get(i)), ratio);
             return acc;
         }
 
@@ -268,29 +297,37 @@ public final class SummaryCompactor {
             int tailBudget = tailPair[0], tailCeiling = tailPair[1];
 
             // 1) 切 tail：保护区 = max(token预算, min(最近N轮, ceiling))，整轮对齐，绝不拆 tool↔observation 对。
+            // 计量与 head 一律作用于规范化视图（与真实 body 同源）：已 prune 的 observation 按占位符计，
+            // 否则尾部 token 被系统性高估 → 保护区被无谓压缩、摘要被迫分析模型看不到的全文。
             double ratio = currentRatio(store, sessionId);
-            int tailStart = resolveTailStart(all, ratio, tailBudget, tailCeiling, protectLastTurns);
+            List<Message> view = HistoryFlattener.normalize(all);
+            int tailStart = resolveTailStart(view, ratio, tailBudget, tailCeiling, protectLastTurns);
             StringBuilder head = new StringBuilder();
             String previousSummary = null;
             for (int i = 0; i < tailStart; i++) {
-                Message m = all.get(i);
-                if (m.summary()) previousSummary = m.text();
+                Message m = view.get(i);
+                if (m.summary()) {
+                    previousSummary = m.text();   // 单独走增量合并通道，不再重复塞进 head
+                    continue;
+                }
+                if (m.isObservation()) {
+                    head.append("[tool result] ").append(sample(m.text())).append('\n');
+                    continue;
+                }
                 for (Part p : m.parts()) {
                     if (p instanceof Part.Text t && !t.synthetic())
                         head.append("[").append(m.role()).append("] ").append(t.text()).append('\n');
-                    else if (p instanceof Part.ToolCallPart tc) {
-                        String out = tc.state() instanceof Part.ToolState.Completed c && c.output() != null
-                                ? c.output().substring(0, Math.min(ContextDefaults.DEF_SUMMARY_TOOL_SAMPLE_CHARS, c.output().length())) : "";
-                        head.append("[tool ").append(tc.name()).append("] ").append(out).append('\n');
-                    }
+                    else if (p instanceof Part.ToolCallPart tc)
+                        // arguments 是动作记录（改了哪个文件/跑了什么命令），摘要的 Relevant Files/Progress 依赖它
+                        head.append("[tool ").append(tc.name()).append("] ").append(sample(tc.arguments())).append('\n');
                 }
             }
 
             // 2) 生成摘要（tools=null 的小黑屋；媒体/超长已在渲染里截断）。
             int headMax = ContextDefaults.DEF_SUMMARY_HEAD_MAX_CHARS;
             String userPrompt = previousSummary != null
-                    ? SummaryPrompts.PREV_SUMMARY_OPEN + previousSummary + SummaryPrompts.PREV_SUMMARY_CLOSE_AND_instr + tail(head, headMax)
-                    : SummaryPrompts.FIRST_SUMMARY_INSTRUCTION + tail(head, headMax);
+                    ? SummaryPrompts.PREV_SUMMARY_OPEN + previousSummary + SummaryPrompts.PREV_SUMMARY_CLOSE_AND_instr + clipHeadTail(head, headMax)
+                    : SummaryPrompts.FIRST_SUMMARY_INSTRUCTION + clipHeadTail(head, headMax);
             StringBuilder sb = new StringBuilder();
             long t0 = System.nanoTime();
             try {
@@ -317,11 +354,12 @@ public final class SummaryCompactor {
 
             log.session(sessionId).info("summary tailStart={}/{} tailBudget={} ceiling={} protectTurns={} "
                             + "headChars={} reusePrevSummary={} ratio={} usable={}",
-                    tailStart, all.size(), tailBudget, tailCeiling, protectLastTurns, head.length(),
+                    tailStart, view.size(), tailBudget, tailCeiling, protectLastTurns, head.length(),
                     previousSummary != null, ratio, usable);
 
             // 3) 落 [marker, summary]，把 marker 置 completed 并记 tailStartId。
-            String tailStartId = tailStart < all.size() ? all.get(tailStart).id() : null;
+            // tailStartId 取规范化视图切点消息 id（user 轮起点在 raw store 中同 id 存在，投影据此回查）。
+            String tailStartId = tailStart < view.size() ? view.get(tailStart).id() : null;
             Message marker = new Message(Ids.next(), Message.Role.USER, null,
                     List.of(new Part.Text(SummaryPrompts.COMPACTION_MARKER, true),
                             new Part.CompactionTask(task.auto(), task.overflow(), false, tailStartId)),

@@ -39,6 +39,17 @@ class HistoryFlattenerTest {
     }
 
     @Test
+    void rendersPrunedFailedError() {
+        Message a = new Message("a1", Message.Role.ASSISTANT, null,
+                List.of(new Part.ToolCallPart("c1", "bash", "{}",
+                        new Part.ToolState.Failed(1, "huge stacktrace", false, 9L))),
+                null, null, false, 1);
+        var out = HistoryFlattener.normalize(List.of(a, Message.observation("o1", "c1", "huge stacktrace")));
+        assertTrue(out.stream().filter(Message::isObservation).anyMatch(m -> m.text().equals(HistoryFlattener.PRUNED)),
+                "Failed 错误输出打 compactedAt 后同样渲染为占位符");
+    }
+
+    @Test
     void dropsEmptyAssistantPlaceholder() {
         var out = HistoryFlattener.normalize(List.of(Message.assistant("a1"), Message.user("u1", "x")));
         assertEquals(1, out.size());

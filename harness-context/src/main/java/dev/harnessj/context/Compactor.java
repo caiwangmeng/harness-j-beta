@@ -19,6 +19,13 @@ import java.util.List;
  * </ul>
  * 水位与保护区都按 token 口径：水位 = usable×ratio（须低于摘要 threshold），保护区按最近 N 轮 user 轮对齐
  * （与 {@link SummaryCompactor} 同口径，不再是固定条数）。LLM 语义摘要（双轨中的贵轨）由引擎触发压缩任务时生成。
+ *
+ * <p><b>掩码对象是 observation USER 消息的文本</b>——工具输出进 body 的唯一载体（两个 Provider 都渲染
+ * observation 的 {@code m.text()}，assistant 侧 {@code ToolState.Completed.output} 根本不回放）。
+ * 掩 assistant 的 state.output 副本对真实 prompt 零作用，是已修复的 P0 缺陷，勿再改回。
+ *
+ * <p><b>入参必须是 {@code HistoryFlattener.normalize} 之后的视图</b>（与 {@link PromptSizer} 同契约）：
+ * 已 prune 的 observation 在 body 里是占位符，按未规范化全文计水位会系统性虚高、每轮空转掩码。
  */
 public final class Compactor {
 
@@ -38,6 +45,7 @@ public final class Compactor {
      * 估算 token 量：**只计可被掩码的部分**（非 SYSTEM 消息）——Σ tokens(|text|) + Σ tokens(|toolName|+|arguments|)。
      * 水位必须与"能压的量"同源：system 神圣不可侵犯、永远不参与掩码，若把它算进水位，
      * 光靠大 system 段就会长期顶线、把历史往死里掩却永远降不下来（过度且无谓的信息损失）。ratio 为无余量密度。
+     * observation 全文计入 text()，与掩码目标（observation 文本）同口径。
      */
     static int estimateTokens(List<Message> msgs, double ratio) {
         long len = 0;
@@ -59,7 +67,7 @@ public final class Compactor {
     }
 
     /**
-     * 发送前最终整形。超水位才动手，否则原样返回。
+     * 发送前最终整形。超水位才动手，否则原样返回。入参须为规范化视图（见类注释）。
      *
      * @param ratio           无余量 chars→tokens 密度（动态采样）
      * @param watermarkTokens 触发水位（token）
@@ -77,7 +85,7 @@ public final class Compactor {
                 continue;
             }
             boolean farHistory = i < protectStart;
-            out.add(m.withParts(compactParts(m, farHistory)));
+            out.add(m.isObservation() ? maskObservation(m, farHistory) : m);
         }
         return out;
     }
@@ -96,26 +104,33 @@ public final class Compactor {
         return all.size();   // 轮数不足：全保护，本轮不掩码
     }
 
-    private List<Part> compactParts(Message m, boolean farHistory) {
+    /**
+     * 掩码 observation 消息文本（工具输出进 body 的唯一副本）：远期超阈值整段掩码（保留原始长度），
+     * 保护区超 cap 掐头去尾。只替换 Text 内容、不删消息，tool_call↔observation 配对不变。
+     * 已 prune 的 observation 在规范化视图里已是短占位符，天然不会被二次处理。
+     */
+    private static Message maskObservation(Message m, boolean farHistory) {
         List<Part> ps = new ArrayList<>(m.parts());
+        boolean changed = false;
         for (int i = 0; i < ps.size(); i++) {
-            Part p = ps.get(i);
-            if (p instanceof Part.ToolCallPart tc && tc.state() instanceof Part.ToolState.Completed comp) {
-                String out = comp.output();
-                if (out != null) {
-                    if (farHistory && out.length() > TOOL_RESULT_MASK_THRESHOLD) {
-                        out = String.format(ContextPrompts.TOOL_OUTPUT_MASKED, out.length());
-                    } else if (out.length() > PROTECT_TOOLCAP) {
-                        out = out.substring(0, HEAD) + ContextPrompts.HEAD_TAIL_MARK + out.substring(out.length() - TAIL);
-                    }
-                    if (!out.equals(comp.output())) {
-                        ps.set(i, tc.withState(new Part.ToolState.Completed(comp.completedAt(), comp.compactedAt(), out)));
-                    }
+            if (ps.get(i) instanceof Part.Text t && !t.synthetic()) {
+                String masked = maskText(t.text(), farHistory);
+                if (!masked.equals(t.text())) {
+                    ps.set(i, new Part.Text(masked, false));
+                    changed = true;
                 }
-            } else if (p instanceof Part.Reasoning r && farHistory && r.text().length() > ContextDefaults.DEF_REASONING_FOLD_THRESHOLD) {
-                ps.set(i, new Part.Reasoning(ContextPrompts.REASONING_FOLDED, r.startMs(), r.endMs()));
             }
         }
-        return ps;
+        return changed ? m.withParts(ps) : m;
+    }
+
+    private static String maskText(String out, boolean farHistory) {
+        if (farHistory && out.length() > TOOL_RESULT_MASK_THRESHOLD) {
+            return String.format(ContextPrompts.TOOL_OUTPUT_MASKED, out.length());
+        }
+        if (out.length() > PROTECT_TOOLCAP) {
+            return out.substring(0, HEAD) + ContextPrompts.HEAD_TAIL_MARK + out.substring(out.length() - TAIL);
+        }
+        return out;
     }
 }

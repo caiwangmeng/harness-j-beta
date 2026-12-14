@@ -5,8 +5,9 @@ import java.time.Instant;
 /**
  * Message 的组成部分。part 是增量渲染、审计与压缩标记的挂载点。[OC schema/src/v1/session.ts]
  *
- * <p>核心设计：prune 采用"标记不删除"——{@code ToolState.Completed#compactedAt} 打时间戳，
- * 渲染模型请求时才替换为占位文本，底层全量数据永不修改（视图压缩、全量存储）。[JC F-12][OC compaction.ts:243-287]
+ * <p>核心设计：prune 采用"标记不删除"——{@code ToolState.Completed#compactedAt} /
+ * {@code ToolState.Failed#compactedAt} 打时间戳，渲染模型请求时才替换为占位文本，
+ * 底层全量数据永不修改（视图压缩、全量存储）。[JC F-12][OC compaction.ts:243-287]
  */
 public sealed interface Part {
 
@@ -44,8 +45,13 @@ public sealed interface Part {
 
         /**
          * interrupted=true：被中断的 pending/running 工具合成回填，杜绝 tool_use 悬空。[OC message-v2.ts:349-360]
+         * compactedAt 为 prune 标记位（null=未剪枝）：错误堆栈同样会撑爆上下文，与 Completed 同机制
+         * "标记不删除"，渲染时 observation 替换为占位文本。
          */
-        record Failed(long at, String error, boolean interrupted) implements ToolState {
+        record Failed(long at, String error, boolean interrupted, Long compactedAt) implements ToolState {
+            public Failed(long at, String error, boolean interrupted) {
+                this(at, error, interrupted, null);
+            }
         }
     }
 

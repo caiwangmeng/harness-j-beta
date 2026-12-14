@@ -671,16 +671,19 @@ public final class AgentEngine implements AgentRunner {
         }
         msgs.addAll(store.workingMemory(sessionId));
         // 视图整形：token 比例水位（usable×view_watermark_ratio，含下限）+ 按轮保护区。[JC F-12]
+        // 先规范化再整形（与计量/发送同契约）：已 prune 的 observation 按占位符计水位，
+        // 掩码作用于真正进 body 的 observation 文本；streamOnce 内的 normalize 幂等。
+        List<Message> normalized = HistoryFlattener.normalize(msgs);
         double ratio = ratioOf(sessionId).ratio();
         int wm = config.compaction().viewWatermark(config.limit());
-        List<Message> shaped = compactor.compact(msgs, ratio, wm, config.compaction().viewProtectTurns());
-        if (shaped != msgs) {
+        List<Message> shaped = compactor.compact(normalized, ratio, wm, config.compaction().viewProtectTurns());
+        if (shaped != normalized) {
             int masked = 0;
-            for (int i = 0; i < shaped.size() && i < msgs.size(); i++) {
-                if (shaped.get(i) != msgs.get(i)) masked++;
+            for (int i = 0; i < shaped.size() && i < normalized.size(); i++) {
+                if (shaped.get(i) != normalized.get(i)) masked++;
             }
             clog.session(sessionId).info("view shaped watermark={} maskedMessages={} history={} ratio={}",
-                    wm, masked, msgs.size(), ratio);
+                    wm, masked, normalized.size(), ratio);
             try {
                 bus.publish(new Events.ViewShaped(sessionId, wm, masked, msgs.size()));
             } catch (Exception ignore) {

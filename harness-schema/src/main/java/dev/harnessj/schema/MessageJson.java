@@ -100,6 +100,7 @@ public final class MessageJson {
             n.put("output", c.output() == null ? "" : c.output());
         } else if (st instanceof Part.ToolState.Failed f) {
             n.put("s", "failed").put("at", f.at()).put("error", f.error()).put("interrupted", f.interrupted());
+            if (f.compactedAt() != null) n.put("compactedAt", f.compactedAt());
         }
         return n;
     }
@@ -128,7 +129,8 @@ public final class MessageJson {
             case "completed" -> new Part.ToolState.Completed(n.path("at").asLong(),
                     n.hasNonNull("compactedAt") ? n.get("compactedAt").asLong() : null, n.path("output").asText(""));
             case "failed" -> new Part.ToolState.Failed(n.path("at").asLong(), n.path("error").asText(""),
-                    n.path("interrupted").asBoolean(false));
+                    n.path("interrupted").asBoolean(false),
+                    n.hasNonNull("compactedAt") ? n.get("compactedAt").asLong() : null);
             default -> new Part.ToolState.Pending();
         };
     }
