@@ -611,7 +611,9 @@ public final class AgentEngine implements AgentRunner {
             msgs.add(Message.system(Ids.next(), seg));
         }
         msgs.addAll(store.workingMemory(sessionId));
-        return compactor.compact(msgs); // 发送前最终整形。[JC F-12]
+        // 视图整形：token 比例水位（usable×view_watermark_ratio，含下限）+ 按轮保护区。[JC F-12]
+        return compactor.compact(msgs, ratioOf(sessionId).ratio(),
+                config.compaction().viewWatermark(config.limit()), config.compaction().viewProtectTurns());
     }
 
     private List<ToolDefinition> visibleTools() {

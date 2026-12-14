@@ -99,4 +99,17 @@ class CompactionConfigTest {
         assertEquals(1, spy.calls.size(), "compactNow 应就地执行一次");
         assertTrue(!spy.calls.get(0).auto(), "手动压缩标记 auto=false");
     }
+
+    @Test
+    void viewWatermark按usable比例且含绝对下限() {
+        var cmp = EngineConfig.Compaction.defaults();          // view_watermark_ratio=0.30, 下限 12000
+        // context=200000, output=2000 → reserved=min(40000,2000)=2000 → usable=198000 → ×0.30=59400。
+        assertEquals(59_400, cmp.viewWatermark(new ModelLimit(200_000, 0, 2_000)));
+        // 极小窗口 usable×0.3 < 12000 → 夹到下限。
+        assertEquals(12_000, cmp.viewWatermark(new ModelLimit(30_000, 0, 2_000)));
+        // 比例可配：ratio=0.5 → 198000×0.5=99000。
+        var c5 = new EngineConfig.Compaction(true, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, true,
+                0.6, 2, 0.1, 0.2, 0, 0, 0.5, 2);
+        assertEquals(99_000, c5.viewWatermark(new ModelLimit(200_000, 0, 2_000)));
+    }
 }

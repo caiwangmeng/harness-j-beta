@@ -214,7 +214,11 @@ public final class Assemble {
                 c.tailCeilingRatio() == null ? dev.harnessj.common.ContextDefaults.DEF_TAIL_CEILING_RATIO
                         : c.tailCeilingRatio(),
                 c.tailBudgetTokens() == null ? 0 : c.tailBudgetTokens(),
-                c.tailCeilingTokens() == null ? 0 : c.tailCeilingTokens());
+                c.tailCeilingTokens() == null ? 0 : c.tailCeilingTokens(),
+                c.viewWatermarkRatio() == null ? dev.harnessj.common.ContextDefaults.DEF_VIEW_WATERMARK_RATIO
+                        : c.viewWatermarkRatio(),
+                c.viewProtectTurns() == null ? dev.harnessj.common.ContextDefaults.DEF_VIEW_PROTECT_TURNS
+                        : c.viewProtectTurns());
     }
 
     /** mock：无网络 demo（顶层 permission/compaction 节仍然生效）。 */

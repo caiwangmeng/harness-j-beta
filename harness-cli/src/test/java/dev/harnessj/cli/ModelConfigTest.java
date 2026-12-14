@@ -137,12 +137,13 @@ class ModelConfigTest {
                     "npm": "@ai-sdk/anthropic",
                     "options": { "baseURL": "https://x/v1", "apiKey": "k" },
                     "compaction": { "threshold": 0.6, "protect_last_turns": 3,
-                      "tail_budget_ratio": 0.1, "tail_ceiling_ratio": 0.2, "tail_ceiling_tokens": 20000 },
+                      "tail_budget_ratio": 0.1, "tail_ceiling_ratio": 0.2, "tail_ceiling_tokens": 20000,
+                      "view_watermark_ratio": 0.3, "view_protect_turns": 4 },
                     "models": {
                       "big": { "limit": { "context": 1000, "output": 100 } },
                       "tight": { "limit": { "context": 1000, "output": 100 },
                         "compaction": { "threshold": 0.35, "protect_last_turns": 1,
-                          "tail_budget_ratio": 0.05, "tail_ceiling_tokens": 8000 } }
+                          "tail_budget_ratio": 0.05, "tail_ceiling_tokens": 8000, "view_protect_turns": 1 } }
                     }
                   } },
                   "model": "p/big"
@@ -157,12 +158,16 @@ class ModelConfigTest {
         assertEquals(0.1, big.compaction().tailBudgetRatio());
         assertEquals(0.2, big.compaction().tailCeilingRatio());
         assertEquals(20000, big.compaction().tailCeilingTokens());
+        assertEquals(0.3, big.compaction().viewWatermarkRatio());
+        assertEquals(4, big.compaction().viewProtectTurns());
         // model 层覆盖 provider 层（未声明字段沿用上层）
         assertEquals(0.35, tight.compaction().threshold());
         assertEquals(1, tight.compaction().protectLastTurns());
         assertEquals(0.05, tight.compaction().tailBudgetRatio());
         assertEquals(0.2, tight.compaction().tailCeilingRatio());        // 上层继承
         assertEquals(8000, tight.compaction().tailCeilingTokens());       // 覆盖 20000
+        assertEquals(0.3, tight.compaction().viewWatermarkRatio());       // 上层继承
+        assertEquals(1, tight.compaction().viewProtectTurns());           // 覆盖 4
     }
 
     private static Path openai(Path dir) throws Exception {

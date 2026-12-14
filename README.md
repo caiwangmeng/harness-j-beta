@@ -23,7 +23,7 @@
 
 > 未建模块（后续里程碑）：`harness-im`、`harness-mcp`（`harness-tool` 内的 McpClient/McpLoader 保留但**暂未接入装配**，
 > `harness.json` 的 `mcp` 段被忽略）。`harness-observability`/`harness-eval`/`harness-snapshot` 已落地；
-> `harness.json` 的 `permission`/`compaction` 两节已接入（分别驱动 `RuleSet` 与压缩双轨）。
+> `harness.json` 的 `permission`/`compaction` 两节已接入（分别驱动 `RuleSet` 与压缩三轨：视图整形 / 机械 prune / LLM 摘要）。
 
 ## 配置
 
@@ -47,7 +47,7 @@
   "model": "bailian-token-plan/auto",           // 默认模型 provider/model
   "small_model": "bailian-token-plan/qwen3.6-flash",  // 摘要/压缩轻模型（可省）
 
-  "compaction": {                 // 压缩双轨（也可写在 provider/model 层，后者覆盖前者）
+  "compaction": {                 // 压缩三轨（视图整形/剪枝/摘要；也可写在 provider/model 层，后者覆盖前者）
     "auto": true,                 // 溢出发起 LLM 语义摘要；false 时只能 /compact 手动
     "prune": true,                // 循环退出后跑机械剪枝轨
     "reserved": 20000,            // 溢出判定预留 token；0 = min(40000, maxOutputTokens)
@@ -57,7 +57,9 @@
     "tail_budget_ratio": 0.1,     // tail 软目标 = usable×该比例（usable=整窗口-reserved，非触发线）。默认 0.1
     "tail_ceiling_ratio": 0.2,    // tail 保护区上限 ceiling = usable×该比例；floor 撑出的保护区超此按整轮回缩。默认 0.2
     "tail_budget_tokens": 0,      // >0 时覆盖 tail_budget_ratio，直接给绝对 token 值。默认 0（关闭）
-    "tail_ceiling_tokens": 0      // >0 时覆盖 tail_ceiling_ratio，直接给绝对 token 值。默认 0（关闭）
+    "tail_ceiling_tokens": 0,     // >0 时覆盖 tail_ceiling_ratio，直接给绝对 token 值。默认 0（关闭）
+    "view_watermark_ratio": 0.3,  // 视图整形水位=usable×该比例(token)，须<threshold；下限12k。默认 0.3
+    "view_protect_turns": 2       // 视图整形保护区：最近 N 个 user 轮不整段掩码。默认 2
   },
 
   "permission": {                 // 追加在内置默认集/yolo 之后，同 tool+pattern 后者赢
@@ -80,7 +82,9 @@
   `protect_last_turns` **默认 2**——≥1 即可消灭「单条巨型消息→尾部清零」；ceiling 防「N 个巨型轮」把保护区撑爆；
   切点始终落在 user 轮起点，绝不拆散 `tool_call↔observation` 对。`threshold` 与尾部比例互相解耦：调 threshold
   只挪触发时机，不改尾部大小）、
-  prune 保护区与开关（`preserve_recent_tokens`/`prune`），并同步给摘要请求的预算。
+  prune 保护区与开关（`preserve_recent_tokens`/`prune`）、视图整形轨（`view_watermark_ratio` 默认 **0.3**，
+  水位 = `usable×比例`（token，下限 12k），须 < `threshold`；`view_protect_turns` 默认 **2**——最近 N 轮不整段掩码，
+  由旧的"固定 48k 字符 + 最后 6 条"统一到与摘要轨**同一 token/轮口径**），并同步给摘要请求的预算。
   手动入口：REPL `/compact` 或 `harness compact -s <sid>`（不受 `auto=false` 影响）。
 - 合并链（存在即读，后者**深覆盖**前者）：`~/.harness/config/config.json` → `~/.harness/config/harness.json`
   （旧路径 `~/.config/harness/*` 仍兼容兜底，优先级更低）

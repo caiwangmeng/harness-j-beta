@@ -5,11 +5,13 @@ package dev.harnessj.common;
  */
 public final class ContextDefaults {
 
-    // ---- Compactor（发送前机械整形） ----
-    /** 默认水位线（字符）。 */
-    public static final int DEF_COMPACT_WATERMARK_CHARS = 48_000;
-    /** 默认保护区消息条数。 */
-    public static final int DEF_COMPACT_RETAIN_LAST_MSGS = 6;
+    // ---- Compactor（发送前视图整形，token 比例口径） ----
+    /** 视图整形触发水位 = usable × 该比例（token，动态 ratio）。须 < threshold，默认 0.30；可被 compaction.view_watermark_ratio 覆盖。 */
+    public static final double DEF_VIEW_WATERMARK_RATIO = 0.30;
+    /** 视图水位绝对下限（tokens），防极小窗口下 usable×ratio 过小导致每轮抖动。 */
+    public static final int DEF_VIEW_WATERMARK_MIN_TOKENS = 12_000;
+    /** 视图整形保护区轮数：最近 N 个 user 轮不整段掩码（仅温和掐头去尾）。可被 compaction.view_protect_turns 覆盖。 */
+    public static final int DEF_VIEW_PROTECT_TURNS = 2;
     /** 远期工具输出超此长度即整段掩码（字符）。 */
     public static final int DEF_TOOL_RESULT_MASK_THRESHOLD = 200;
     /** 保护区单条工具输出超此即掐头去尾（字符）。 */

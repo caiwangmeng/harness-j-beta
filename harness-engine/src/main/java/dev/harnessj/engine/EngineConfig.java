@@ -45,7 +45,8 @@ public record EngineConfig(
 
     /**
      * 压缩节 {@code compaction{auto,reserved,preserve_recent_tokens,prune,threshold,protect_last_turns,
-     * tail_budget_ratio,tail_ceiling_ratio,tail_budget_tokens,tail_ceiling_tokens}}。
+     * tail_budget_ratio,tail_ceiling_ratio,tail_budget_tokens,tail_ceiling_tokens,
+     * view_watermark_ratio,view_protect_turns}}。
      * [OC config.ts compaction][详细设计 §9]
      *
      * @param auto                溢出是否自动触发 LLM 摘要压缩（false 时只能 /compact 手动）
@@ -58,15 +59,28 @@ public record EngineConfig(
      * @param tailCeilingRatio    tail 保护区上限 ceiling = usable×该比例
      * @param tailBudgetTokens    &gt;0 时覆盖比例，tailBudget 取该绝对 token 值
      * @param tailCeilingTokens   &gt;0 时覆盖比例，ceiling 取该绝对 token 值
+     * @param viewWatermarkRatio  视图整形水位 = usable×该比例（token，须&lt;threshold）
+     * @param viewProtectTurns    视图整形保护区轮数（最近 N 个 user 轮不整段掩码）
      */
     public record Compaction(boolean auto, int reservedTokens, int preserveRecentTokens, boolean prune,
                              double threshold, int protectLastTurns, double tailBudgetRatio, double tailCeilingRatio,
-                             int tailBudgetTokens, int tailCeilingTokens) {
+                             int tailBudgetTokens, int tailCeilingTokens,
+                             double viewWatermarkRatio, int viewProtectTurns) {
+
+        /** 兼容旧 10 参构造：视图轨字段取内置默认。 */
+        public Compaction(boolean auto, int reservedTokens, int preserveRecentTokens, boolean prune,
+                          double threshold, int protectLastTurns, double tailBudgetRatio, double tailCeilingRatio,
+                          int tailBudgetTokens, int tailCeilingTokens) {
+            this(auto, reservedTokens, preserveRecentTokens, prune, threshold, protectLastTurns,
+                    tailBudgetRatio, tailCeilingRatio, tailBudgetTokens, tailCeilingTokens,
+                    ContextDefaults.DEF_VIEW_WATERMARK_RATIO, ContextDefaults.DEF_VIEW_PROTECT_TURNS);
+        }
 
         public static Compaction defaults() {
             return new Compaction(true, 0, ContextDefaults.DEF_PRUNE_PROTECT_TOKENS, true,
                     ContextDefaults.DEF_COMPACTION_THRESHOLD, ContextDefaults.DEF_COMPACTION_PROTECT_LAST_TURNS,
-                    ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0);
+                    ContextDefaults.DEF_TAIL_BUDGET_RATIO, ContextDefaults.DEF_TAIL_CEILING_RATIO, 0, 0,
+                    ContextDefaults.DEF_VIEW_WATERMARK_RATIO, ContextDefaults.DEF_VIEW_PROTECT_TURNS);
         }
 
         /** 生效的预留量（供溢出判定与摘要预算共用）。 */
@@ -74,6 +88,15 @@ public record EngineConfig(
             int maxOut = lim != null ? lim.maxOutputTokens() : EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS;
             return reservedTokens > 0 ? reservedTokens
                     : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOut);
+        }
+
+        /** 视图整形水位（token）：usable×viewWatermarkRatio，含 {@code DEF_VIEW_WATERMARK_MIN_TOKENS} 下限。 */
+        public int viewWatermark(ModelLimit lim) {
+            int usable = (lim != null && lim.context() > 0)
+                    ? lim.context() - reserved(lim) : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW;
+            if (usable <= 0) usable = EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW;
+            long w = Math.round(usable * viewWatermarkRatio);
+            return (int) Math.max(ContextDefaults.DEF_VIEW_WATERMARK_MIN_TOKENS, w);
         }
     }
 }

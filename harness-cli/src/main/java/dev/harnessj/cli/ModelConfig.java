@@ -56,7 +56,8 @@ public final class ModelConfig {
     /** compaction 节合并结果；字段为 null 表示该层未声明，由装配层取默认值。 */
     public record CompactionCfg(Boolean auto, Integer reserved, Integer preserveRecentTokens, Boolean prune,
                                 Double threshold, Integer protectLastTurns, Double tailBudgetRatio,
-                                Double tailCeilingRatio, Integer tailBudgetTokens, Integer tailCeilingTokens) {
+                                Double tailCeilingRatio, Integer tailBudgetTokens, Integer tailCeilingTokens,
+                                Double viewWatermarkRatio, Integer viewProtectTurns) {
     }
 
     /** 解析出的可装配信息：一条 provider+model 的完整绑定（含该模型的 permission/compaction 生效值）。 */
@@ -308,6 +309,8 @@ public final class ModelConfig {
         Integer reserved = null, preserve = null, protectLastTurns = null;
         Integer budgetTokens = null, ceilingTokens = null;
         Double threshold = null, budgetRatio = null, ceilingRatio = null;
+        Integer viewProtectTurns = null;
+        Double viewWatermarkRatio = null;
         for (JsonNode n : layers) {
             if (n == null || !n.isObject()) continue;
             if (n.hasNonNull("auto")) auto = n.get("auto").asBoolean();
@@ -325,13 +328,17 @@ public final class ModelConfig {
             if (bt != null) budgetTokens = bt;
             Integer ct = intField(n, "tail_ceiling_tokens", "tailCeilingTokens");
             if (ct != null) ceilingTokens = ct;
+            Double vw = doubleField(n, "view_watermark_ratio", "viewWatermarkRatio");
+            if (vw != null) viewWatermarkRatio = vw;
+            Integer vp = intField(n, "view_protect_turns", "viewProtectTurns");
+            if (vp != null) viewProtectTurns = vp;
             JsonNode p = n.hasNonNull("preserve_recent_tokens") ? n.get("preserve_recent_tokens")
                     : n.get("preserveRecentTokens");
             if (p == null) p = n.get("preserve_recent");
             if (p != null && p.isNumber()) preserve = p.asInt();
         }
         return new CompactionCfg(auto, reserved, preserve, prune, threshold, protectLastTurns,
-                budgetRatio, ceilingRatio, budgetTokens, ceilingTokens);
+                budgetRatio, ceilingRatio, budgetTokens, ceilingTokens, viewWatermarkRatio, viewProtectTurns);
     }
 
     /** 依次取第一个存在的数字字段（snake_case / camelCase 别名共用），全无则 null。 */
