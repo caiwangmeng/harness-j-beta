@@ -66,12 +66,39 @@ public final class Events {
 
     /**
      * 高危审批请求（Human-in-the-loop 唤醒 UI）。taskId 用 ToolCallID。[JC F-17]
+     *
+     * <p>带 {@code askedAt/deadlineAt} 是硬性需要：Web 端要画倒计时、要判断"这条是不是已经过期"，
+     * 而事件本身要落库供切回会话时重放重建——重放时若无绝对时间戳，只能画出个无期限的按钮。
+     * 旧的五参构造器保留（CLI/测试无感），缺省按"此刻发起、无截止"填充。
      */
-    public record PermissionAsked(String requestId, String sessionId, String tool, String resource, String reason)
-            implements EventBus.Event {
+    public record PermissionAsked(String requestId, String sessionId, String tool, String resource, String reason,
+                                  long askedAt, long deadlineAt) implements EventBus.Event {
+
+        public PermissionAsked(String requestId, String sessionId, String tool, String resource, String reason) {
+            this(requestId, sessionId, tool, resource, reason, System.currentTimeMillis(), 0L);
+        }
     }
 
-    public record PermissionResolved(String requestId, boolean allowed, String mode) implements EventBus.Event {
+    /**
+     * 审批终态。{@code mode} = once / always / reject / timeout / cancelled。
+     *
+     * <p>必须带 sessionId：SSE 侧按 sessionId 整行子串过滤（ServeCommand 的 clients filter），
+     * 不带就会对所有会话广播/或被错误丢弃；前端也需要它才能把"已作废/已处理"落到具体卡片上。
+     */
+    public record PermissionResolved(String requestId, boolean allowed, String mode, String sessionId)
+            implements EventBus.Event {
+
+        public PermissionResolved(String requestId, boolean allowed, String mode) {
+            this(requestId, allowed, mode, null);
+        }
+    }
+
+    /**
+     * 审批到期前的再次提醒（人在别的会话/别的窗口时，2 分钟静默超时等于必丢）。
+     * 前端据此弹系统通知 + 标题闪烁；页面不在本会话时，也要能在会话列表上标出"这个会话在等你"。
+     */
+    public record PermissionReminder(String requestId, String sessionId, String tool, String resource,
+                                     long remainingMs, long deadlineAt) implements EventBus.Event {
     }
 
     /**

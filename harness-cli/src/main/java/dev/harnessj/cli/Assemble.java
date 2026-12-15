@@ -1,6 +1,7 @@
 package dev.harnessj.cli;
 
 import dev.harnessj.common.CliDefaults;
+import dev.harnessj.common.EngineDefaults;
 import dev.harnessj.engine.AgentEngine;
 import dev.harnessj.engine.EngineConfig;
 import dev.harnessj.event.EventBus;
@@ -104,8 +105,14 @@ public final class Assemble {
         SnapshotHook snapshots = (o.noSnapshot || homeDir) ? SnapshotHook.noop() : new ShadowGit(workDir, dataDir);
 
         ModelLimit limit = r.limit != null ? r.limit : ModelLimits.of(o.model);
+        // 审批等待上限与「拒绝后是否继续跑」必须可配：
+        // 旧代码这里硬塞 CliDefaults.DEF_RUN_TIMEOUT_MS(120s) 当 approvalTimeoutMs —— 语义串了，
+        // 导致 EngineDefaults.DEF_APPROVAL_TIMEOUT_MS 改了根本不生效（实测两次审批超时都精确 120s）；
+        // 而 continueLoopOnDeny 硬编码 false，一次没人点的审批 = 整轮作废（实测扔掉 33 / 53 轮）。
+        long approvalTimeout = longConf("HARNESS_APPROVAL_TIMEOUT_MS", EngineDefaults.DEF_APPROVAL_TIMEOUT_MS);
+        boolean continueOnDeny = boolConf("HARNESS_CONTINUE_ON_DENY", true);
         EngineConfig cfg = new EngineConfig(o.model, limit, workDir,
-                o.thinking, o.plan, o.turns, CliDefaults.DEF_RUN_TIMEOUT_MS, false, r.compaction);
+                o.thinking, o.plan, o.turns, approvalTimeout, continueOnDeny, r.compaction);
         // 摘要/压缩走 small_model（若配置了），预留量随 compaction.reserved 走。[OC small_model]
         String compModel = o.smallModel != null ? o.smallModel : o.model;
         ModelLimit compLimit = o.smallLimit != null ? o.smallLimit : limit;
@@ -387,6 +394,27 @@ public final class Assemble {
         v = fileVars().get(k);
         if (v == null || v.isBlank()) v = jsonVars().get(k);
         return v == null || v.isBlank() ? null : v;
+    }
+
+    /** 数值型配置（env → harness.conf → harness.json 同名 key），非法/缺失回落默认值。 */
+    private static long longConf(String key, long def) {
+        String v = env(key);
+        if (v == null) return def;
+        try {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException bad) {
+            log.warn("配置 {}={} 不是合法数字，回落默认 {}", key, v, def);
+            return def;
+        }
+    }
+
+    /** 布尔型配置：1/true/yes/on 为真，其余显式值视为假；缺失回落默认值。 */
+    private static boolean boolConf(String key, boolean def) {
+        String v = env(key);
+        if (v == null) return def;
+        String s = v.trim().toLowerCase();
+        if (s.isEmpty()) return def;
+        return "1".equals(s) || "true".equals(s) || "yes".equals(s) || "on".equals(s);
     }
 
     /** harness.json 的默认模型绑定翻译成 HARNESS_* 语义，供 ASR 等沿用旧读取方式。 */

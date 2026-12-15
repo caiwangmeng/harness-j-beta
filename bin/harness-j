@@ -7,6 +7,20 @@ set -u
 
 HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j}"
 JAR="$HARNESS_J_HOME/harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar"
+# 从「每进程独立副本」启动，而不是直接跑 target 里的 jar：
+# serve 常驻期间若有人 mvn package 覆盖同一个 jar，JVM 之后首次加载某个还没读过的类
+# （典型是嵌套类 LlmException$AuthError）会拿到失效的 zip 中心目录偏移 → NoClassDefFoundError。
+# 实测 11:15 就是这样打死了一个 run 线程，而且崩在错误处理路径上，真实报错被二次吞掉，
+# 页面只表现为「突然没了」。副本让「重编译」与「正在跑的进程」彻底解耦。
+RUN_DIR="${HARNESS_RUN_DIR:-$HOME/.harness/runtime}"
+run_jar() {   # 打印本进程专属副本路径；任何环节失败都回退原 jar，绝不让启动挂掉
+  local src="$1" dst
+  mkdir -p "$RUN_DIR" 2>/dev/null || { echo "$src"; return; }
+  # 兜底清理：kill -9 会漏删副本，这里删 1 天前的旧文件（正在跑的进程副本仍被句柄持有）
+  find "$RUN_DIR" -name 'harness-cli-*.jar' -mtime +1 -delete 2>/dev/null
+  dst="$RUN_DIR/harness-cli-$$.jar"
+  cp -f "$src" "$dst" 2>/dev/null && echo "$dst" || echo "$src"
+}
 CONF="$HARNESS_J_HOME/config/harness.conf"
 WEB_DIR="${HARNESS_WEB_DIR:-/Users/apple/soft/ai/harness-front/harness-h5}"
 PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
@@ -88,7 +102,7 @@ if [ "$#" -gt 0 ]; then
   ensure_jar || exit 1
   # serve 子命令用常驻档，其余一次性命令用省启动档
   if [ "$1" = serve ]; then harness_jvm_opts serve; else harness_jvm_opts cli; fi
-  exec "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" -jar "$JAR" "$@"
+  exec "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" -jar "$(run_jar "$JAR")" "$@"
 fi
 
 # ---- 无参数：启动/复用后台 Web 控制台 ----
@@ -106,7 +120,7 @@ export HARNESS_WEB_DIR="$WEB_DIR"
 # 后台启动 serve；当前工作目录即 Agent 工作区
 harness_jvm_opts serve
 echo "[jvm] ${HARNESS_JVM_OPTS[*]}" >>"$LOG_FILE"
-nohup "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" -jar "$JAR" serve "$PORT" >>"$LOG_FILE" 2>&1 &
+nohup "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" -jar "$(run_jar "$JAR")" serve "$PORT" >>"$LOG_FILE" 2>&1 &
 echo $! > "$PID_FILE"
 
 # 等待就绪（最多 25s）

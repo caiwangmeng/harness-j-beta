@@ -21,6 +21,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -380,14 +381,57 @@ public final class ServeCommand {
 
         server.createContext("/api/approve", ex -> {
             JsonNode b = body(ex);
-            ApprovalManager.Reply r = switch (b.path("decision").asText(CliDefaults.DEF_APPROVE_DECISION)) {
+            String id = b.path("id").asText("");
+            // decision 缺省值原本是 "reject"：前端字段名写错/漏传会静默变成「拒绝」，
+            // 而拒绝在 continueOnDeny=false 下等于终止整轮 —— 静默误杀。改为显式 400。
+            String decision = b.path("decision").asText("");
+            ApprovalManager.Reply r = switch (decision) {
                 case "once" -> ApprovalManager.Reply.APPROVE_ONCE;
                 case "always" -> ApprovalManager.Reply.APPROVE_ALWAYS;
-                default -> ApprovalManager.Reply.REJECT;
+                case "reject" -> ApprovalManager.Reply.REJECT;
+                default -> null;
             };
-            app.approvals().resolve(b.path("id").asText(), r,
-                    b.hasNonNull("tool") ? b.get("tool").asText() : null);
+            if (r == null || id.isBlank()) {
+                json(ex, 400, "{\"resolved\":false,\"error\":\"需要 id 与 decision(once|always|reject)\"}");
+                return;
+            }
+            // 越权校验：只能批准属于自己会话的审批（隔离要求）。不带 session 的老前端放行。
+            String caller = b.path("session").asText("");
+            String owner = app.approvals().owner(id);
+            if (!caller.isBlank() && owner != null && !caller.equals(owner)) {
+                log.warn("拒绝跨会话批准 id={} caller={} owner={}", id, caller, owner);
+                json(ex, 403, "{\"resolved\":false,\"error\":\"该审批属于其它会话\"}");
+                return;
+            }
+            app.approvals().resolve(id, r,
+                    b.hasNonNull("tool") ? b.get("tool").asText() : null, null,
+                    caller.isBlank() ? null : caller);
             json(ex, 200, "{\"resolved\":true}");
+        });
+
+        // 待审批可查：PermissionAsked 只在事件流里推一次，SSE 按会话过滤 + 每 5 分钟主动断流，
+        // 错过就永久丢了（这就是「页面根本没收到审批」→ 15 分钟后整轮作废的成因）。
+        // 页面在 boot / SSE 重连 / 切回会话三个时机主动拉这个接口重建卡片。
+        server.createContext("/api/pending", ex -> {
+            String sid = query(ex, "session");
+            StringBuilder sb = new StringBuilder("{\"pending\":[");
+            List<ApprovalManager.PendingApproval> ps = app.approvals().snapshot(sid);
+            for (int i = 0; i < ps.size(); i++) {
+                ApprovalManager.PendingApproval p = ps.get(i);
+                if (i > 0) sb.append(',');
+                sb.append("{\"id\":\"").append(esc(p.requestId()))
+                        .append("\",\"session\":\"").append(esc(p.sessionId()))
+                        .append("\",\"tool\":\"").append(esc(p.tool()))
+                        .append("\",\"resource\":\"").append(esc(dev.harnessj.log.Redaction.truncate(p.resource(), 600)))
+                        // reason 必带：卡片靠它说明「为什么被拦、建议记忆粒度」，缺了重放出来就是半残的
+                        .append("\",\"reason\":\"").append(esc(dev.harnessj.log.Redaction.truncate(p.reason(), 300)))
+                        .append("\",\"askedAt\":").append(p.askedAt())
+                        .append(",\"deadlineAt\":").append(p.deadlineAt()).append('}');
+            }
+            // serverNow：前端据此折算时钟偏移，避免客户端时间不准把倒计时算成负数直接作废。
+            sb.append("],\"count\":").append(ps.size())
+                    .append(",\"serverNow\":").append(System.currentTimeMillis()).append('}');
+            json(ex, 200, sb.toString());
         });
 
         server.createContext("/api/answer", ex -> {
@@ -459,7 +503,22 @@ public final class ServeCommand {
      * busy 跟踪 + EOF 兜底续跑（与 CLI startRun 同逻辑）。
      */
     private void startRun(String sid, String prompt, boolean think) {
-        busy.put(sid, true);
+        // 同会话必须单 run：busy 原先是「先 put 再起线程」，两次 /api/run 撞进来就会
+        // 并发跑两个同名线程 h-run-<sid>，active.put 互相覆盖 —— 前一个 run 的 Ctx
+        // 再也拿不到，/api/stop 停不掉它（实测 11:13:12 与 11:16:31 存在重叠窗口）。
+        // 用 compute 原子占位；已占用时把消息落库注入，交给正在跑的 run 下一轮转向。
+        boolean[] started = {false};
+        busy.compute(sid, (k, running) -> {
+            if (Boolean.TRUE.equals(running)) return running;
+            started[0] = true;
+            return Boolean.TRUE;
+        });
+        if (!started[0]) {
+            if (prompt != null && !prompt.isBlank()) {
+                app.store().appendMessage(sid, Message.user(dev.harnessj.schema.Ids.next(), prompt));
+            }
+            return;
+        }
         Ctx runCtx = Ctx.background();
         active.put(sid, runCtx);
         Thread.ofVirtual().name("h-run-" + sid).start(() -> {
@@ -467,14 +526,22 @@ public final class ServeCommand {
             try {
                 AgentEngine.RunResult r = app.engine().run(runCtx, sid, prompt, think);
                 System.out.println("[serve] done " + sid + " " + r.stopReason() + " turns=" + r.turns());
-            } catch (Exception e) {
-                log.error(e, "serve run 失败 sid={}", sid);
+            } catch (Throwable t) {
+                // 原先只 catch(Exception)：Error 会逃逸（实测 NoClassDefFoundError 打死 run 线程），
+                // 结果「■ 结束」与 [serve] done 一个都不打 —— 全日志 176 次 run start 只有 98 次 done。
+                log.error(t, "serve run 失败 sid={}", sid);
             } finally {
-                RunLog.clearSession();
-                active.remove(sid);
-                busy.put(sid, false);
-                // 用户主动停止 → 不自动续跑；否则若注入消息未被消费 → 续跑
-                if (!stopped.remove(sid) && hasUnanswered(sid)) startRun(sid, null, think);
+                try {
+                    RunLog.clearSession();
+                    active.remove(sid);
+                    busy.put(sid, false);
+                    // 用户主动停止 → 不自动续跑；否则若注入消息未被消费 → 续跑
+                    if (!stopped.remove(sid) && hasUnanswered(sid)) startRun(sid, null, think);
+                } catch (Throwable fatal) {
+                    // finally 里再抛会让上面的 busy=false 失去意义（run 永久占位）；兜底释放。
+                    busy.put(sid, false);
+                    log.error(fatal, "serve run finally 收尾失败 sid={}", sid);
+                }
             }
         });
     }

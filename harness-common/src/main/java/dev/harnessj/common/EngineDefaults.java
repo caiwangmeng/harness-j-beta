@@ -27,8 +27,18 @@ public final class EngineDefaults {
     public static final int DEF_MAX_TURNS_UNLIMITED = 0;
     /**
      * 高危审批等待上限（毫秒）。
+     *
+     * <p>旧值 120s 隐含"人就在终端前秒答"的假设，Web 多会话并行下必然踩空：SSE 事件按会话
+     * 过滤（ServeCommand 的 clients filter），页面停在别的会话就收不到本会话的审批，
+     * 两分钟一到判超时 → blocked → 整轮工作作废（实测扔掉过 33 轮 / 53 轮）。
+     * 现按"人可以走开"取值，并在到期前发 PermissionReminder 提醒。
+     * 可由 harness.json 的 engine.approval_timeout_ms 覆盖。
      */
-    public static final long DEF_APPROVAL_TIMEOUT_MS = 120_000L;
+    public static final long DEF_APPROVAL_TIMEOUT_MS = 900_000L;
+    /**
+     * 审批到期前多久再提醒一次（前端据此弹系统通知 / 标题闪烁）。
+     */
+    public static final long DEF_APPROVAL_REMIND_LEAD_MS = 60_000L;
     /**
      * 主循环无限循环保险上限（轮）。
      */

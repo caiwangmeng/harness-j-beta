@@ -182,8 +182,26 @@ public final class AgentEngine implements AgentRunner {
             root.attribute("workdir", wd.toString());
             if (thinkingOverride != null) root.attribute("thinking", String.valueOf(thinkingOverride));
         }
+        // RunDone 是页面脱离「运行中」的唯一信号，而它原本只在 loop() 的正常尾部发布：
+        // 一旦收尾链路自身再抛（实测是 Error 逃逸），页面就永远收不到结束，
+        // 只能靠刷新走 /api/status 纠偏。这里做最后一道兜底，保证「要么正常发、要么补发」。
+        boolean donePublished = false;
         try {
-            return loop(runCtx, sessionId, thinkingOverride, new RunState());
+            RunResult r = loop(runCtx, sessionId, thinkingOverride, new RunState());
+            donePublished = true;
+            return r;
+        } catch (Throwable t) {
+            if (!donePublished) {
+                String why = EngineDefaults.DEF_STOP_ERROR_PREFIX + t;
+                log.session(sessionId).error(t, "run 收尾链路异常，补发 RunDone 以免页面卡死");
+                bus.publish(new Events.ErrorOccurred(sessionId, "run", t
+                        + (t.getCause() != null ? " ← " + t.getCause() : "")));
+                bus.publish(new Events.RunDone(sessionId, why, 0, 0d, 0L, 0L, null));
+            }
+            // 不静默：把原始异常交回入口层记账（serve 侧已改为 catch Throwable）。
+            if (t instanceof Error err) throw err;
+            if (t instanceof RuntimeException re) throw re;
+            throw new IllegalStateException(t);
         } finally {
             if (root != null) root.end();
         }
@@ -374,6 +392,16 @@ public final class AgentEngine implements AgentRunner {
         } catch (Exception e) {
             stopReason = EngineDefaults.DEF_STOP_ERROR_PREFIX + e;
             bus.publish(new Events.ErrorOccurred(sessionId, "loop", String.valueOf(e)));
+        } catch (Throwable t) {
+            // Error 也必须收尾。实测：运行中重编译覆盖 fat jar → RetryPolicy.retryable 首次加载
+            // LlmException$AuthError 抛 NoClassDefFoundError，从 loop() 穿出后既落不进
+            // catch(Exception)，也让下面的 RunDone 永远发不出去：日志没有「■ 结束」、页面卡在
+            // 「运行中」、前端收不到任何原因——静默暴死。
+            // 更糟的是崩溃点本身在错误处理路径上，真实的 LLM 报错会被二次吞掉，所以这里必须留痕。
+            stopReason = EngineDefaults.DEF_STOP_ERROR_PREFIX + t;
+            log.session(sessionId).error(t, "loop 因 JVM 级错误中断（Error 逃逸原 catch(Exception)）");
+            bus.publish(new Events.ErrorOccurred(sessionId, "loop", t
+                    + (t.getCause() != null ? " ← " + t.getCause() : "")));
         }
         // 循环退出后 prune（机械剪枝轨，免费常态化）。[OC prompt.ts:1337]
         if (compactionService != null && config.compaction().prune()) {

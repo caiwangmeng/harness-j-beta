@@ -36,7 +36,23 @@ JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
 # HARNESS_API_KEY=sk-xxxxxxxxxxxxxxxx
 # HARNESS_MODEL=auto
 
-# 单次 LLM 流超时/审批等待等在 EngineConfig 里，可按需在此追加 KEY=VALUE 扩展
+# ---------- 审批（高危命令人工确认）----------
+# 审批等待上限（毫秒），默认 900000 = 15 分钟。
+# 旧值 120s 隐含「人就在终端前秒答」的假设，Web 多会话下必然踩空：SSE 按会话过滤、
+# 且服务端每 5 分钟主动断一次流，页面切到别的会话就收不到本会话的审批；2 分钟一到判超时
+# → blocked → 整轮作废（实测一次扔掉 33 轮 / 53 轮）。到期前 1 分钟再推一次 PermissionReminder，
+# 页面也可随时 GET /api/pending 重建待办卡片。
+# HARNESS_APPROVAL_TIMEOUT_MS=900000
+
+# 审批被拒或超时后，本轮是否继续跑。默认 1=继续：把拒绝当作工具结果回给模型，由它优雅收尾。
+# 0=立即终止整轮（旧行为：一次没人点的审批 = 几十轮工作清零）。
+# 子智能体不受此项影响，恒为快失败（无人给它审批）。
+# HARNESS_CONTINUE_ON_DENY=1
+
+# 注：Assemble 历史上把 approvalTimeoutMs 错接成 CliDefaults.DEF_RUN_TIMEOUT_MS(120s)，
+# 导致只改 EngineDefaults.DEF_APPROVAL_TIMEOUT_MS 根本不生效——现已改为读上面两个 KEY。
+
+# 单次 LLM 流超时等其余运行参数在 EngineConfig 里，可按需在此追加 KEY=VALUE 扩展
 
 # ---------- Anthropic 提示缓存 ----------
 # 在 tools 末项与各 system 静态段（内核 / AGENTS.md / 动态尾）打 cache_control:ephemeral。
