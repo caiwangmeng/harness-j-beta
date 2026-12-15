@@ -4,6 +4,7 @@
 #   harness-j-stop --probe-only    只清理残留探针，保留 serve（不碰服务树下的活跃子进程）
 #   harness-j-stop --force         连服务树内的探针候选一并清理（可能打断并发会话正在跑的工具调用）
 #   harness-j-stop --jar           额外删除 runtime 目录下已无进程引用的陈旧 jar 副本
+#   harness-j-stop --all           连其它端口上的 harness serve 实例一并停（默认只停 $HARNESS_PORT）
 #   harness-j-stop --dry-run       只列出将要杀掉的进程，不实际动手（可与上面任意组合）
 #
 # 探针进程的三种形态（都会被命中）：
@@ -12,24 +13,36 @@
 #      （含 tools-verify / /tmp/rv 这类临时探针目录，以及包裹它们的 bash -c 外壳）
 #   3) 以 -cp 引用 harness-cli jar 跑的非 serve JVM（如基准/回归入口）
 # 常驻服务本体（-jar harness-cli-*.jar serve <port>）永不被规则 2/3 命中。
+#
+# 关于"停不掉/停错"的三个已踩事实（本轮加固点）：
+#   1) ~/.harness-j.pid 会丢或过时（手工 nohup、kill -9、stop 中途失败），只信 pid 文件就会
+#      出现"以为停了、其实旧进程还在用老工作区"。故 serve 识别一律三级兜底。
+#   2) 从页面里让 Agent 执行 harness-j-stop，脚本的父进程链就挂在这个 serve 上——
+#      照旧逻辑 kill_tree 会把自己的宿主 JVM 连坐带走，表现为该轮静默暴死。必须自检祖先。
+#   3) 可能同时存在多个 serve（不同 HARNESS_PORT 起过测试实例），旧代码 head -1 只杀一个。
 
 PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
 RUN_DIR="${HARNESS_RUN_DIR:-$HOME/.harness/runtime}"
+PORT="${HARNESS_PORT:-48080}"
 
-PROBE_ONLY=0 CLEAN_JAR=0 DRY=0 FORCE=0
+PROBE_ONLY=0 CLEAN_JAR=0 DRY=0 FORCE=0 ALL=0
 for a in "$@"; do
   case "$a" in
     --probe-only|-p) PROBE_ONLY=1 ;;
     --force|-f)      FORCE=1 ;;
     --jar|-j)        CLEAN_JAR=1 ;;
     --dry-run|-n)    DRY=1 ;;
-    -h|--help)       sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --all|-a)        ALL=1 ;;
+    -h|--help)       sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $a（-h 看用法）" >&2; exit 2 ;;
   esac
 done
 
 # ---------- 工具函数 ----------
 
+# 绝不能杀的先集齐：自身 + 全部祖先。从页面里让 Agent 执行本脚本时，宿主 serve 就在祖先链上
+# （bash ← java），照旧逻辑 kill_tree 会把自己的宿主连坐带走 —— 现象是那一轮静默暴死、
+# 页面上"突然没了"，而不是干净地停服。见文件顶部注释 2。
 kill_tree() {  # 杀掉目标进程及其子进程（rg / maven / bash 等），自底向上
   local p="$1" c
   for c in $(pgrep -P "$p" 2>/dev/null); do kill_tree "$c"; done
@@ -91,20 +104,21 @@ is_probe_cmd() {
 # 列出探针候选（含包裹它们的 bash -c 外壳，防止外壳继续 spawn 新 JVM）
 # 注：命令替换会开子 shell，被放过的 pid 只能写进 $SKIP_FILE 供调用方提示
 probe_candidates() {
-  local pid cmd
+  local pid cmd skip sp
   for pid in $(pgrep -f 'java' 2>/dev/null); do
     [ -n "$pid" ] || continue
     case " $PROTECT " in *" $pid "*) continue ;; esac         # 自身/祖先
-    [ -n "$SERVE_PID" ] && [ "$pid" = "$SERVE_PID" ] && continue
+    case " $SERVE_ALL " in *" $pid "*) continue ;; esac       # 待停的服务本体（可能有多个端口实例）
     # bash -c 里的命令常带换行，先压平再判，避免读 ps 时断行
     cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null | tr '\n\t' '  ')
     [ -n "$cmd" ] || continue
     is_probe_cmd "$cmd" || continue
     # --probe-only 时，服务树内的候选多半是并发会话正在执行的工具调用，默认放过
-    if [ "$PROBE_ONLY" = 1 ] && [ "$FORCE" = 0 ] && in_tree "$pid" "$SERVE_PID"; then
-      echo "$pid" >> "$SKIP_FILE"
-      continue
-    fi
+    skip=0
+    for sp in $SERVE_ALL; do
+      [ "$PROBE_ONLY" = 1 ] && [ "$FORCE" = 0 ] && in_tree "$pid" "$sp" && { skip=1; break; }
+    done
+    if [ "$skip" = 1 ]; then echo "$pid" >> "$SKIP_FILE"; continue; fi
     echo "$pid"
   done
 }
@@ -118,29 +132,87 @@ show_pids() {  # 打印 pid + 命令行摘要，便于人核对
 
 # ---------- 1. 主服务 ----------
 
-SERVE_PID=""
-if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-  SERVE_PID=$(cat "$PID_FILE")
-elif SERVE_PID=$(ps -ww -eo pid=,command= | grep -E -- '-jar [^ ]*harness-cli[^ ]*\.jar serve' | awk '{print $1}' | head -1); then
-  :
-fi
-[ -n "$SERVE_PID" ] && ! kill -0 "$SERVE_PID" 2>/dev/null && SERVE_PID=""
+# pid 文件只是线索之一：它丢失/过时（手工 nohup、kill -9、上次 stop 中途失败）时，旧逻辑会
+# 误判"未在运行"，留下一个占着端口、用着错误工作区的 serve —— 用户以为重启成功了，其实没有。
+listens_port() {   # 该 pid 是否真的在监听 $PORT
+  lsof -nP -a -p "$1" -iTCP -sTCP:LISTEN 2>/dev/null | grep -q ":$PORT "
+}
+
+serve_pids() {
+  local p n
+  if [ -f "$PID_FILE" ]; then
+    p=$(tr -dc '0-9' <"$PID_FILE" 2>/dev/null)
+    [ -n "$p" ] && echo "$p"
+  fi
+  # 端口占用者（命令名校验留给调用方，避免把别的 java 当成 serve）
+  for p in $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null); do echo "$p"; done
+  # 全量扫命令行：兼容 `serve 48080` 与新增的 `serve 48080 --dir …`。
+  # 默认只接受监听 $PORT 的实例——否则用 HARNESS_PORT=5000 起的测试服务会被顺手杀掉；
+  # 要一并清理所有实例用 --all。
+  n=$(ps -ww -eo pid=,command= 2>/dev/null \
+      | grep -E -- '-jar [^ ]*harness-cli[^ ]*\.jar( [^ ]+)* serve' | awk '{print $1}')
+  for p in $n; do
+    [ "$ALL" = 1 ] && { echo "$p"; continue; }
+    listens_port "$p" && echo "$p"
+  done
+  return 0
+}
+
+proc_cwd() { lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1; }
 
 PROTECT=$(self_ancestors)
 
-if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_PID" ]; then
+SERVE_ALL=""      # 可安全停掉的 serve
+ANC_SERVE=""      # 命中自身/祖先的 serve：只报告不动手
+for p in $(serve_pids | sort -un); do
+  kill -0 "$p" 2>/dev/null || continue
+  cmd=$(ps -ww -o command= -p "$p" 2>/dev/null | tr '\n\t' '  ')
+  case "$cmd" in *"-jar "*harness-cli*serve*) : ;; *) continue ;; esac
+  # 自身/祖先把门：从页面里让 Agent 执行本脚本时，宿主 serve 就在这个集合里，
+  # 杀它＝连坐自杀（那一轮静默暴死）。此时只清探针，不动服务本体。
+  case " $PROTECT " in *" $p "*) ANC_SERVE="$ANC_SERVE $p"; continue ;; esac
+  SERVE_ALL="$SERVE_ALL $p"
+done
+
+# 祖先实例永远只报告不动手（无论是否还有别的实例可停），否则从页面里停服会带走当前这轮对话
+if [ -n "$ANC_SERVE" ] && [ "$DRY" != 1 ]; then
+  echo "注：pid$ANC_SERVE 是本脚本的祖先（你就跑在这个 serve 里），已跳过不停——" >&2
+  echo "    要停它请显式 kill$ANC_SERVE 或从系统终端执行 harness-j-stop" >&2
+fi
+
+if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_ALL" ]; then
   if [ "$DRY" = 1 ]; then
-    echo "[dry-run] 将停止 harness-j serve (pid $SERVE_PID)"
+    echo "[dry-run] 将停止 harness-j serve:$SERVE_ALL"
   else
-    kill_tree "$SERVE_PID"
-    for _ in $(seq 1 20); do kill -0 "$SERVE_PID" 2>/dev/null || break; sleep 0.25; done
-    kill -9 "$SERVE_PID" 2>/dev/null
-    echo "harness-j 已停止 (pid $SERVE_PID)"
+    for p in $SERVE_ALL; do
+      echo "  停止 pid $p  cwd=$(proc_cwd "$p" 2>/dev/null || echo '?')"
+      kill_tree "$p"
+    done
+    # 等真退出（G1 + 虚拟线程优雅停机可能 >1s），5s 后强制；旧的单次 sleep 循环只等一个 pid
+    for _ in $(seq 1 20); do
+      LEFT=""
+      for p in $SERVE_ALL; do kill -0 "$p" 2>/dev/null && LEFT="$LEFT $p"; done
+      [ -z "$LEFT" ] && break
+      sleep 0.25
+    done
+    for p in $SERVE_ALL; do
+      kill -0 "$p" 2>/dev/null && { pkill_tree "$p"; echo "  pid $p 未响应 SIGTERM，已 SIGKILL"; }
+    done
+    echo "harness-j 已停止 (pid $(echo $SERVE_ALL | tr ' ' ',' | sed 's/^,//'))"
+    # 端口没释放说明还有别的进程占着，先讲明白，别让下一次启动去撞"端口被占用"的谜团
+    if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
+      echo "  注意：端口 $PORT 仍被 $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t | tr '\n' ' ')占用（非本次停掉的 serve）" >&2
+    fi
   fi
   rm -f "$PID_FILE"
 elif [ "$PROBE_ONLY" = 0 ]; then
   rm -f "$PID_FILE"
-  echo "harness-j serve 未在运行"
+  if [ -n "$ANC_SERVE" ]; then
+    echo "harness-j serve 未停止：pid$ANC_SERVE 是本脚本的祖先（你就跑在这个服务里，杀掉会带走当前这轮对话）"
+    echo "  确认要停就显式执行：kill$ANC_SERVE   然后 cd <项目目录> && harness-j"
+  else
+    echo "harness-j serve 未在运行"
+  fi
 fi
 
 # ---------- 2. 残留 JVM 探针 ----------

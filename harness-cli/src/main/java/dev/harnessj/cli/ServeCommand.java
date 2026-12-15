@@ -61,6 +61,8 @@ public final class ServeCommand {
     private final int port;
     private final Assemble.App app;
     private final Path webDir;
+    /** 装配级工作区：新建会话的 workdir 初值，也是 AGENTS.md/Skills 的发现根。绝不用 user.dir 兜。 */
+    private final Path defaultWorkDir;
     private final Map<String, Ctx> active = new ConcurrentHashMap<>();
     private final Map<String, Boolean> busy = new ConcurrentHashMap<>();
     private final Map<String, Boolean> thinking = new ConcurrentHashMap<>();
@@ -68,26 +70,69 @@ public final class ServeCommand {
     private volatile AsrEngine asr;   // 懒建：首个语音请求到达时才决定后端
 
     public ServeCommand(int port, String webDirArg) {
+        this(port, webDirArg, null);
+    }
+
+    /**
+     * @param workDirArg 装配级工作区（新建会话的默认目录）。null/空 = 沿用 {@code user.dir}。
+     *                   这里必须由调用方（bin/harness-j）显式给，否则「在家目录误启动一次」就会
+     *                   永久污染之后所有新建会话的 workdir——实测踩过，页面新会话全落在 /Users/apple。
+     */
+    public ServeCommand(int port, String webDirArg, String workDirArg) {
         this.port = port;
+        // 显式参数优先，否则取 HARNESS_WORK_DIR / user.dir（解析逻辑与 Assemble 共用一处）
+        Path work = workDirArg != null && !workDirArg.isBlank()
+                ? Path.of(resolveWorkDirInput(workDirArg)).toAbsolutePath().normalize()
+                : Assemble.defaultWorkDir();
+        if (!Files.isDirectory(work)) {
+            throw new IllegalStateException("工作区不存在或不是目录: " + work
+                    + "（请改 HARNESS_WORK_DIR / serve --dir，或先创建该目录）");
+        }
+        this.defaultWorkDir = work;
         Assemble.Options o = new Assemble.Options();
         o.yolo = false; // 浏览器端展示完整审批卡片体验
-        if (webDirArg != null && !webDirArg.isBlank()) {
-            // webDir 只是静态资源目录；工作区默认 user.dir
-        }
+        o.dir = work;   // 必须显式传：不传就只能靠 dataDir=user.dir/.harness，页面换工作区不影响落库位置
+        // webDir 只是静态资源目录，与工作区无关
         this.app = Assemble.build(o);
-        this.webDir = resolveWebDir(webDirArg);
+        this.webDir = resolveWebDir(webDirArg, work);
     }
 
+    /**
+     * 参数解析：位置参仍兼容 {@code serve [port] [webDir]}；新增 {@code --dir}/{@code -d} 指定工作区，
+     * 缺省由 {@link Assemble#defaultWorkDir()} 读环境变量 {@code HARNESS_WORK_DIR}。
+     */
     public static void main(String[] args) throws Exception {
-        int port = args.length > 0 ? Integer.parseInt(args[0]) : CliDefaults.DEF_SERVE_PORT;
-        String web = args.length > 1 ? args[1] : System.getenv(CliDefaults.DEF_WEB_DIR_ENV);
-        new ServeCommand(port, web).start();
+        int port = CliDefaults.DEF_SERVE_PORT;
+        String web = null, work = null;
+        java.util.List<String> pos = new java.util.ArrayList<>();
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "-d", "--dir", "--workdir" -> {
+                    if (i + 1 >= args.length) {
+                        System.err.println(args[i] + " 需要一个目录参数");
+                        System.exit(2);
+                    }
+                    work = args[++i];
+                }
+                case "--web" -> {
+                    if (i + 1 >= args.length) {
+                        System.err.println("--web 需要一个目录参数");
+                        System.exit(2);
+                    }
+                    web = args[++i];
+                }
+                default -> pos.add(args[i]);
+            }
+        }
+        if (!pos.isEmpty()) port = Integer.parseInt(pos.get(0));
+        if (pos.size() > 1) web = pos.get(1);
+        if (web == null) web = System.getenv(CliDefaults.DEF_WEB_DIR_ENV);
+        new ServeCommand(port, web, work).start();
     }
 
-    private static Path resolveWebDir(String arg) {
+    private static Path resolveWebDir(String arg, Path workDir) {
         if (arg != null && !arg.isBlank()) return Path.of(arg);
-        Path guess = Path.of(System.getProperty("user.dir"))
-                .resolveSibling(CliDefaults.DEF_WEB_DIR_SIBLING).normalize();
+        Path guess = workDir.resolveSibling(CliDefaults.DEF_WEB_DIR_SIBLING).normalize();
         if (Files.isDirectory(guess)) return guess;
         return Path.of(CliDefaults.DEF_FALLBACK_WEB_DIR);
     }
@@ -188,11 +233,10 @@ public final class ServeCommand {
     private String defaultSession() {
         return app.store().listSessions().stream().filter(ServeCommand::isUserSession).findFirst()
                 .map(Session::id).orElseGet(() -> {
-                    String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
-                    app.store().create(id, System.getProperty("user.dir"), CliDefaults.DEF_MOCK_MODEL);
-                    dev.harnessj.context.PromptComposer.reloadSkills(id, Path.of(System.getProperty("user.dir")));
-                    return id;
-                });
+                String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
+                app.store().create(id, defaultWorkDir.toString(), CliDefaults.DEF_MOCK_MODEL);
+                dev.harnessj.context.PromptComposer.reloadSkills(id, defaultWorkDir);
+                return id;                });
     }
 
     public void start() throws Exception {
@@ -206,7 +250,11 @@ public final class ServeCommand {
             if ("POST".equals(ex.getRequestMethod())) {
                 JsonNode b = body(ex);
                 String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
-                String wd = System.getProperty("user.dir");
+                // 初值取「装配级工作区」而不是 user.dir：后者是启动 shell 的 pwd，
+                // 在家目录敲一次 harness-j 就会让所有新会话永久落在 ~（实测踩过）。
+                // 这里刻意不做「继承上一个会话的目录」——黏性会让误设的目录扩散到所有新会话，
+                // 想换项目请在页面 /api/workdir 逐会话指定，或改 HARNESS_WORK_DIR 重启。
+                String wd = defaultWorkDir.toString();
                 app.store().create(id, wd,
                         app.store().listSessions().stream().filter(ServeCommand::isUserSession)
                                 .findFirst().map(Session::model).orElse(CliDefaults.DEF_MOCK_MODEL));
@@ -232,8 +280,11 @@ public final class ServeCommand {
         server.createContext("/api/stats", ex -> {
             String sid = query(ex, "session");
             Session s = sid == null ? null : app.store().session(sid).orElse(null);
+            // 未选会话也回显装配级工作区，顶栏不会出现空白让人误判"目录丢了"
+            String wd = s != null && s.workDir() != null && !s.workDir().isBlank()
+                    ? s.workDir() : defaultWorkDir.toString();
             json(ex, 200, "{\"session\":\"" + esc(sid) + "\",\"workdir\":\""
-                    + (s == null ? "" : esc(s.workDir())) + "\"," + usageJson(s)
+                    + esc(wd) + "\"," + usageJson(s)
                     + "," + ctxJson(sid) + "}");
         });
 
@@ -269,8 +320,9 @@ public final class ServeCommand {
             }
             String sid = query(ex, "session");
             String wd = sid == null ? "" : app.store().session(sid).map(Session::workDir).orElse("");
+            if (wd.isBlank()) wd = defaultWorkDir.toString();   // 未选会话时回显装配值，页面不会显示空
             json(ex, 200, "{\"session\":\"" + esc(sid) + "\",\"workdir\":\"" + esc(wd)
-                    + "\",\"exists\":" + (!wd.isBlank() && Files.isDirectory(Path.of(wd))) + "}");
+                    + "\",\"exists\":" + Files.isDirectory(Path.of(wd)) + "}");
         });
 
         // 会话改名：用户可反复修改，改名后以用户指定为准（首句自动命名只在默认名时生效，见引擎侧）。
@@ -483,9 +535,23 @@ public final class ServeCommand {
         });
 
         server.start();
+        // 横幅是排查「会话目录为什么不是预期值」的第一现场，两个值必须分开打：
+        //   work    = 新建会话的默认工作区（HARNESS_WORK_DIR / serve --dir）
+        //   cwd     = 进程真实 pwd，决定 .harness 数据目录落哪（Assemble 用 user.dir 之外还派生 dataDir）
+        // 两者不一致说明启动器没传工作区，多半是 Home 目录，快照会被自动关闭。
+        String cwd = System.getProperty("user.dir");
         System.out.println("harness-j serve: http://localhost:" + port);
         System.out.println("  web:  " + webDir);
-        System.out.println("  work: " + System.getProperty("user.dir"));
+        System.out.println("  work: " + defaultWorkDir);
+        System.out.println("  cwd:  " + cwd + (defaultWorkDir.toString().equals(cwd) ? "" : "   <-- 与工作区不一致"));
+        System.out.println("  data: " + app.dataDir());
+        if (isHomeDir(defaultWorkDir)) {
+            System.out.println("  WARN  工作区=家目录，快照已关闭；建议在项目目录启动或设 HARNESS_WORK_DIR");
+        }
+    }
+
+    private static boolean isHomeDir(Path p) {
+        return p.toAbsolutePath().equals(Path.of(System.getProperty("user.home")).toAbsolutePath());
     }
 
     private AsrEngine asr() {

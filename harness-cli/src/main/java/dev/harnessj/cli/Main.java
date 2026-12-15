@@ -445,7 +445,10 @@ public final class Main {
                         [--no-yolo] [--model provider/model] [--provider <id>|openai|anthropic|mock]
                         [-c harness.json] [--mem] [--no-snapshot]
                   harness -d <dir>           # 交互 REPL：多轮持久会话；运行中输入=注入转向；/stop 或 Ctrl+C 中断
-                  harness serve [port]       # HTTP + SSE (默认 48080)
+                  harness serve [port] [webDir] [--dir <工作区>]   # HTTP + SSE (默认 48080)
+                        # 工作区＝新建会话的默认目录 + .harness 数据目录所在处；
+                        # 缺省 $HARNESS_WORK_DIR（别名 HARNESS_WORKSPACE），再缺省才回落 cwd。
+                        # bin/harness-j 总会显式传 --dir，别依赖启动时的 pwd。
                   harness bench              # 基准跑分（离线用确定性脚本，带 key 走真模型）
                   harness revert -s <sid>    # git 影子快照撤销最后一轮
                   harness sessions

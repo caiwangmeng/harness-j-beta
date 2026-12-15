@@ -46,7 +46,7 @@ public final class Assemble {
     public static App build(Options o) {
         if (o.config != null) ModelConfig.pointTo(o.config);
         EventBus bus = new EventBus();
-        Path workDir = o.dir != null ? o.dir : Path.of(System.getProperty("user.dir"));
+        Path workDir = o.dir != null ? o.dir : defaultWorkDir();
         Path dataDir = workDir.resolve(CliDefaults.DEF_DATA_DIR);
         try {
             Files.createDirectories(dataDir);
@@ -361,7 +361,7 @@ public final class Assemble {
         Map<String, String> m = new java.util.HashMap<>();
         List<Path> cands = new java.util.ArrayList<>();
         String c = System.getenv("HARNESS_CONF");
-        Path dir = Path.of(System.getProperty("user.dir"));
+        Path dir = defaultWorkDir();   // 不用 user.dir：pwd 漂移会让 conf 静默读不到
         if (c != null && !c.isBlank()) cands.add(Path.of(c));
         cands.add(dir.resolve("config/harness.conf"));
         if (dir.getParent() != null) cands.add(dir.getParent().resolve("config/harness.conf"));
@@ -447,6 +447,21 @@ public final class Assemble {
     private static String first(String... vs) {
         for (String v : vs) if (v != null) return v;
         return null;
+    }
+
+    /**
+     * 装配级工作区缺省值：{@code HARNESS_WORK_DIR}（别名 {@code HARNESS_WORKSPACE}）→ 否则 user.dir。
+     * <p>刻意不只用 user.dir：serve 常驻，而 user.dir 取决于「谁在哪个目录敲了这条命令」，
+     * 在家目录误启动一次就会让之后所有新建会话落在 ~（实测踩过）。启动器现在总会导出该变量。
+     */
+    public static Path defaultWorkDir() {
+        String v = System.getenv(CliDefaults.DEF_WORK_DIR_ENV);
+        if (v == null || v.isBlank()) v = System.getenv(CliDefaults.DEF_WORKSPACE_ENV);
+        if (v == null || v.isBlank()) return Path.of(System.getProperty("user.dir"));
+        if (v.equals("~") || v.startsWith("~/")) {
+            v = System.getProperty("user.home") + v.substring(1);
+        }
+        return Path.of(v).toAbsolutePath().normalize();
     }
 
     private static String deriveId(Path workDir) {

@@ -122,7 +122,11 @@ public final class ModelConfig {
         if (mc == null) {
             synchronized (ModelConfig.class) {
                 if (cached == null) {
-                    cached = load(files(Path.of(System.getProperty("user.dir")),
+                    // 首个搜索根用装配级工作区（HARNESS_WORK_DIR → 否则 user.dir），不能只信 user.dir：
+                    // pwd 漂到家目录时 config/harness.json 会静默读不到，表现为"密钥/模型突然失效"。
+                    // 注：这里取环境变量而不是 -d 参数——ModelConfig 可能在 Assemble 拿到 dir 之前就被
+                    // 访问，run -d <dir> 的配置搜索根仍按 env/cwd 走（与改动前一致，非回归）。
+                    cached = load(files(Assemble.defaultWorkDir(),
                                     Path.of(System.getProperty("user.home")), forced),
                             System.getenv(CliDefaults.DEF_CONFIG_CONTENT_ENV));
                 }
