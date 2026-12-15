@@ -65,6 +65,15 @@ public final class ToolDefaults {
     public static final int DEF_SEARCH_MAX_RECORD_BYTES = 64 * 1024;
     /** grep 命中行文本上限（字符）。 */
     public static final int DEF_SEARCH_GREP_LINE_MAX = 2_000;
+    /**
+     * 模型可自选的 limit 上限。开放 limit 而非分页：多取一些是无状态的，
+     * 跳过前 N 条才需要顺序契约（rg 并行遍历顺序不稳定）。[OC core/src/tool/grep.ts:65]
+     */
+    public static final int DEF_SEARCH_LIMIT_MAX = 200;
+    /** context 参数上限（命中行上下各保留的行数）。 */
+    public static final int DEF_SEARCH_GREP_CONTEXT_MAX = 10;
+    /** 开了 context 时的命中上限：输出行数放大 2N+1 倍，必须同步收紧。 */
+    public static final int DEF_SEARCH_GREP_CONTEXT_LIMIT = 30;
     /** Java 兜底路径最多扫多少个文件。 */
     public static final int DEF_SEARCH_SCAN_FILES_MAX = 200_000;
     /** Java 兜底路径跳过超大文件（字节）。 */

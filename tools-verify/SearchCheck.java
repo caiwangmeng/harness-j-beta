@@ -36,7 +36,7 @@ public class SearchCheck {
             Files.writeString(sub.resolve("Cls" + i + ".java"),
                     "package p" + (i % 7) + ";\npublic class Cls" + i + " {\n  // HAYSTACK_" + i + "\n}\n");
         }
-        Files.writeString(dir.resolve("notes.txt"), "random text\nHAYSTACK_MARK\n");
+        Files.writeString(dir.resolve("notes.txt"), "random text\nHAYSTACK_MARK\ntrailer line\n");
 
         // 1 glob 命中
         ToolOutput g = reg.execute(Ctx.background(), "s", "c1", dir, "glob", "{\"pattern\":\"*.java\"}", List.of(), ALLOW);
@@ -150,6 +150,216 @@ public class SearchCheck {
         ok(ToolPrompts.BASH_SCHEMA.contains((ToolDefaults.DEF_BASH_TIMEOUT_MS / 1000) + "s")
                         || ToolPrompts.BASH_SCHEMA.contains(String.valueOf(ToolDefaults.DEF_BASH_TIMEOUT_MS / 1000)),
                 "bash schema 的超时数字与 ToolDefaults 同源");
+
+        // ===== mode / context / smart-case =====
+        // 16 mode=files：只要文件名，不该出现行内容
+        ToolOutput mf = reg.execute(Ctx.background(), "s", "m1", dir, "grep",
+                "{\"pattern\":\"HAYSTACK_\",\"mode\":\"files\"}", List.of(), ALLOW);
+        ok(!mf.isError() && mf.output().contains("个文件命中") && !mf.output().contains("Line ")
+                        && !mf.output().contains("package p") && (int) mf.metadata().get("files") == 100,
+                "mode=files 只回文件名不收内容: " + first(mf.output()));
+
+        // 17 mode=count：降序 + 总数
+        ToolOutput mc = reg.execute(Ctx.background(), "s", "m2", dir, "grep",
+                "{\"pattern\":\"package\",\"include\":\"*.java\",\"mode\":\"count\"}", List.of(), ALLOW);
+        ok(mc.output().contains("处命中") && mc.output().contains(" = 1") && mc.metadata().get("files") != null,
+                "mode=count 给分布: " + first(mc.output()));
+
+        // 18 mode=no_match_files：反向审计
+        ToolOutput mn = reg.execute(Ctx.background(), "s", "m3", dir, "grep",
+                "{\"pattern\":\"HAYSTACK_MARK\",\"include\":\"Cls1.java\",\"mode\":\"no_match_files\"}",
+                List.of(), ALLOW);
+        ok(!mn.isError() && mn.output().contains("不含该模式") && mn.output().contains("Cls1.java")
+                        && (int) mn.metadata().get("files") == 1,
+                "mode=no_match_files 反向列文件: " + first(mn.output()));
+
+        // 19 context：命中行 + 邻接行，且带 -- 分组
+        ToolOutput mx = reg.execute(Ctx.background(), "s", "m4", dir, "grep",
+                "{\"pattern\":\"HAYSTACK_MARK\",\"context\":1}", List.of(), ALLOW);
+        ok(mx.output().contains("Line 2:") && mx.output().contains("L 1-") && mx.output().contains("L 3-")
+                        && mx.output().contains("(+/-1 行上下文)"),
+                "context 带邻接行: " + first(mx.output()));
+
+        // 20 context 联动收紧上限
+        ToolOutput mxc = reg.execute(Ctx.background(), "s", "m5", dir, "grep",
+                "{\"pattern\":\"package\",\"include\":\"*.java\",\"context\":2}", List.of(), ALLOW);
+        int ctxCap = dev.harnessj.common.ToolDefaults.DEF_SEARCH_GREP_CONTEXT_LIMIT;
+        ok((int) mxc.metadata().getOrDefault("matched", 0) == ctxCap && mxc.output().contains("结果已截断")
+                        && (int) mxc.metadata().get("matches") > ctxCap,
+                "context>0 时命中上限=" + ctxCap + "，上下文行不占额度 (命中 " + mxc.metadata().get("matched")
+                        + " / 输出 " + mxc.metadata().get("matches") + " 行)");
+
+        // 21 smart-case：全小写查询忽略大小写，模型不必写 [Hh]aystack
+        ToolOutput sc = reg.execute(Ctx.background(), "s", "s1", dir, "grep",
+                "{\"pattern\":\"haystack_mark\"}", List.of(), ALLOW);
+        ok(sc.output().contains("notes.txt"), "smart-case: 小写 pattern 命中大写正文");
+        ToolOutput sc2 = reg.execute(Ctx.background(), "s", "s2", dir, "grep",
+                "{\"pattern\":\"HAYSTACK_MARK_XX\"}", List.of(), ALLOW);
+        ok(sc2.output().contains("没有匹配结果"), "含大写时严格匹配（不误伤）");
+
+        // 22 context 越界钳制不报错
+        ToolOutput over = reg.execute(Ctx.background(), "s", "s3", dir, "grep",
+                "{\"pattern\":\"HAYSTACK_MARK\",\"context\":9999}", List.of(), ALLOW);
+        ok(!over.isError(), "context 超上限被钳制而非报错");
+
+        // ===== limit 开放（不做分页：多取无状态，跳过才需要顺序契约）=====
+        int max = ToolDefaults.DEF_SEARCH_LIMIT_MAX;
+        ToolOutput l200 = reg.execute(Ctx.background(), "s", "L1", dir, "grep",
+                "{\"pattern\":\"package\",\"include\":\"*.java\",\"limit\":" + max + "}", List.of(), ALLOW);
+        ok((int) l200.metadata().get("matches") == max && (int) l200.metadata().get("limit") == max,
+                "grep limit=" + max + " 生效 (返回 " + l200.metadata().get("matches") + ")");
+
+        ToolOutput l1 = reg.execute(Ctx.background(), "s", "L2", dir, "grep",
+                "{\"pattern\":\"package\",\"limit\":1}", List.of(), ALLOW);
+        ok((int) l1.metadata().get("matches") == 1 && l1.output().contains("结果已截断")
+                        && l1.output().contains("调大 limit"),
+                "limit=1 只回一条且截断文案给出 limit 出路");
+
+        ToolOutput over2 = reg.execute(Ctx.background(), "s", "L3", dir, "grep",
+                "{\"pattern\":\"package\",\"limit\":99999}", List.of(), ALLOW);
+        ok((int) over2.metadata().get("limit") == max, "limit 超上限被钳到 " + max);
+
+        ToolOutput zero = reg.execute(Ctx.background(), "s", "L4", dir, "grep",
+                "{\"pattern\":\"package\",\"limit\":0}", List.of(), ALLOW);
+        ok((int) zero.metadata().get("limit") == ToolDefaults.DEF_SEARCH_GREP_LIMIT,
+                "limit<=0 回落默认 " + ToolDefaults.DEF_SEARCH_GREP_LIMIT);
+
+        ToolOutput ctxBig = reg.execute(Ctx.background(), "s", "L5", dir, "grep",
+                "{\"pattern\":\"package\",\"context\":2,\"limit\":" + max + "}", List.of(), ALLOW);
+        ok((int) ctxBig.metadata().get("limit") == ToolDefaults.DEF_SEARCH_GREP_CONTEXT_LIMIT,
+                "context>0 时 limit 被压到 " + ToolDefaults.DEF_SEARCH_GREP_CONTEXT_LIMIT);
+
+        ToolOutput gl = reg.execute(Ctx.background(), "s", "L6", dir, "glob",
+                "{\"pattern\":\"**/*.java\",\"limit\":" + max + "}", List.of(), ALLOW);
+        ok((int) gl.metadata().get("count") == max && (int) gl.metadata().get("limit") == max,
+                "glob limit=" + max + " 生效 (count=" + gl.metadata().get("count") + ")");
+
+        ToolOutput glOver = reg.execute(Ctx.background(), "s", "L7", dir, "glob",
+                "{\"pattern\":\"**/*.java\",\"limit\":99999}", List.of(), ALLOW);
+        ok((int) glOver.metadata().get("limit") == max, "glob limit 超上限被钳到 " + max);
+
+        // ===== 复检修复项（每条都对应一个实测出来的真 bug）=====
+        // 24 锚定 glob 在两引擎必须一致（Java 兜底曾因匹配路径加了前缀目录而全废）
+        Files.createDirectories(dir.resolve("src/main/java"));
+        Files.writeString(dir.resolve("src/main/java/A.java"), "class A{}\n");
+        ToolOutput anch = reg.execute(Ctx.background(), "s", "A1", dir, "glob",
+                "{\"pattern\":\"src/**/*.java\"}", List.of(), ALLOW);
+        ok(!anch.isError() && anch.output().contains("src/main/java/A.java"),
+                "锚定 glob src/**/*.java 命中: " + first(anch.output()));
+
+        // 25 相对 workDir 不得崩（walk 的 relativize 混用相对/绝对会抛 'other' is different type of Path）
+        // 相对 workDir 必须相对进程 cwd 可解析，所以夹具建在 cwd 下
+        Path relBase = Files.createDirectories(Path.of(System.getProperty("user.dir"), "rv-rel-check"));
+        Files.createDirectories(relBase.resolve("sub"));
+        Files.writeString(relBase.resolve("sub/B.java"), "class B{}\n");
+        Path relWork = Path.of("rv-rel-check");
+        ToolRegistry relReg = new ToolRegistry(new Truncate(relBase.resolve(".harness")));
+        relReg.register(new GlobTool());
+        relReg.register(new GrepTool());
+        ToolOutput relOut = relReg.execute(Ctx.background(), "s", "A2", relWork, "glob",
+                "{\"pattern\":\"**/*.java\"}", List.of(), ALLOW);
+        ok(!relOut.isError() && relOut.output().contains("B.java") && relOut.output().startsWith("/"),
+                "相对 workDir 正常且输出绝对路径: " + first(relOut.output()));
+        try (var walk = Files.walk(relBase)) {   // Truncate 会在里面建 .harness，需递归清
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(pp -> {
+                try { Files.deleteIfExists(pp); } catch (Exception ignore) { }
+            });
+        }
+
+        // 26 取消必须立刻生效（稀有 pattern 无输出时 readLine 会阻塞，不能等满 watchdog）
+        Ctx cancelCtx = Ctx.background();
+        Thread stopper = new Thread(() -> {
+            try { Thread.sleep(250); } catch (InterruptedException ignore) { }
+            cancelCtx.cancel("stop");
+        });
+        stopper.start();
+        long tc = System.nanoTime();
+        ToolOutput cancelled = reg.execute(cancelCtx, "s", "A3", home, "glob",
+                "{\"pattern\":\"zz-no-such-file-xyz.java\"}", List.of(), ALLOW);
+        long msCancel = (System.nanoTime() - tc) / 1_000_000;
+        ok(msCancel < 3_000 && cancelled.output().contains("ERR_ABORTED"),
+                "取消 " + msCancel + "ms 内返回（修复前 15052ms）");
+
+        // 27 非法 mode 必须报错而非静默回落 content
+        ToolOutput badMode = reg.execute(Ctx.background(), "s", "A4", dir, "grep",
+                "{\"pattern\":\"class\",\"mode\":\"filez\"}", List.of(), ALLOW);
+        ok(badMode.isError() && badMode.output().contains("ERR_BAD_MODE")
+                        && badMode.output().contains("no_match_files"),
+                "非法 mode 报错并列出合法值");
+
+        // 28 no_match_files 的"空结果"含义是"全都命中"，不能说"没有匹配结果"
+        ToolOutput allMatch = reg.execute(Ctx.background(), "s", "A5", dir, "grep",
+                "{\"pattern\":\"class\",\"include\":\"A.java\",\"mode\":\"no_match_files\"}",
+                List.of(), ALLOW);
+        ok(allMatch.output().contains("全都含该模式"), "no_match_files 空结果文案正确: " + first(allMatch.output()));
+
+        // 29 密钥屏蔽：grep 开了 --hidden，但 .env 内容不得进模型上下文（read_file 对 *.env 是 ASK）
+        Files.writeString(dir.resolve(".env"), "API_KEY=sk-LEAK-XYZ\n");
+        Files.writeString(dir.resolve(".env.local"), "API_KEY=sk-LEAK-XYZ\n");
+        Files.writeString(dir.resolve(".env.example"), "API_KEY=sk-PLACEHOLDER\n");
+        ToolOutput sec = reg.execute(Ctx.background(), "s", "A6", dir, "grep",
+                "{\"pattern\":\"API_KEY\"}", List.of(), ALLOW);
+        ok(!sec.output().contains("sk-LEAK-XYZ") && !sec.output().contains(".env.local")
+                        && sec.output().contains(".env.example"),
+                "密钥文件被屏蔽、模板仍可搜: " + first(sec.output()));
+
+        // 29b 命中全被屏蔽时不能谎报"真没有"，否则模型会放弃找配置
+        Path secOnly = Files.createTempDirectory("seconly");
+        Files.writeString(secOnly.resolve(".env"), "ONLY_HERE=zzz\n");
+        ToolRegistry secReg = new ToolRegistry(new Truncate(secOnly.resolve(".harness")));
+        secReg.register(new GrepTool());
+        ToolOutput secEmpty = secReg.execute(Ctx.background(), "s", "A7", secOnly, "grep",
+                "{\"pattern\":\"ONLY_HERE\"}", List.of(), ALLOW);
+        ok(secEmpty.output().contains("屏蔽") && !secEmpty.output().contains("这是真没有")
+                        && (int) secEmpty.metadata().get("secretFiltered") == 1,
+                "命中全被屏蔽时如实说明: " + first(secEmpty.output()));
+
+        // 30 explore 子代理必须拿到 glob/grep（否则探路者只能退回 bash find，正好撞满超时）
+        try {
+            var bus = new dev.harnessj.event.EventBus();
+            var st = new dev.harnessj.store.InMemorySessionStore();
+            st.create("sub-probe", dir.toString(), "mock");
+            var mock = new dev.harnessj.llm.MockLlmClient();
+            var cfg = new dev.harnessj.engine.EngineConfig("mock",
+                    new dev.harnessj.schema.ModelLimit(10_000, 0, 2_500), dir, false, false, 0, 1000, false);
+            var eng = new dev.harnessj.engine.AgentEngine(mock, reg, st,
+                    new dev.harnessj.permission.DefaultPermissionEngine(dev.harnessj.permission.RuleSet.yolo(), null, null),
+                    new dev.harnessj.permission.ApprovalManager(bus), bus, cfg,
+                    dev.harnessj.snapshot.SnapshotHook.noop(),
+                    new dev.harnessj.context.SummaryCompactor.Llm(mock, st, cfg.limit(), "mock"));
+            var m = dev.harnessj.engine.AgentEngine.class.getDeclaredMethod("subRegistry");
+            m.setAccessible(true);
+            ToolRegistry sub = (ToolRegistry) m.invoke(eng);
+            ok(sub.contains("glob") && sub.contains("grep") && sub.contains("read_file") && sub.contains("bash"),
+                    "explore 子代理工具集含 glob/grep: " + sub.getAvailableTools().stream()
+                            .map(t -> t.name()).sorted().toList());
+        } catch (Throwable t) {
+            ok(false, "子代理工具集检查异常: " + t);
+        }
+
+        // 23 防漂移：description 提到的参数必须真在 schema 里，枚举值必须有解释
+        for (BaseTool t : List.of(new GlobTool(), new GrepTool(), new ReadTool(), new BashTool())) {
+            try {
+                var props = om.readTree(t.definition().inputSchemaJson()).path("properties");
+                java.util.List<String> declared = new java.util.ArrayList<>();
+                props.fieldNames().forEachRemaining(declared::add);
+                String desc = t.definition().description();
+                boolean allMentioned = true;
+                for (String k : declared) {
+                    if (k.equals("path") || k.equals("command") || k.equals("pattern")) continue;
+                    if (!desc.contains(k)) allMentioned = false;
+                }
+                ok(allMentioned, t.name() + " 的每个 schema 参数都在 description 里被解释: " + declared);
+                var en = props.path("mode").path("enum");
+                if (en.isArray()) {
+                    boolean explained = true;
+                    for (var v : en) if (!desc.contains(v.asText())) explained = false;
+                    ok(explained, "grep 的 mode 枚举每个值都在 description 里有说明");
+                }
+            } catch (Exception e) {
+                ok(false, "防漂移检查异常 " + t.name() + ": " + e.getMessage());
+            }
+        }
 
         System.out.println(fail == 0 ? "\nALL PASS" : "\n" + fail + " FAILED");
         if (fail != 0) System.exit(1);

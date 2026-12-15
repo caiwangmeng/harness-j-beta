@@ -44,15 +44,15 @@ public final class GlobTool implements BaseTool {
         String pattern = ctx.str("pattern", null);
         if (pattern == null || pattern.isBlank()) return ToolOutput.error(ToolPrompts.SEARCH_MISSING_PATTERN);
         Path raw = Paths.resolveIn(ctx.workDir(), ctx.str("path", null));
-        Path root = raw == null ? ctx.workDir() : raw;
+        Path root = (raw == null ? ctx.workDir() : raw).toAbsolutePath().normalize();
         if (!Files.isDirectory(root)) {
             return ToolOutput.error(Files.exists(root)
                     ? String.format(ToolPrompts.SEARCH_GLOB_PATH_NOT_DIR, root)
                     : String.format(ToolPrompts.SEARCH_BAD_PATH, root));
         }
 
-        Search.GlobResult r = Search.glob(ctx.ctx(), root, pattern,
-                ToolDefaults.DEF_SEARCH_GLOB_LIMIT, ToolDefaults.DEF_SEARCH_TIMEOUT_MS);
+        int limit = Search.resolveLimit(ctx.integer("limit", 0), ToolDefaults.DEF_SEARCH_GLOB_LIMIT, 0);
+        Search.GlobResult r = Search.glob(ctx.ctx(), root, pattern, limit, ToolDefaults.DEF_SEARCH_TIMEOUT_MS);
         if (r.error() != null) {
             return ToolOutput.error(r.cancelled() ? ToolPrompts.SEARCH_CANCELLED : r.error());
         }
@@ -69,14 +69,14 @@ public final class GlobTool implements BaseTool {
         StringBuilder sb = new StringBuilder();
         for (String rel : files) sb.append(root.resolve(rel)).append('\n');
         if (r.truncated())
-            sb.append(String.format(ToolPrompts.SEARCH_TRUNCATED_TMPL, ToolDefaults.DEF_SEARCH_GLOB_LIMIT));
+            sb.append(String.format(ToolPrompts.SEARCH_TRUNCATED_TMPL, limit, ToolDefaults.DEF_SEARCH_LIMIT_MAX));
         if (r.timedOut())
             sb.append(String.format(ToolPrompts.SEARCH_TIMEOUT_NOTE, ToolDefaults.DEF_SEARCH_TIMEOUT_MS / 1000));
         else if (r.partial()) sb.append(ToolPrompts.SEARCH_PARTIAL_NOTE);
 
         return ToolOutput.ok(root.getFileName() == null ? pattern : root.getFileName() + " :: " + pattern,
                         sb.toString())
-                .withMeta("count", files.size())
+                .withMeta("count", files.size()).withMeta("limit", limit)
                 .withMeta("truncated", r.truncated());
     }
 }

@@ -758,9 +758,13 @@ public final class AgentEngine implements AgentRunner {
     }
 
     private ToolRegistry subRegistry() {
-        // 子智能体只读沙箱：read + bash（task/todowrite 由权限继承默认 deny 挡在可见集外）。[JC F-09]
+        // 子智能体只读沙箱：read + glob/grep + bash（task/todowrite 由权限继承默认 deny 挡在可见集外）。
+        // glob/grep 必须在场：探路者的主业就是检索，缺了它只能退回 bash find，正好撞满 shell 超时。
+        // [JC F-09][详细设计 §5.5 explore = read/glob/grep/bash 只读子集]
         ToolRegistry r = new ToolRegistry(new dev.harnessj.tool.Truncate(config.workDir().resolve(EngineDefaults.DEF_DATA_DIR)));
         r.register(new dev.harnessj.tool.builtin.ReadTool());
+        r.register(new dev.harnessj.tool.builtin.GlobTool());
+        r.register(new dev.harnessj.tool.builtin.GrepTool());
         r.register(new dev.harnessj.tool.builtin.BashTool());
         r.register(new dev.harnessj.tool.builtin.WebFetchTool());   // 探路者最常需要抓文档
         return r;

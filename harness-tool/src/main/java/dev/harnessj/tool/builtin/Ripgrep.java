@@ -108,6 +108,16 @@ public final class Ripgrep {
      * @param args rg 参数（不含可执行文件名）
      */
     public static Run run(Ctx ctx, Path cwd, List<String> args, int limit, long timeoutMs) {
+        return run(ctx, cwd, args, limit, timeoutMs, null);
+    }
+
+    /**
+     * @param countable 只有满足它的行才计入 limit。rg --json 每个文件会吐 begin/match/end 三条，
+     *                  若按原始行计数，limit=200 实际只拿到 ~67 条命中。
+     *                  [OC ripgrep.ts:117-127 先 filter 掉非 match 行再 take(limit+1)]
+     */
+    public static Run run(Ctx ctx, Path cwd, List<String> args, int limit, long timeoutMs,
+                          java.util.function.Predicate<String> countable) {
         String exe = binary();
         List<String> lines = new ArrayList<>();
         if (exe == null) return new Run(lines, false, false, false, false, -1, "ripgrep not available");
@@ -150,6 +160,12 @@ public final class Ripgrep {
                 }
             });
 
+            // 取消必须立刻生效：稀有 pattern 可能一行都不吐，readLine 会一直阻塞，
+            // 只在循环里查 isCancelled 等于让停止按钮等满 watchdog（实测 15s）。
+            // toolCtx 是每次调用新建的子 Ctx，钩子随调用结束丢弃，不会累积。
+            final Process cancelTarget = p;
+            if (ctx != null) ctx.onCancel(() -> killTree(cancelTarget));
+
             // watchdog 只负责"长时间一行都不吐"的病态情况；正常路径靠下面 break+kill 提前收工。
             final Process killed = p;
             watchdog = WATCHDOG.schedule(() -> {
@@ -157,13 +173,15 @@ public final class Ripgrep {
                 killTree(killed);
             }, timeoutMs, TimeUnit.MILLISECONDS);
 
+            int counted = 0;
             try (BufferedReader br = new BufferedReader(
                     new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = br.readLine()) != null) {
                     if (line.isEmpty()) continue;
                     lines.add(line);
-                    if (lines.size() > limit) {   // 多取 1 行只为判定 truncated
+                    if (countable != null && !countable.test(line)) continue;   // begin/end/summary 不占额度
+                    if (++counted > limit) {   // 多取 1 条只为判定 truncated
                         truncated = true;
                         break;
                     }
@@ -173,11 +191,19 @@ public final class Ripgrep {
                     }
                 }
             } catch (IOException ignore) {
-                /* watchdog/提前销毁导致的中断，按已收集结果返回 */
+                /* watchdog/取消/提前销毁导致的中断，按已收集结果返回 */
             }
 
+            if (ctx != null && ctx.isCancelled()) {
+                killTree(p);
+                return new Run(lines, false, false, true, false, -1, "");
+            }
             if (truncated) {          // 够数了：不等退出码，直接杀（对齐 OC rg.ts:130-131）
-                lines.remove(lines.size() - 1);
+                // 丢掉最后一条"计数行"，但它后面可能还跟着 end 记录，一并清掉非计数尾巴
+                while (!lines.isEmpty() && countable != null && !countable.test(lines.get(lines.size() - 1))) {
+                    lines.remove(lines.size() - 1);
+                }
+                if (!lines.isEmpty()) lines.remove(lines.size() - 1);
                 killTree(p);
                 return new Run(lines, true, false, cancelled, false, -1, "");
             }

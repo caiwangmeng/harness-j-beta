@@ -65,39 +65,84 @@ public final class ToolPrompts {
     public static final String GLOB_DESCRIPTION =
             "按 glob 模式快速列文件名（内部走 ripgrep，自动跳过 .git/.gitignore/node_modules/target 等重目录）。"
                     + " 不确定文件在哪先用它，别用 bash 的 find/grep 扫全盘——大目录会一路撞满 shell 超时。"
-                    + " 最多返回 100 条，命中上限会提示你收窄模式。";
+                    + " 默认返回 100 条，limit 可调到 200；撞上限会提示你收窄模式或调大 limit。"
+                    + " 默认不含隐藏文件；要找 .github/.gitlab 这类目录，直接把 path 指到该目录。";
     public static final String GLOB_SCHEMA = """
             {"type":"object","properties":{
               "pattern":{"type":"string","description":"glob 模式，如 \\"**/*.java\\"、\\"src/**/*.ts\\"、\\"*.{yml,yaml}\\"。不含 / 时按文件名匹配任意层级"},
-              "path":{"type":"string","description":"搜索目录（相对工作区或绝对路径）。留空即用当前工作目录，不要填 \\"undefined\\" 或 \\"null\\""}},
-             "required":["pattern"]}""";
+              "path":{"type":"string","description":"搜索目录（相对工作区或绝对路径）。留空即用当前工作目录，不要填 \\"undefined\\" 或 \\"null\\""},
+              "limit":{"type":"integer","description":"最多返回几个文件，默认 %d，上限 %d。结果被截断时优先收窄 pattern/path，其次才调大 limit"}},
+             "required":["pattern"]}""".formatted(ToolDefaults.DEF_SEARCH_GLOB_LIMIT, ToolDefaults.DEF_SEARCH_LIMIT_MAX);
+    /**
+     * grep 的 description 要教"选哪个 mode"和"格式怎么读"：参数进了 schema 不等于会被用，
+     * 回执文案不提新参数时模型在截断那一轮永远学不会它。[OC shell/prompt.ts:100-107 同思路]
+     */
     public static final String GREP_DESCRIPTION =
-            "按正则搜文件内容，返回 文件:行号:行文本（内部走 ripgrep，同样自动跳过 .git/node_modules/target 等重目录）。"
-                    + " 用 include 按文件类型收窄，path 也可直接指向单个文件。"
-                    + " 要统计命中条数就用 bash 的 `rg -c`（不要用系统 grep -r 递归扫盘，那会撞满 shell 超时）。";
+            "按正则搜文件内容（内部走 ripgrep，同样自动跳过 .git/node_modules/target 等重目录）。"
+            + " mode 四选一，选错就是白跑一轮：content=带行号的命中内容(默认，配 context 可同时拿邻接上下文，"
+            + "省掉随后的 read_file)；files=只要文件名列表(判断某改动波及哪些文件)；count=每文件命中几次降序"
+            + "(排热点、确认有没有漏改)；no_match_files=反向找不含该模式的文件(审计『哪些类没打日志』)。"
+            + " content 输出格式同 rg：先一行『文件:』，其后『  Line 90: 命中行』、『  L 89- 邻接上下文』，"
+            + "两组命中不连续时用『  --』分隔。"
+            + " path 可给目录也可直接指单个文件；include 按文件类型收窄（如 \"*.java\"、\"*.{ts,tsx}\"），"
+            + " 用它比在 pattern 里挑后缀干净。"
+            + " 大小写：pattern 全小写时忽略大小写，含大写则严格匹配，所以别写 [Tt]runcate 这种正则。"
+            + " limit 控制返回条数（content=命中条数，files/count/no_match_files=文件数），默认 100、上限 200；"
+            + " 开了 context 时上限自动收紧到 30。"
+            + " 会搜隐藏文件，但 .env 等密钥文件的内容一律屏蔽（要看用 read_file 走审批）。"
+            + " 别用 bash 的 grep -r / rg 递归扫盘，那会撞满 shell 超时。";
     public static final String GREP_SCHEMA = """
             {"type":"object","properties":{
-              "pattern":{"type":"string","description":"正则（ripgrep 语法），如 \\"log\\\\.info\\" 或 \\"class\\\\s+\\\\w+\\""},
+              "pattern":{"type":"string","description":"正则（ripgrep 语法），字面量里的点号等需自行转义，如 \\"log\\\\.info\\"、\\"class\\\\s+\\\\w+\\""},
               "path":{"type":"string","description":"搜索目录或单个文件（相对工作区或绝对路径），默认当前工作目录"},
-              "include":{"type":"string","description":"文件过滤 glob，如 \\"*.java\\" 或 \\"*.{ts,tsx}\\""}},
-             "required":["pattern"]}""";
+              "include":{"type":"string","description":"文件过滤 glob，如 \\"*.java\\" 或 \\"*.{ts,tsx}\\""},
+              "mode":{"type":"string","enum":["content","files","count","no_match_files"],"description":"content=带行号的命中内容(默认)；files=只列文件名；count=每文件命中数降序；no_match_files=列出不含该模式的文件"},
+              "context":{"type":"integer","description":"仅 mode=content 生效：命中行上下各保留几行上下文，默认 0，上限 %d。给 2-3 可直接据此 edit_file，但命中上限会收紧到 %d 条"},
+              "limit":{"type":"integer","description":"返回条数上限：content 按命中条数、files/count/no_match_files 按文件数。默认 %d，上限 %d；context>0 时无论给多少都收紧到 %d"}},
+             "required":["pattern"]}""".formatted(ToolDefaults.DEF_SEARCH_GREP_CONTEXT_MAX,
+            ToolDefaults.DEF_SEARCH_GREP_CONTEXT_LIMIT, ToolDefaults.DEF_SEARCH_GREP_LIMIT,
+            ToolDefaults.DEF_SEARCH_LIMIT_MAX, ToolDefaults.DEF_SEARCH_GREP_CONTEXT_LIMIT);
     public static final String SEARCH_MISSING_PATTERN = "缺少 pattern 参数";
-    public static final String SEARCH_NO_MATCH = "没有匹配结果";
+    /** 非法 mode：%s = 模型给的值。 */
+    public static final String SEARCH_BAD_MODE =
+            "mode 取值非法: '%s' (ERR_BAD_MODE)。合法值: content(命中内容) / files(文件名) / count(每文件命中数) / no_match_files(不含该模式的文件)。";
+    /** no_match_files 形态下"空结果"的真实含义。 */
+    public static final String SEARCH_ALL_MATCH = "扫到的文件全都含该模式，没有可列的反例";
+    /** 命中被密钥屏蔽策略吃掉时的说明。 */
+    public static final String SEARCH_SECRET_FILTERED =
+            "命中落在 .env 等密钥文件里，已按安全策略屏蔽（grep 不返回密钥内容）。确需查看请用 read_file，它会走审批。";
+    public static final String SEARCH_NO_MATCH =
+            "没有匹配结果（pattern 全小写时已忽略大小写，所以这是真没有，别再换大小写重试）";
     public static final String SEARCH_BAD_PATH = "路径不存在: %s";
     public static final String SEARCH_GLOB_PATH_NOT_DIR = "glob 的 path 必须是目录，不能是文件: %s";
     public static final String SEARCH_TRUNCATED_TMPL =
-            "\n\n(结果已截断：只返回前 %d 条。请收窄 pattern/path/include，范围更大的探索请改用 task 子智能体。)";
+            "\n\n(结果已截断：只返回前 %d 条。可以：收窄 pattern/path/include；"
+                    + "改 mode=count 看总量分布、mode=files 只要文件名；调大 limit（上限 %d）；"
+                    + "范围更大的探索用 task 子智能体。)";
+    /** 带上下文时的截断说明：%d = 已收紧后的命中上限。 */
+    public static final String SEARCH_TRUNCATED_CTX_TMPL =
+            "\n\n(结果已截断：带 context 时命中上限收紧到 %d 条以免吃光输出预算。"
+                    + "想要更多：把 context 调小或设 0（此时 limit 可到 %d）、改 mode=files/count，或收窄 pattern/path。)";
     public static final String SEARCH_TIMEOUT_NOTE =
             "\n\n(目录过大，%ds 内没扫完，以上是已扫到的部分。请缩小 path 范围，别整盘扫。)";
     public static final String SEARCH_PARTIAL_NOTE = "\n\n(部分文件不可读已跳过，结果可能不完整。)";
     public static final String SEARCH_CANCELLED = "搜索被取消 (ERR_ABORTED)";
-    public static final String GREP_FOUND_PREFIX = "Found ";
-    public static final String GREP_MATCHES_WORD = " matches";
+    public static final String GREP_FOUND_PREFIX = "共 ";
+    public static final String GREP_MATCHES_WORD = " 处命中";
     public static final String GREP_LINE_PREFIX = "  Line ";
+    /** 上下文行前缀（与命中行的 "  Line N:" 区分开）。 */
+    public static final String GREP_CONTEXT_MARK = "  L ";
+    /** 上下文行的连接符：`  L 89- text` 表示 89 行是邻接上下文。 */
+    public static final String GREP_CONTEXT_DASH = "- ";
+    /** 不连续的上下文分组分隔（同 rg）。 */
+    public static final String GREP_GROUP_GAP = "\n  --";
     public static final String GREP_FILE_SUFFIX = ":";
 
     // ==================== read_file ====================
-    public static final String READ_DESCRIPTION = "读取文本文件（带行号 N: 前缀）。截断时用 offset 续读。勿凭空猜路径。";
+    public static final String READ_DESCRIPTION =
+            "读取文本文件或列目录（带行号 N: 前缀）。path 传目录时只列一层，目录用 / 结尾标记；"
+                    + "offset 是起始行(1-indexed)，limit 是读取行数(默认 2000)。"
+                    + " 输出被截断时用 offset 续读，勿整文件重读。勿凭空猜路径——先用 glob 找。";
     public static final String READ_SCHEMA = """
             {"type":"object","properties":{
               "path":{"type":"string","description":"相对工作区或绝对路径"},
@@ -244,7 +289,7 @@ public final class ToolPrompts {
     public static final String TRUNCATE_HEAD_MARK = "\n...%d 行已截断...";
     /** 落盘指引。 */
     public static final String TRUNCATE_SAVED_TO = "\nFull output saved to: %s"
-            + "\n用 Grep 搜索该文件 / Read offset 续读，勿整体读入以免膨胀上下文。";
+            + "\n用 grep 工具传 path=该文件 搜关键片段（别整读），或 read_file 带 offset 续读。";
 
     private ToolPrompts() {
     }
