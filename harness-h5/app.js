@@ -13,6 +13,7 @@ const state = {
   curThinking: null,
   raf: 0,
   stats: { turns: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, prompt: 0, hit: -1 },
+  ctx: null,           // 上下文窗口快照（后台 ContextMeter 出数，见 /api/stats 的 ctx 与 ContextWindow 事件）
   statsAt: 0,
   model: '',
   thinking: false,
@@ -32,6 +33,68 @@ const ZERO = { turns: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, promp
 const HIT_BAD = 70;                 // 命中率低于该值标红
 const fmtTok = (n) => (n || 0).toLocaleString('en-US');
 const promptOf = (s) => s.prompt != null ? s.prompt : ((s.input || 0) + (s.cacheRead || 0) + (s.cacheWrite || 0));
+
+/* ---------------- 上下文窗口仪表 ----------------
+ * 口径全在后台（harness-context/ContextMeter）：used = 最近一次实测 prompt 三桶（锚点）+ 锚点后新增文本
+ * 按动态密度换算的增量；guarded 才是判定值（增量含 1.15 余量），水位线 watermark 也由后台给。
+ * 页面只做两件"简单计算"：used/limit 的百分比、按阈值上色——不复制任何判定逻辑。
+ * 两个来源同一套字段：SSE 的 ContextWindow 事件（实时）与 /api/stats 的 ctx（刷新后读回 event 表）。 */
+const CTX_WARN = 70;                  // 占窗口 ≥70% 转黄
+const CTX_BAD = 90;                   // ≥90% 转红
+const ctxCls = (p) => (p >= CTX_BAD ? 'bad' : p >= CTX_WARN ? 'warn' : '');
+const fmtK = (n) => {
+  const v = Math.max(0, Math.round(n || 0));
+  if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(v);
+};
+/* 百分比：-1 = 未知（模型没声明窗口 / 还没有快照）。未知绝不当 0% 显示。 */
+const ctxPct = (c) => (c && c.known !== false && c.limit > 0) ? c.used * 100 / c.limit : -1;
+const ctxChip = (c) => {
+  const p = ctxPct(c);
+  if (!c || p < 0) return '';
+  return ` · 上下文 <span class="cx ${ctxCls(p)}">${c.estimated ? '~' : ''}${Math.round(p)}%</span>`;
+};
+function ctxTip(c) {
+  const rows = [`上下文占用 ${fmtTok(c.used)} / ${fmtTok(c.limit)} tokens`];
+  rows.push(`实测锚点 ${fmtTok(c.anchorTokens)} + 密度换算增量 ${fmtTok(c.delta)}`
+    + `（新增 ${fmtTok(c.deltaChars)} 字符 × ${(c.ratio || 0).toFixed(4)} tk/char）`);
+  if (c.watermark > 0) {
+    rows.push(`压缩水位线 ${fmtTok(c.watermark)}（判定值 ${fmtTok(c.guarded)}，`
+      + (c.guarded >= c.watermark ? '已触线，下一轮会压缩' : `余量 ${fmtTok(c.watermark - c.guarded)}`) + '）');
+  }
+  rows.push(`参与上下文 ${c.messages} 条 · 相位 ${c.phase === 'measured' ? '本轮实测回传' : '发请求前预测'}`);
+  if (c.estimated) rows.push('整段按密度估算：还没有 provider 回传的 usage 基线');
+  return rows.join('\n');
+}
+function renderCtx() {
+  const box = $('#ctx');
+  if (!box) return;
+  const c = state.ctx;
+  const bar = (w) => `<span class="ctx-bar"><i class="ctx-fill" style="width:${w}%"></i></span>`;
+  if (!c) {
+    box.className = 'ctx na';
+    box.title = '本会话还没有上下文快照：跑一轮后显示真实占用';
+    box.innerHTML = `<span class="ctx-lb">上下文</span><span class="ctx-pct">—</span>${bar(0)}`;
+    return;
+  }
+  const p = ctxPct(c);
+  if (p < 0) {
+    // 未声明窗口：给绝对值，不猜百分比
+    box.className = 'ctx na';
+    box.title = ctxTip(c) + '\n模型未声明上下文窗口，只显示绝对 token 数';
+    box.innerHTML = `<span class="ctx-lb">上下文</span><span class="ctx-pct">${fmtK(c.used)}</span>${bar(0)}`;
+    return;
+  }
+  box.className = 'ctx' + (ctxCls(p) ? ' ' + ctxCls(p) : '');
+  box.title = ctxTip(c);
+  // 进度条夹到 100%，文字用真值——超线也得看得见（夹成 100% 会把"已超"和"刚好"混为一谈）
+  box.innerHTML = `<span class="ctx-lb">上下文</span>`
+    + `<span class="ctx-pct">${c.estimated ? '~' : ''}${Math.round(p)}%</span>`
+    + `${bar(Math.min(100, p))}`
+    + `<span class="ctx-tok">${fmtK(c.used)}/${fmtK(c.limit)}${c.estimated ? ' <span class="ctx-est">估</span>' : ''}</span>`;
+}
+
 async function loadStats(force) {
   if (!state.session) { $('#stats').textContent = ''; return state.stats; }
   if (!force && performance.now() - state.statsAt < 2000) return state.stats;
@@ -41,6 +104,8 @@ async function loadStats(force) {
     if (st && st.session === state.session) {
       state.stats = Object.assign({}, ZERO, st);
       if (st.model) state.model = st.model;
+      state.ctx = st.ctx || null;
+      renderCtx();
       if (typeof st.workdir === 'string') renderWorkdir(st.workdir);
       renderStats();
     }
@@ -549,9 +614,19 @@ function ensureBubbleHost() {
 }
 
 /* approval / question 卡片 */
+/*
+ * 审批必须「可查、可重放」：SSE 按 session 过滤且服务端每 5 分钟主动断流，
+ * 页面切到别的会话就收不到本会话的 PermissionAsked。过去错过只能干等超时
+ * （实测 120s 一到就 blocked，一次扔掉 33 轮 / 53 轮工作）。
+ * 现在：卡片自带倒计时，并由 /api/pending 在 boot / SSE 重连 / 切回会话时重建。
+ */
+const approvals = new Map();   // requestId -> {node, deadlineAt, timer}
+const drafts = new Map();      // sessionId -> 未发送的输入内容（各会话独立，互不覆盖）
 function approvalCard(d) {
+  const id = d.requestId;
+  if (approvals.has(id)) return;   // 事件推送与 /api/pending 拉取会重复到达
   const m = msgNode('card', '需要人工审批');
-  m.innerHTML = `<div class="t">🔒 ${esc(d.tool)}</div>
+  m.innerHTML = `<div class="t">🔒 ${esc(d.tool)} <span class="cd"></span></div>
     <div class="res">${esc((d.resource || '').slice(0, 300))}</div>
     <div class="reason">${esc(d.reason || '')}</div>
     <div class="btns">
@@ -559,14 +634,83 @@ function approvalCard(d) {
       <button class="btn" data-a="always">始终允许</button>
       <button class="btn d" data-a="reject">拒绝</button>
     </div>`;
+  const rec = { node: m, deadlineAt: d.deadlineAt || 0, timer: 0 };
+  approvals.set(id, rec);
   m.querySelectorAll('.btn').forEach(btn => {
     btn.onclick = () => {
-      api('/api/approve', { id: d.requestId, decision: btn.dataset.a, tool: d.tool });
-      m.querySelector('.btns').innerHTML = `<span class="done">已${btn.dataset.a === 'reject' ? '拒绝' : '批准'} ✓</span>`;
+      // 带 session：服务端据此校验归属，杜绝跨会话越权批准。
+      api('/api/approve', { id: id, decision: btn.dataset.a, tool: d.tool, session: state.session })
+        .then(r => {
+          if (r && r.resolved === false) { addNote('审批未生效：' + (r.error || '未知'), true); return; }
+          settleApproval(id, btn.dataset.a === 'reject' ? '已拒绝' : '已批准 ✓');
+        });
     };
   });
-  state.pendingApproval = d.requestId;
+  tickApproval(id);
+  rec.timer = setInterval(() => tickApproval(id), 1000);
+  state.pendingApproval = id;
+  notify('会话 ' + shortSid(state.session) + ' 等你审批：' + d.tool, (d.resource || '').slice(0, 120));
   autoScroll();
+}
+function tickApproval(id) {
+  const rec = approvals.get(id);
+  if (!rec) return;
+  const cd = rec.node.querySelector('.cd');
+  if (!cd) return;
+  if (!rec.deadlineAt) { cd.textContent = ''; return; }
+  const left = rec.deadlineAt - Date.now();
+  if (left <= 0) {
+    settleApproval(id, '⏱ 已过期（超时视为拒绝）');
+    notify('审批已过期，该命令被拒绝', '回到该会话让 Agent 重新发起');
+    return;
+  }
+  const s = Math.ceil(left / 1000);
+  cd.textContent = '· 剩 ' + (s >= 60 ? Math.floor(s / 60) + '分' + (s % 60) + '秒' : s + '秒');
+  cd.classList.toggle('urgent', s <= 60);
+}
+function settleApproval(id, label) {
+  const rec = approvals.get(id);
+  if (!rec) return;
+  clearInterval(rec.timer);
+  approvals.delete(id);
+  const b = rec.node.querySelector('.btns');
+  if (b) b.innerHTML = `<span class="done">${esc(label)}</span>`;
+  if (state.pendingApproval === id) state.pendingApproval = null;
+}
+function remindApproval(d) {
+  const rec = approvals.get(d.requestId);
+  if (rec) { const cd = rec.node.querySelector('.cd'); if (cd) cd.classList.add('urgent'); }
+  notify('审批即将超时：' + (d.tool || ''), '还剩 ' + Math.max(1, Math.round((d.remainingMs || 0) / 1000)) + ' 秒');
+}
+/**
+ * 拉取本会话挂起的审批并重建卡片。boot / SSE onopen（含自动重连）/ 切回会话三处调用。
+ */
+async function loadPending() {
+  if (!state.session) return;
+  let r = null;
+  try { r = await api('/api/pending?session=' + encodeURIComponent(state.session)); } catch (e) { return; }
+  if (!r || !Array.isArray(r.pending)) return;
+  // 历史重建后旧节点已游离：按钮点了也改不到画面，timer 还在空跑。先注销再按服务端态重建。
+  for (const [id, rec] of approvals) {
+    if (!rec.node.isConnected) { clearInterval(rec.timer); approvals.delete(id); }
+  }
+  const skew = r.serverNow ? r.serverNow - Date.now() : 0;
+  for (const p of r.pending) {
+    if (approvals.has(p.id)) continue;
+    approvalCard({
+      requestId: p.id, tool: p.tool, resource: p.resource, reason: p.reason,
+      // 按服务端时钟折算剩余量，避免客户端时钟偏差把倒计时算成负数直接作废
+      deadlineAt: p.deadlineAt ? (p.deadlineAt - skew) : 0
+    });
+  }
+}
+function shortSid(s) { return (s || '').replace(/^.*[-_]/, '').slice(0, 8) || s || ''; }
+function notify(title, body) {
+  try {
+    if (!('Notification' in window) || Notification.permission === 'denied') return;
+    if (Notification.permission !== 'granted') Notification.requestPermission();
+    new Notification(title, { body: body || '' });
+  } catch (e) {}
 }
 function questionCard(d) {
   let qs = [];
@@ -590,7 +734,8 @@ function questionCard(d) {
     });
     const inp = grp.querySelector('[data-custom]');
     if (inp) inp.onkeydown = (e) => {
-      if (e.key === 'Enter' && inp.value.trim()) {
+      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;  // 同主输入框：IME 上屏不算提交
+      if (inp.value.trim()) {
         api('/api/answer', { id: d.requestId, answers: [inp.value.trim()] });
         grp.innerHTML = `<span class="done">已回答 ✓</span>`;
       }
@@ -603,7 +748,7 @@ function questionCard(d) {
 function connect() {
   if (state.es) state.es.close();
   state.es = new EventSource('/api/event?session=' + encodeURIComponent(state.session || ''));
-  state.es.onopen = () => $('#conn').className = 'conn on';
+  state.es.onopen = () => { $('#conn').className = 'conn on'; loadPending(); };  // 重连即补拉：断开窗口内错过的事件服务端不会重送
   state.es.onerror = () => $('#conn').className = 'conn off';
   state.es.onmessage = (ev) => {
     let e;
@@ -616,6 +761,11 @@ function connect() {
         state.running = true;
         setRunning(true);
         loadStats(false);
+        break;
+      case 'ContextWindow':
+        // 后台每步两帧（pre_request 预测 / measured 实测），实时刷新顶部仪表
+        state.ctx = d;
+        renderCtx();
         break;
       case 'ThinkingDelta':
         ensureThinking(d.phase).appendChild(document.createTextNode(d.text || ''));
@@ -639,6 +789,13 @@ function connect() {
         break;
       case 'PermissionAsked':
         approvalCard(d);
+        break;
+      case 'PermissionResolved':
+        // 已在别处处理/已超时/被级联取消 → 卡片落终态，绝不留"待选择"僵尸按钮
+        settleApproval(d.requestId, d.allowed ? '已处理 ✓' : ('已失效（' + (d.mode || '') + '）'));
+        break;
+      case 'PermissionReminder':
+        remindApproval(d);
         break;
       case 'QuestionAsked':
         questionCard(d);
@@ -665,7 +822,7 @@ function connect() {
         loadStats(true).then(async (s) => {
           const chip = el('wrap');
           chip.appendChild(el('done', `■ ${s.turns} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}`
-            + (s.hit < 0 ? '' : ` · 命中 ${s.hit}%`)));
+            + (s.hit < 0 ? '' : ` · 命中 ${s.hit}%`) + ctxChip(state.ctx)));
           streamEl.appendChild(chip);
           await loadHistory();          // 用落库真值重建：每轮 usage、edit diff、待办清单
           streamEl.appendChild(chip);
@@ -822,7 +979,7 @@ async function loadSessions() {
     const shown = s.title === 'new session' ? s.id : s.title;
     const d = el('sess' + (s.id === state.session ? ' active' : ''));
     d.innerHTML = `<div class="ttl">${esc(shown)}</div>
-      <div class="stat">${s.turns || 0} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}${s.hit < 0 ? '' : ` · 命中 ${s.hit}%`}</div>
+      <div class="stat">${s.turns || 0} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}${s.hit < 0 ? '' : ` · 命中 ${s.hit}%`}${ctxChip(s.ctx)}</div>
       <button class="ren" title="重命名会话（可反复修改）">✎</button>
       <button class="del" title="删除会话（不可恢复）">✕</button>`;
     d.onclick = () => selectSession(s.id);
@@ -848,13 +1005,22 @@ async function delSession(id) {
     streamEl.innerHTML = '';
     $('#crumb').textContent = '选择或新建会话';
     $('#stats').textContent = '';
+    state.ctx = null;
+    renderCtx();
   }
   await loadSessions();   // 刷新列表；无选中时自动打开第一条
 }
 async function selectSession(id) {
+  const inp = $('#input');   // 集中取一次：原先用了裸标识符 inp，strict 模式下 ReferenceError 会让切会话直接失败
+  // 输入框按会话隔离：先存下当前会话未发送的内容，再载入目标会话自己的草稿
+  if (state.session) drafts.set(state.session, inp.value);
   state.session = id;
+  inp.value = drafts.get(id) || '';
+  growInput();
   state.stats = Object.assign({}, ZERO);
   state.statsAt = 0;
+  state.ctx = null;         // 快照随会话走：先清空，loadStats(true) 立刻读回该会话的真值
+  renderCtx();
   state.pinned = true;
   state.running = false;
   setRunning(false);
@@ -865,6 +1031,9 @@ async function selectSession(id) {
   loadStats(true);
   loadWorkdir();
   await loadHistory();
+  // 必须在 loadHistory 之后：它会 streamEl.innerHTML='' 整体重建，
+  // 先建卡片会被连带清掉（实测「服务端有 pending、页面却不弹」就是这个竞态）。
+  loadPending();
   try {
     const st = await api('/api/status?session=' + encodeURIComponent(id));
     if (st && typeof st.thinking === 'boolean') { state.thinking = st.thinking; renderThink(); }
@@ -1007,15 +1176,54 @@ function appendToInput(text) {
   const inp = $('#input');
   const cur = inp.value;
   inp.value = (cur && !/\s$/.test(cur) ? cur + ' ' : cur) + text;
-  inp.dispatchEvent(new Event('input'));   // 复用自动增高逻辑
+  growInput();
   inp.focus();
+}
+
+/* ---------------- 多行输入辅助 ----------------
+ * textarea 高度完全由 JS 接管（style.css 里不再写 max-height，避免两套上限打架），
+ * 因此"增高"与"还有几行没露出"的提示必须同一来源，否则撑到上限后末尾被静默裁掉。 */
+const INPUT_LINE = 21;                    // 单行行高（14px × 1.5，与 #input font 对齐），仅用于换算"藏了几行"
+const INPUT_MAX = 220;                    // 高度上限（约 10 行），超出转为框内滚动；下限交给 CSS min-height
+function inputMore() {
+  let d = document.getElementById('input-more');
+  if (!d) {
+    d = document.createElement('span');
+    d.id = 'input-more';
+    d.className = 'input-more';
+    const wrap = document.querySelector('#composer .inputwrap');
+    const mic = document.getElementById('mic');
+    wrap.insertBefore(d, mic || null);   // 紧跟输入框，而不是排到发送按钮后面
+  }
+  return d;
+}
+function growInput() {
+  const inp = $('#input');
+  if (!inp) return;
+  inp.style.height = 'auto';
+  const need = inp.scrollHeight;
+  const h = Math.min(need, INPUT_MAX);
+  inp.style.height = h + 'px';
+  const hidden = need - h;
+  const d = document.getElementById('input-more');
+  if (hidden > 2) {
+    const el = inputMore();
+    const lines = Math.max(1, Math.round(hidden / INPUT_LINE));
+    el.textContent = `+${lines} 行`;
+    el.title = `已撑到高度上限，末尾还有约 ${lines} 行未显示——框内滚动可看，发送内容不受影响`;
+    el.classList.remove('hidden');
+  } else {
+    if (d) d.classList.add('hidden');
+  }
 }
 
 /* ---------------- 发送 ---------------- */
 async function send() {
-  const text = $('#input').value.trim();
+  const inp = $('#input');
+  const text = inp.value.trim();
   if (!text || !state.session) return;
-  $('#input').value = '';
+  inp.value = '';
+  growInput();             // 清值不会触发 input 事件，主动收回自动增高留下的高度与溢出角标
   $('#empty') && $('#empty').remove();
   addUser(text);
   stick();
@@ -1040,15 +1248,13 @@ $('#wdset').onclick = () => setWorkdir();
 $('#mic').onclick = () => micToggle();
 $('#bottom').onclick = () => { stick(); streamEl.focus?.(); };
 $('#input').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) {
-    e.preventDefault();
-    send();
-  }
+  if (e.key !== 'Enter' || e.shiftKey) return;
+  // 中文/日文等 IME 组合态下，Enter 是"上屏候选词"而非"发送"：此时不拦，否则半截输入被发出
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  send();
 });
-$('#input').addEventListener('input', function () {
-  this.style.height = 'auto';
-  this.style.height = Math.min(this.scrollHeight, 160) + 'px';
-});
+$('#input').addEventListener('input', () => growInput());
 $('#send').onclick = send;
 $('#stop').onclick = async () => {
   await api('/api/stop', { session: state.session });
@@ -1071,6 +1277,7 @@ document.addEventListener('click', (e) => {
   }
   if (e.target.closest('.empty code')) {
     $('#input').value = e.target.closest('code').textContent;
+    growInput();           // 程序性赋值不触发 input 事件，需手动同步高度
     $('#input').focus();
   }
 });
@@ -1079,6 +1286,7 @@ document.addEventListener('click', (e) => {
 (async function boot() {
   try { state.thinking = localStorage.getItem(THINK_KEY) === '1'; } catch (e) {}
   renderThink();
+  renderCtx();            // 先占位（"—"），loadStats/loadSessions 再填真值
   asrStatus().then(paintMic);
   connect();
   await loadSessions();

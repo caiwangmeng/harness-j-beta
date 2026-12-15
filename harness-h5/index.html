@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>harness-j · Agent Console</title>
-<link rel="stylesheet" href="style.css?v=14">
+<link rel="stylesheet" href="style.css?v=20">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⌁</text></svg>">
 </head>
 <body>
@@ -27,7 +27,10 @@
         <span class="wd-path" id="wdpath">—</span>
         <button id="wdset" class="wd-btn" title="指定工作目录（可反复修改，对后续运行生效）">改</button>
       </div>
-      <div class="stats" id="stats"></div>
+      <div class="top-right">
+        <div class="ctx na" id="ctx" title="上下文窗口占用（数值出自后台 ContextMeter，页面只换算与上色）"></div>
+        <div class="stats" id="stats"></div>
+      </div>
     </header>
 
     <div id="stream" class="stream">
@@ -53,6 +56,6 @@
     </footer>
   </main>
 </div>
-<script src="app.js?v=14"></script>
+<script src="app.js?v=20"></script>
 </body>
 </html>
