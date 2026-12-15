@@ -250,7 +250,13 @@ public final class ModelConfig {
         String npm = text(p.path("npm"));
         JsonNode models = p.path("models").path(mid);
         JsonNode lim = models.path("limit");
-        ModelLimit ml = new ModelLimit(lim.path("context").asInt(0), 0, lim.path("output").asInt(0));
+        int ctx = lim.path("context").asInt(0);
+        int in = lim.path("input").asInt(0);
+        int out = lim.path("output").asInt(0);
+        // limit 合法性校验（CTX-04）：声明失真时 WARN，生效值仍按 min/原值，不静默。
+        if (ctx > 0 && in > ctx) log.warn("model {}/{} limit.input={} > context={}，生效按 min(input,context) 取小", pid, mid, in, ctx);
+        if (ctx > 0 && out >= ctx) log.warn("model {}/{} limit.output={} >= context={}，窗口声明可能失真（建议复核）", pid, mid, out, ctx);
+        ModelLimit ml = new ModelLimit(ctx, in, out);
         String title = text(models.path("name"));
         if (title == null) title = text(models.path("modelId"));
         JsonNode model = p.path("models").path(mid);

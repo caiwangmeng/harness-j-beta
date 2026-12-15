@@ -98,7 +98,7 @@ public final class Events {
     /**
      * 压缩开始（三触发点归一后统一发这一个事件）。[详细设计 §7.3 compaction.*]
      *
-     * @param reason pre_check=轮前预检 / stream_finish=流内 usage 触线 / manual=/compact 手动 / auto_off=配置关闭被跳过
+     * @param reason pre_check=轮前预检 / stream_finish=流内 usage 触线 / provider_413=provider 报溢出转压缩 / manual=/compact 手动 / auto_off=配置关闭被跳过
      */
     public record CompactionStarted(String sessionId, String reason, boolean auto, boolean overflow,
                                     int turn, long promptTokens, long watermark, double ratio,

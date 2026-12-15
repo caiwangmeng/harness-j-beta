@@ -24,7 +24,7 @@ public final class ContextDefaults {
     public static final int DEF_REASONING_FOLD_THRESHOLD = 120;
 
     // ---- SummaryCompactor / prune ----
-    /** 触发压缩的水位线（占 context 比例）。0=不启用比例口径，纯按 reserved 溢出判定。默认 0.6=用到 60% 即压。 */
+    /** 触发压缩的水位线（占 usable 比例，usable 见 ContextBudget）。0=不启用比例口径，纯按 reserved 溢出判定。默认 0.6=用到 60% 即压。 */
     public static final double DEF_COMPACTION_THRESHOLD = 0.6;
     /** 尾部保护轮数下限（floor）：保护区至少覆盖最近 N 个 user 轮。≥1 可消灭「单条巨型消息→尾部清零」。0=纯 token 预算。 */
     public static final int DEF_COMPACTION_PROTECT_LAST_TURNS = 2;
@@ -68,6 +68,8 @@ public final class ContextDefaults {
     public static final double DEF_TOKEN_RATIO_MAX = 1.2;
     /** 判定侧增量安全余量：只乘在增量上，usage 真实值不放大。 */
     public static final double DEF_TOKEN_RATIO_MARGIN = 1.15;
+    /** 整段估算（无实测锚点）的安全余量：基线本身也是估的，触发线收紧（CTX-01）。 */
+    public static final double DEF_TOKEN_RATIO_MARGIN_ESTIMATED = 1.25;
     /** 有效样本最小字符数：低于此视作噪声，直接跳过（不衰减也不计入）。 */
     public static final int DEF_TOKEN_RATIO_MIN_SAMPLE_CHARS = 500;
 

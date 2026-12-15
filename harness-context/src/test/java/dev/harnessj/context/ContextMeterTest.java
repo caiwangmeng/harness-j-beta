@@ -42,6 +42,19 @@ class ContextMeterTest {
         assertEquals(0, s.anchorTokens());
         assertEquals(10_000, s.used(), "无实测基线 → 整段按密度换算");
         assertTrue(s.estimated(), "页面要据此打「~」");
+        // 整段估算余量收紧到 1.25（CTX-01）：ceil(20000×0.5×1.25)=12500，比 1.15 更早触线。
+        assertEquals(12_500, s.guarded(), "估算基线判定值应收紧余量，实际=" + s.guarded());
+    }
+
+    @Test
+    void 声明input时水位与显示分母同源_CTX05() {
+        ModelLimit l = new ModelLimit(200_000, 100_000, 8_000);
+        ContextMeter.Snapshot s = ContextMeter.measure(new Message.Usage(50_000, 10, 0, 0, 0), 0, est(),
+                l, 20_000, 0.6, 5);
+        assertEquals(100_000, s.limit(), "显示分母=inputWindow=min(input,context)");
+        assertEquals(60_000, s.watermark(), "水位=min(input,context)×0.6，不扣 reserved");
+        assertEquals(Overflow.usableTokens(l, l.maxOutputTokens(), 20_000, 0.6), s.watermark(),
+                "判定水位与显示必须同源");
     }
 
     @Test

@@ -85,4 +85,23 @@ class OverflowTest {
         // threshold=0（关闭）→ 退化纯 reserved 口径。
         assertEquals(8_000, Overflow.usableTokens(LIMIT, LIMIT.maxOutputTokens(), 0, 0.0));
     }
+
+    @Test
+    void 声明input时水位按input且不扣reserved_CTX05() {
+        // input=100000 已是纯输入上限：usable=min(input,context)=100000，不再扣 reserved（即便配了 20000）。
+        ModelLimit l = new ModelLimit(200_000, 100_000, 8_000);
+        assertEquals(100_000, Overflow.usableTokens(l, l.maxOutputTokens(), 20_000, 0.0));
+        assertEquals(60_000, Overflow.usableTokens(l, l.maxOutputTokens(), 20_000, 0.6));
+        // 判定按 input：90000 < 100000 不溢出；100000 触线（若按 context-reserved=180000 则会漏判）。
+        assertFalse(Overflow.isOverflow(new Message.Usage(90_000, 10, 0, 0, 0), l,
+                l.maxOutputTokens(), 20_000, 0, 0.0));
+        assertTrue(Overflow.isOverflow(new Message.Usage(100_000, 10, 0, 0, 0), l,
+                l.maxOutputTokens(), 20_000, 0, 0.0));
+    }
+
+    @Test
+    void input比context大时取小_CTX05() {
+        ModelLimit l = new ModelLimit(100_000, 200_000, 8_000);
+        assertEquals(100_000, Overflow.usableTokens(l, l.maxOutputTokens(), 20_000, 0.0));
+    }
 }

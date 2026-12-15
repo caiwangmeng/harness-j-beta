@@ -64,6 +64,8 @@ public final class AgentEngine implements AgentRunner {
     private final SummaryCompactor.CompactionService compactionService;
     /** 动态 Tokenizer 累计态：per-session 两个 double，真源在 store，此处只是缓存视图。 */
     private final Map<String, TokenRatioEstimator> tokenRatios = new ConcurrentHashMap<>();
+    /** per-session 窗口实测回落（CTX-04）：provider 报溢出后下调声明 context， serve 多会话共用引擎须按会话隔离。 */
+    private final Map<String, ModelLimit> limitOverrides = new ConcurrentHashMap<>();
 
     public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
@@ -275,34 +277,36 @@ public final class AgentEngine implements AgentRunner {
                     break;
                 }
 
-                // 溢出预检（发送前）：上一轮实测 prompt + 新增内容动态换算（含 1.15 余量）。
+                // 溢出预检（发送前）：判定与观测同源（CTX-01/18）——锚点走 usageAnchor（与观测侧同规则），
+                // 无实测锚点时整段（含 tools）按密度估并收紧余量，不再"usage 缺失即哑火"。
                 // 增量与真实 body 同源：在规范化视图上计量（已 prune 的旧 observation 按占位符计）。
-                // [OC prompt.ts:1161][详细设计 §4.3 定稿·修正版]
-                if (lastAssistant != null && lastAssistant.usage() != null) {
-                    TokenRatioEstimator est = ratioOf(sessionId);
-                    long deltaChars = PromptSizer.deltaSince(HistoryFlattener.normalize(history), lastAssistant);
-                    if (Overflow.isOverflow(lastAssistant.usage(), config.limit(),
-                            config.limit().maxOutputTokens(), config.compaction().reservedTokens(),
-                            est.estDeltaWithMargin(deltaChars), config.compaction().threshold())) {
-                        if (!config.compaction().auto()) {
-                            // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
-                            if (!rs.autoOffWarned) {
-                                rs.autoOffWarned = true;
-                                clog.session(sessionId).with("turn", turn)
-                                        .warn("已触线但 compaction.auto=false，跳过自动压缩（可手动 /compact）"
-                                                        + " estimated={} watermark={}",
-                                                lastAssistant.usage().promptTokens() + est.estDeltaWithMargin(deltaChars),
-                                                watermark());
-                                bus.publish(new Events.ErrorOccurred(sessionId, "compaction",
-                                        "上下文已溢出但 compaction.auto=false：可用 /compact 手动压缩"));
-                                store.appendEvent(sessionId, "compaction_skip",
-                                        obj("reason", "auto_off", "turn", turn, "watermark", watermark()));
-                            }
-                        } else {
-                            triggerCompaction(ctx, sessionId, "pre_check", true, false,
-                                    lastAssistant.usage(), deltaChars, rs);
-                            continue;
+                List<Message> preBody = HistoryFlattener.normalize(history);
+                Message anchor = usageAnchor(preBody);
+                long deltaChars = anchor == null
+                        ? PromptSizer.measure(preBody, visibleTools()).total()
+                        : PromptSizer.deltaSince(preBody, anchor);
+                ContextMeter.Snapshot snap = ContextMeter.measure(anchor == null ? null : anchor.usage(),
+                        deltaChars, ratioOf(sessionId), limitFor(sessionId), config.compaction().reservedTokens(),
+                        config.compaction().threshold(), preBody.size());
+                if (snap.overWatermark()) {
+                    logOverflowCheck(sessionId, snap, turn);
+                    if (!config.compaction().auto()) {
+                        // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
+                        if (!rs.autoOffWarned) {
+                            rs.autoOffWarned = true;
+                            clog.session(sessionId).with("turn", turn)
+                                    .warn("已触线但 compaction.auto=false，跳过自动压缩（可手动 /compact）"
+                                                    + " estimated={} watermark={}",
+                                            snap.guarded(), snap.watermark());
+                            bus.publish(new Events.ErrorOccurred(sessionId, "compaction",
+                                    "上下文已溢出但 compaction.auto=false：可用 /compact 手动压缩"));
+                            store.appendEvent(sessionId, "compaction_skip",
+                                    obj("reason", "auto_off", "turn", turn, "watermark", snap.watermark()));
                         }
+                    } else {
+                        triggerCompaction(ctx, sessionId, "pre_check", true, false,
+                                anchor == null ? null : anchor.usage(), deltaChars, rs);
+                        continue;
                     }
                 }
 
@@ -320,13 +324,34 @@ public final class AgentEngine implements AgentRunner {
 
                 Message assistant = store.appendMessage(sessionId, Message.assistant(Ids.next()));
 
-                // Phase 1 慢思考（无工具小黑屋）。[JC F-02]
-                if (thinkOn && !lastStep) {
-                    streamOnce(turnCtx, sessionId, assistant, List.of(), reminders, true, rs);
+                boolean hadCalls = false;
+                try {
+                    // Phase 1 慢思考（无工具小黑屋）。[JC F-02]
+                    if (thinkOn && !lastStep) {
+                        streamOnce(turnCtx, sessionId, assistant, List.of(), reminders, true, rs);
+                        // Phase1 触线：本轮作废，回循环顶先压缩，避免 Phase2 再发超大 body（CTX-03）。
+                        if (rs.compactionAbort) {
+                            rs.compactionAbort = false;
+                            if (ts != null) ts.end();
+                            continue;
+                        }
+                    }
+                    // Phase 2 行动。
+                    List<ToolDefinition> tools = lastStep ? List.of() : visibleTools();
+                    hadCalls = streamOnce(turnCtx, sessionId, assistant, tools, reminders, false, rs);
+                } catch (LlmException.ContextOverflowError coe) {
+                    // provider 报的溢出 → 压缩路径（CTX-02）：永不重试原 body；压缩后重试一次，超限显式失败。
+                    if (ts != null) ts.end();
+                    if (config.compaction().auto() && rs.overflowRecoveries < EngineDefaults.DEF_OVERFLOW_RECOVERY_LIMIT) {
+                        rs.overflowRecoveries++;
+                        onProviderOverflow(sessionId);
+                        clog.session(sessionId).with("turn", turn)
+                                .warn("provider 报上下文溢出，转压缩路径 recovery={}", rs.overflowRecoveries);
+                        triggerCompaction(ctx, sessionId, "provider_413", true, true, lastUsage(sessionId), 0L, rs);
+                        continue;
+                    }
+                    throw coe;
                 }
-                // Phase 2 行动。
-                List<ToolDefinition> tools = lastStep ? List.of() : visibleTools();
-                boolean hadCalls = streamOnce(turnCtx, sessionId, assistant, tools, reminders, false, rs);
                 if (ts != null) ts.end();
 
                 if (rs.blocked) {
@@ -354,7 +379,7 @@ public final class AgentEngine implements AgentRunner {
         if (compactionService != null && config.compaction().prune()) {
             try {
                 // prune 保护区走 usable 比例（与摘要/视图轨同基数），跳过最近 N 轮与视图轨对齐（P1-3/4）。
-                SummaryCompactor.prune(store, sessionId, config.compaction().pruneProtect(config.limit()),
+                SummaryCompactor.prune(store, sessionId, config.compaction().pruneProtect(limitFor(sessionId)),
                         config.compaction().viewProtectTurns());
             } catch (Exception e) {
                 clog.session(sessionId).warn(e, "prune 轨失败（不影响主流程）");
@@ -446,8 +471,9 @@ public final class AgentEngine implements AgentRunner {
                     if (f.usage() != null) usageRef.set(f.usage());
                     // 流内触发点语义：本轮请求的 prompt 实测值自己贴线 → "已溢出"（overflow=true）。
                     // "P 未过线但下一轮会过"的投影归发送前预检负责（下一轮循环顶必在再发请求前执行，无漏判窗口）。
+                    ModelLimit fl = limitFor(sessionId);
                     needsCompaction.set(config.compaction().auto() && Overflow.isOverflow(f.usage(),
-                            config.limit(), config.limit().maxOutputTokens(), config.compaction().reservedTokens(),
+                            fl, fl.maxOutputTokens(), config.compaction().reservedTokens(),
                             0L, config.compaction().threshold()));
                 }
                 default -> { /* TextStart/End 等：缓冲即可 */ }
@@ -482,7 +508,14 @@ public final class AgentEngine implements AgentRunner {
                     PromptSizer.messageChars(done), body.size());
         }
 
-        if (thinking) return false; // Phase1 不执行工具
+        if (thinking) {
+            // Phase1 不执行工具，但溢出判定必须在此消费——否则标志被 early return 永久丢弃（CTX-03）。
+            if (needsCompaction.get()) {
+                triggerCompaction(ctx, sessionId, "stream_finish", true, true, usageRef.get(), 0L, rs);
+                rs.compactionAbort = true;   // 本轮作废：循环顶先压缩，Phase2 不再重发超大 body
+            }
+            return false;
+        }
 
         if (!calls.isEmpty()) {
             executeToolCalls(ctx, sessionId, calls, reminders, rs);
@@ -612,22 +645,20 @@ public final class AgentEngine implements AgentRunner {
     }
 
     /**
-     * 溢出预检触发事件：日志一律记无余量原值（estTokens），含基线 promptTokens 与增量，便于复盘水位线。
+     * 溢出预检留痕（CTX-01/14）：判定与观测同源的快照落 {@code overflow_check} 事件 + 专线日志，
+     * 含基线/增量/余量/水位与是否触线，便于复盘"为什么判成"。观测写失败绝不阻断主循环。
      */
-    private void logOverflowCheck(String sessionId, Message.Usage usage, long deltaChars, TokenRatioEstimator est) {
+    private void logOverflowCheck(String sessionId, ContextMeter.Snapshot snap, int turn) {
         try {
-            long rawExtra = est.estTokens(deltaChars);
-            long wm = watermark();
             store.appendEvent(sessionId, "overflow_check",
-                    "{\"prompt\":" + usage.promptTokens() + ",\"deltaChars\":" + deltaChars
-                            + ",\"ratio\":" + est.ratio()
-                            + ",\"rawExtra\":" + rawExtra
-                            + ",\"estimated\":" + (usage.promptTokens() + rawExtra)
-                            + ",\"watermark\":" + wm
-                            + ",\"threshold\":" + config.compaction().threshold() + "}");
-            clog.session(sessionId).debug("overflow 预检 prompt={} rawExtra={} estimated={} watermark={} 余量={}",
-                    usage.promptTokens(), rawExtra, usage.promptTokens() + rawExtra, wm,
-                    wm - usage.promptTokens() - rawExtra);
+                    obj("anchorTokens", snap.anchorTokens(), "deltaChars", snap.deltaChars(),
+                            "ratio", snap.ratio(), "estimated", snap.estimated(),
+                            "used", snap.used(), "guarded", snap.guarded(),
+                            "watermark", snap.watermark(), "over", snap.overWatermark(),
+                            "threshold", config.compaction().threshold(), "turn", turn));
+            clog.session(sessionId).with("turn", turn)
+                    .info("overflow 预检触线 used={} guarded={} watermark={} estimated={} ratio={}",
+                            snap.used(), snap.guarded(), snap.watermark(), snap.estimated(), snap.ratio());
         } catch (Exception ignore) {
             // 观测失败绝不阻断主循环
         }
@@ -677,7 +708,7 @@ public final class AgentEngine implements AgentRunner {
         // 掩码作用于真正进 body 的 observation 文本；streamOnce 内的 normalize 幂等。
         List<Message> normalized = HistoryFlattener.normalize(msgs);
         double ratio = ratioOf(sessionId).ratio();
-        int wm = config.compaction().viewWatermark(config.limit());
+        int wm = config.compaction().viewWatermark(limitFor(sessionId));
         List<Message> shaped = compactor.compact(normalized, ratio, wm, config.compaction().viewProtectTurns());
         if (shaped != normalized) {
             int masked = 0;
@@ -799,10 +830,38 @@ public final class AgentEngine implements AgentRunner {
         return sb.append('}').toString();
     }
 
+    /** 生效窗口（CTX-04）：优先取本会话实测回落值，缺省用装配声明值。判定/观测/三轨预算统一走它。 */
+    private ModelLimit limitFor(String sessionId) {
+        return limitOverrides.getOrDefault(sessionId, config.limit());
+    }
+
     /** 生效水位线（观测统一口径：日志/事件与判定同源，不在别处再算一遍）。 */
-    private long watermark() {
-        return Overflow.usableTokens(config.limit(), config.limit().maxOutputTokens(),
+    private long watermark(String sessionId) {
+        ModelLimit l = limitFor(sessionId);
+        return Overflow.usableTokens(l, l.maxOutputTokens(),
                 config.compaction().reservedTokens(), config.compaction().threshold());
+    }
+
+    /**
+     * provider 报溢出后的窗口实测回落（CTX-04）：把本会话 usable 基数下调到最近实测 prompt×1.1
+     * （无实测则按当前 body 估算），让后续预检/流内判定提前触线，而非一错到底。WARN + 落事件，不静默。
+     */
+    private void onProviderOverflow(String sessionId) {
+        // 回落需要一个可信实测锚点（最近一次成功请求的 prompt）；无实测则不臆测窗口，交由反应式压缩兜底。
+        Message.Usage last = lastUsage(sessionId);
+        if (last == null) return;
+        ModelLimit cur = limitFor(sessionId);
+        long adjusted = (long) (last.promptTokens() * 1.1);
+        if (adjusted <= 0 || adjusted >= cur.context()) return;
+        limitOverrides.put(sessionId, new ModelLimit((int) adjusted, cur.input(), cur.output()));
+        clog.session(sessionId).warn("上下文窗口实测回落 context={}→{} measuredPrompt={}（provider 报溢出，CTX-04）",
+                cur.context(), adjusted, last.promptTokens());
+        try {
+            store.appendEvent(sessionId, "context_limit_adjusted",
+                    obj("from", cur.context(), "to", adjusted, "measuredPrompt", last.promptTokens()));
+        } catch (Exception ignore) {
+            // 观测失败绝不阻断主循环
+        }
     }
 
     /**
@@ -838,7 +897,7 @@ public final class AgentEngine implements AgentRunner {
                                    Message.Usage anchor, long deltaChars, int messages) {
         try {
             ContextMeter.Snapshot s = ContextMeter.measure(anchor, deltaChars, ratioOf(sessionId),
-                    config.limit(), config.compaction().reservedTokens(), config.compaction().threshold(),
+                    limitFor(sessionId), config.compaction().reservedTokens(), config.compaction().threshold(),
                     messages);
             bus.publish(new Events.ContextWindow(sessionId, phase, turn, s.anchorTokens(), s.deltaChars(),
                     s.delta(), s.used(), s.guarded(), s.limit(), s.watermark(), s.known(), s.estimated(),
@@ -881,7 +940,7 @@ public final class AgentEngine implements AgentRunner {
         long prompt = usage == null ? 0L : usage.promptTokens();
         long rawExtra = est.estTokens(deltaChars);
         long extra = est.estDeltaWithMargin(deltaChars);
-        long wm = watermark();
+        long wm = watermark(sessionId);
         int messages = store.workingMemory(sessionId).size();
         Log l = clog.session(sessionId).with("turn", rs.turn).with("reason", reason);
         l.info("trigger prompt={} deltaChars={} extra={} estimated={} watermark={} ratio={} messages={} auto={} overflow={}",
@@ -996,6 +1055,8 @@ public final class AgentEngine implements AgentRunner {
         final Map<String, Integer> doom = new ConcurrentHashMap<>();
         volatile boolean blocked;
         volatile boolean autoOffWarned;   // compaction.auto=false 的溢出提示只发一次
+        volatile boolean compactionAbort; // thinking Phase1 触线：本轮作废，回循环顶先压（CTX-03）
+        int overflowRecoveries;           // 本 run 内 provider 413 转压缩的已用次数（CTX-02）
         int turn;                         // 仅观测用：事件/日志带轮次
     }
 

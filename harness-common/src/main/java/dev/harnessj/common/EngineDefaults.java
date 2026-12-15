@@ -34,6 +34,10 @@ public final class EngineDefaults {
      */
     public static final int DEF_SAFETY_TURN_CAP = 5000;
     /**
+     * 单次 run 内 provider 报溢出（413）后走压缩路径的最大恢复次数；超限显式失败（CTX-02）。
+     */
+    public static final int DEF_OVERFLOW_RECOVERY_LIMIT = 1;
+    /**
      * 事件/UI 预览截断长度（字符）。
      */
     public static final int DEF_PREVIEW_CHARS = 150;

@@ -7,20 +7,24 @@
 #   harness-j-log gc [n]     看 JVM GC 日志尾部（默认 30 行，含堆回落）
 #   harness-j-log probe [n]  看进程自述（harness-probe-agent）：心跳/告警 + 最新体征快照 JSON
 #   harness-j-log crash      看 JVM 崩溃现场：hs_err / heap dump（大小与时间，最新的尾部 40 行）
-#   harness-j-log jfr        JFR 录像概览（jdk.jfr 的 jfr 工具，需 JDK 21）
+#   harness-j-log jfr        JFR 录像概览（serve.jfr 还没落 chunk 且进程活着时，自动 jcmd JFR.dump 截一段）
 LOG="${HARNESS_LOG_FILE:-$HOME/.harness-j.log}"
 WS="${HARNESS_WORKSPACE:-$PWD}"
 DB="$WS/.harness/harness.db"
 GCLOG_DIR="${HARNESS_LOG_DIR:-$HOME/.harness/logs}"
 PROBE_DIR="${HARNESS_PROBE_DIR:-$GCLOG_DIR}"
 
-jfr_bin() {   # 依次：PATH → JAVA_HOME → 工程 resolve-jdk.sh；拿不到返回空
-  command -v jfr 2>/dev/null && return 0
-  [ -x "${JAVA_HOME:-}/bin/jfr" ] && { printf '%s' "$JAVA_HOME/bin/jfr"; return 0; }
+jdk_bindir() {   # 必须是带 jfr/jcmd 的 JDK 21+：本机 JAVA_HOME 常指 1.8，所以先看工具在不在，再走 resolve-jdk
+  [ -x "${JAVA_HOME:-}/bin/jfr" ] && { printf '%s' "$JAVA_HOME/bin"; return 0; }
   local home="${HARNESS_J_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-  [ -f "$home/bin/resolve-jdk.sh" ] || return 0
-  ( . "$home/bin/resolve-jdk.sh" >/dev/null 2>&1
-    [ -n "${JAVA_BIN:-}" ] && printf '%s' "$(dirname "$JAVA_BIN")/jfr" ) 2>/dev/null
+  if [ -f "$home/bin/resolve-jdk.sh" ]; then
+    local d
+    d=$( . "$home/bin/resolve-jdk.sh" >/dev/null 2>&1
+         [ -n "${JAVA_BIN:-}" ] && dirname "$JAVA_BIN" ) 2>/dev/null
+    [ -n "$d" ] && [ -x "$d/jfr" ] && { printf '%s' "$d"; return 0; }
+  fi
+  command -v jfr >/dev/null 2>&1 && { command -v jfr | sed 's|/jfr$||'; return 0; }
+  return 0
 }
 
 case "${1:-50}" in
@@ -49,10 +53,19 @@ case "${1:-50}" in
          esac
        fi ;;
   jfr)  J=$(ls -t "$GCLOG_DIR"/*.jfr 2>/dev/null | head -1)
-        B=$(jfr_bin)
-        if [ -z "$J" ]; then echo "无 JFR 录像: $GCLOG_DIR/*.jfr（serve 档位才有，见 bin/jvm-opts.sh）"
-        elif [ -z "$B" ]; then echo "未找到 jfr 工具（需要 JDK 21：JAVA_HOME 或 bin/resolve-jdk.sh）；录像在 $J"
-        else echo "# $J"; "$B" summary "$J" 2>&1 | head -40; fi ;;
+        BIN=$(jdk_bindir)
+        PIDF="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
+        # 空闲进程的录像还压在内存缓冲里（serve.jfr 可能是 0 字节）——进程活着就当场截一段再读。
+        if [ -n "$J" ] && [ ! -s "$J" ] && [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null && [ -x "${BIN:-/none}/jcmd" ]; then
+          DUMP="$GCLOG_DIR/dump-$(date +%Y%m%d-%H%M%S).jfr"
+          if "${BIN}/jcmd" "$(cat "$PIDF")" JFR.dump name=harness-serve "filename=$DUMP" >/dev/null 2>&1 && [ -s "$DUMP" ]; then
+            echo "# serve.jfr 尚未落 chunk，已从 pid $(cat "$PIDF") 截取: $DUMP"
+            J="$DUMP"
+          fi
+        fi
+        if [ -z "$J" ]; then echo "无 JFR 录像: ${GCLOG_DIR}/*.jfr（serve 档位才有，见 bin/jvm-opts.sh）"
+        elif [ ! -x "${BIN:-/none}/jfr" ]; then echo "未找到 jfr 工具（需要 JDK 21）；录像在 $J"
+        else echo "# $J"; "${BIN}/jfr" summary "$J" 2>&1 | head -40; fi ;;
   db)  if command -v sqlite3 >/dev/null && [ -f "$DB" ]; then
          sqlite3 "$DB" "select datetime(ts/1000,'unixepoch','localtime') t, type, substr(payload,1,90) from event order by seq desc limit ${2:-20};"
        else echo "无 sqlite3 或库不存在: $DB"; fi ;;

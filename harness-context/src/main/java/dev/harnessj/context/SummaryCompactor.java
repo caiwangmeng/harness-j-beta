@@ -287,10 +287,10 @@ public final class SummaryCompactor {
         @Override
         public void compact(Ctx ctx, String sessionId, Task.Compaction task) throws Exception {
             List<Message> all = store.messages(sessionId);
-            int reserved = reservedTokens > 0 ? reservedTokens
-                    : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, limit.maxOutputTokens());
-            int usable = Math.max(ContextDefaults.DEF_SUMMARY_USABLE_MIN_TOKENS,
-                    (limit.context() > 0 ? limit.context() : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW) - reserved);
+            int reserved = ContextBudget.reserved(reservedTokens, limit.maxOutputTokens());
+            long rawBase = ContextBudget.usableBase(limit, reserved);
+            int usable = (int) Math.max(ContextDefaults.DEF_SUMMARY_USABLE_MIN_TOKENS,
+                    rawBase > 0 ? rawBase : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW - reserved);
             // tail 预算（软目标）与 ceiling（上限）：默认按 usable 比例自适应，绝对值(&gt;0)覆盖，并守住
             // 不变式 tailBudget ≤ ceiling ≤ usable。
             int[] tailPair = resolveTailBudgets(usable, tailBudgetRatio, tailCeilingRatio, tailBudgetTokens, tailCeilingTokens);

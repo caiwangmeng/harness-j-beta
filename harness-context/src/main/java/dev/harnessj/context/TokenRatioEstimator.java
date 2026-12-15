@@ -83,7 +83,12 @@ public final class TokenRatioEstimator {
 
     /** 判定侧增量换算：只有增量乘安全余量 1.15，usage.total() 真实值不放大。 */
     public int estDeltaWithMargin(long deltaChars) {
-        return ceilTokens(deltaChars * ratio() * ContextDefaults.DEF_TOKEN_RATIO_MARGIN);
+        return estDeltaWithMargin(deltaChars, ContextDefaults.DEF_TOKEN_RATIO_MARGIN);
+    }
+
+    /** 指定余量的增量换算：整段估算（无实测锚点）用更紧的 {@code DEF_TOKEN_RATIO_MARGIN_ESTIMATED}（CTX-01）。 */
+    public int estDeltaWithMargin(long deltaChars, double margin) {
+        return ceilTokens(deltaChars * ratio() * margin);
     }
 
     public double sTokens() {

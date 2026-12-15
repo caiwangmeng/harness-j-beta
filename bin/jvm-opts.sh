@@ -67,10 +67,13 @@ HARNESS_OPTS_SERVE=(
    # 为什么开：本机只有 2 核，真出事时再挂 arthas/jstack 现场早没了；录像留在盘上是唯一
    #   「事后还能看当时在干什么」的低成本手段（比默认开着 -Xlog:safepoint 便宜得多）。
    # 读法：harness-j-log jfr；或直接 jfr summary / jfr print $HARNESS_LOG_DIR/serve.jfr。
+   # 注意 disk=true 只按 chunk 落盘：空闲进程可能几十分钟文件仍是 0 字节（数据还在内存缓冲里，没丢）。
+   #   要当场取证用 `jcmd <pid> JFR.dump name=harness-serve filename=/tmp/x.jfr`（实测 56s 录像 540KB）；
+   #   dump-on-exit=true 让正常退出（含 SIGTERM 走 shutdown hook 的那类）把缓冲写回 serve.jfr。
    # 已知边界：JDK 21 的 JFR 没有 jdk.VirtualThreadPin 事件（JDK 24 才有），虚拟线程钉载体
    #   仍要 HARNESS_JAVA_OPTS_EXTRA="-Djdk.tracePinnedThreads=full" 单独排障。
    # 关掉：本行删掉即可；JFR 只在 serve 开，短命令进程不值得付启动期开销。
-   "-XX:StartFlightRecording=name=harness-serve,settings=default,disk=true,maxsize=64m,maxage=24h,filename=$HARNESS_LOG_DIR/serve.jfr"
+   "-XX:StartFlightRecording=name=harness-serve,settings=default,disk=true,dump-on-exit=true,maxsize=64m,maxage=24h,filename=$HARNESS_LOG_DIR/serve.jfr"
 )
 
 # ---- 一次性/前台命令（run/sessions/bench/deps/compact…）：只活几秒，省 CPU 与启动耗时优先 ----

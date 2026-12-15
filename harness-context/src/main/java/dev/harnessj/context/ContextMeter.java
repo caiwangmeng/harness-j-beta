@@ -1,5 +1,6 @@
 package dev.harnessj.context;
 
+import dev.harnessj.common.ContextDefaults;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.ModelLimit;
 
@@ -74,7 +75,10 @@ public final class ContextMeter {
         long anchorTokens = anchor == null ? 0L : anchor.promptTokens();
         long chars = Math.max(0L, deltaChars);
         long delta = est.estTokens(chars);
-        long guardedDelta = est.estDeltaWithMargin(chars);
+        // 无实测锚点时基线本身也是估的，判定余量收紧（CTX-01）；判定与观测共用此 guarded。
+        double margin = anchor == null ? ContextDefaults.DEF_TOKEN_RATIO_MARGIN_ESTIMATED
+                : ContextDefaults.DEF_TOKEN_RATIO_MARGIN;
+        long guardedDelta = est.estDeltaWithMargin(chars, margin);
         long wm = Overflow.usableTokens(limit, limit == null ? 0 : limit.maxOutputTokens(),
                 reservedTokens, threshold);
         boolean known = wm != Long.MAX_VALUE;

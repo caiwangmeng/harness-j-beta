@@ -1,6 +1,5 @@
 package dev.harnessj.context;
 
-import dev.harnessj.common.EngineDefaults;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.ModelLimit;
 
@@ -39,15 +38,15 @@ public final class Overflow {
     }
 
     /**
-     * 生效水位线：base = context - reserved（limit 未声明则不设限）。threshold&gt;0 时再与 base×threshold 取小
-     * （比例口径，早触发）。比例基数统一用 base(=usable)，与视图/tail/prune 三轨同一把尺（P1-7），不再混用满窗口。
+     * 生效水位线：base 出自 {@link ContextBudget#usableBase}（声明 input 取 min(input,context)，否则 context-reserved；
+     * 未声明窗口不设限）。threshold&gt;0 时再与 base×threshold 取小（比例口径，早触发）。
+     * 比例基数统一用 base(=usable)，与视图/tail/prune 三轨同一把尺（P1-7/CTX-05），不再混用满窗口。
      */
     public static long usableTokens(ModelLimit limit, int maxOutputTokens, int reservedTokens, double threshold) {
-        if (limit == null || limit.context() <= 0) return Long.MAX_VALUE;
-        // 预留输出token大小。这里有个隐性含义：这个一般也是给模型提取摘要用的，所以不用太大，除非输出大文本场景。
-        int reserved = reservedTokens > 0 ? reservedTokens
-                : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOutputTokens);
-        long base = (long) limit.context() - reserved;
+        // 基数统一出自 ContextBudget（CTX-05）：声明 input 取 min(input,context)，否则 context-reserved。
+        int reserved = ContextBudget.reserved(reservedTokens, maxOutputTokens);
+        long base = ContextBudget.usableBase(limit, reserved);
+        if (base <= 0) return Long.MAX_VALUE;   // 窗口未声明不设限
         if (threshold > 0) {
             long byRatio = (long) (base * threshold);
             return Math.min(base, byRatio);

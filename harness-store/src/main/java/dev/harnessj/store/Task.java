@@ -10,7 +10,8 @@ public sealed interface Task {
      * LLM 摘要压缩任务。overflow=true 表示由溢出兜底路径触发。
      *
      * @param reason 触发来源：{@code pre_check} 轮前预检 / {@code stream_finish} 流内 usage 触线 /
-     *               {@code manual} /compact / {@code restart} 重启后队列里的遗留任务。
+     *               {@code provider_413} provider 报溢出转压缩 / {@code manual} /compact /
+     *               {@code restart} 重启后队列里的遗留任务。
      *               纯观测字段，落库格式 {@code c:auto:overflow:reason}（旧行缺省为 restart）。
      */
     record Compaction(String taskId, boolean auto, boolean overflow, String reason) implements Task {

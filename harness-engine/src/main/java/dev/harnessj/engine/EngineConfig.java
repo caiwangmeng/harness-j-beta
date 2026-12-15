@@ -2,6 +2,7 @@ package dev.harnessj.engine;
 
 import dev.harnessj.common.ContextDefaults;
 import dev.harnessj.common.EngineDefaults;
+import dev.harnessj.context.ContextBudget;
 import dev.harnessj.schema.ModelLimit;
 
 import java.nio.file.Path;
@@ -79,15 +80,15 @@ public record EngineConfig(
         /** 生效的预留量（供溢出判定与摘要预算共用）。 */
         public int reserved(ModelLimit lim) {
             int maxOut = lim != null ? lim.maxOutputTokens() : EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS;
-            return reservedTokens > 0 ? reservedTokens
-                    : Math.min(EngineDefaults.DEF_RESERVED_OUTPUT_TOKENS, maxOut);
+            return ContextBudget.reserved(reservedTokens, maxOut);
         }
 
-        /** usable（token）：context - reserved，无 limit 时退兜底窗口。全压缩口径的统一基数。 */
+        /** usable（token）：出自 {@link ContextBudget#usableBase}（声明 input 取 min(input,context)，否则 context-reserved），
+         *  无 limit 时退兜底窗口。全压缩口径的统一基数（CTX-05）。 */
         public int usable(ModelLimit lim) {
-            int usable = (lim != null && lim.context() > 0)
-                    ? lim.context() - reserved(lim) : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW;
-            return usable > 0 ? usable : EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW;
+            long base = ContextBudget.usableBase(lim, reserved(lim));
+            if (base <= 0) return EngineDefaults.DEF_FALLBACK_CONTEXT_WINDOW;
+            return (int) Math.min(base, Integer.MAX_VALUE);
         }
 
         /**
