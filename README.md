@@ -21,7 +21,7 @@
 | `harness-store`      | 横切-存储    | SessionStore 接口 + **持久化优先**投影读写；InMemory 实现（SQLite 版同接口替换）                        | 🟡 内存版          |
 | `harness-llm`        | 模型接入     | LlmClient 流式接口 + 错误分类 + RetryPolicy + Retrying + Mock                             | ✅ Anthropic/OpenAI 兼容 |
 | `harness-permission` | 权限安全     | Rule/RuleSet(findLast+wildcard) + PermissionEngine + ApprovalManager(挂起/级联reject) | 🟡 简化 arity     |
-| `harness-tool`       | 工具执行     | ToolRegistry + Middleware + Truncate(落盘) + 内置 read/write/edit(阶梯+CAS)/bash        | ✅ 核心可用          |
+| `harness-tool`       | 工具执行     | ToolRegistry + Middleware + Truncate(落盘) + 内置 read/write/edit(阶梯+CAS)/bash/glob/grep(ripgrep 有界检索) | ✅ 核心可用          |
 | `harness-context`    | 上下文工程    | PromptComposer(AGENTS/Skills) + Compactor(视图压缩) + Overflow + Recovery + Reminders | 🟡 LLM摘要轨待补     |
 | `harness-agent`      | 编排       | Agent 定义 + **AgentRunner 接口**（打破 tools↔engine 循环）                                 | ✅ 实现            |
 | **`harness-engine`** | **核心引擎** | **AgentEngine Main Loop**：持久化优先/Thinking双阶段/Fork-Join/溢出三触发/steps软着陆/中断清理         | ✅ **本轮主交付**     |

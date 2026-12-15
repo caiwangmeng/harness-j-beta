@@ -1,21 +1,39 @@
 package dev.harnessj.common.prompts;
 
+import dev.harnessj.common.ToolDefaults;
+
 /**
  * 工具层发给模型的提示词：description、schema 与运行时指引/错误模板。
- * schema 中引用的默认值（默认 120、默认 2000 等）由调用处用 ToolDefaults 格式化，
- * 或直接使用本类提供的 SCHEMA_* 常量（已内嵌默认值文案）。
+ * schema/description 里引用的默认值（120s 超时、2000 行等）在本类内用 ToolDefaults 格式化，
+ * 保证"提示词说的数"和"代码真用的数"永远同源。[OC shell/prompt.ts:96 把 ${defaultTimeoutMs} 直接渲染进文案]
  */
 public final class ToolPrompts {
 
     // ==================== bash ====================
+    /** 整树扫描命令的收口秒数（用于拼进 description）。 */
+    public static final int BASH_SCAN_TIMEOUT_SEC = (int) (ToolDefaults.DEF_BASH_SCAN_TIMEOUT_MS / 1000);
+    /**
+     * 路由表放在 bash 的 description 里而不是 system：模型决定敲命令的那一刻才会读到它。[OC shell/prompt.ts:96-107]
+     */
     public static final String BASH_DESCRIPTION =
             "在绑定工作区目录下执行 shell 命令并返回合并的 stdout/stderr。命令失败会把错误原样返回以便你排障。"
-                    + " 输出过长会保留尾部（错误多在结尾）并落盘给路径。";
+                    + " 输出过长会保留尾部（错误多在结尾）并落盘给路径。"
+                    + " 不要用 bash 做这些事，改用对应工具："
+                    + " 找文件用 glob（不是 find/ls -R）、搜内容用 grep（不是 grep -r）"
+                    + "、读文件用 read_file（不是 cat/head/tail）、改文件用 edit_file（不是 sed/awk）、"
+                    + "看网页用 web_fetch（不是 curl）。"
+                    + " 整树扫描命令 (find/fd/grep -r/ls -R) 的默认超时会被收口到 "
+                    + BASH_SCAN_TIMEOUT_SEC + "s；确实要全盘扫就显式传 timeout。";
     public static final String BASH_SCHEMA = """
             {"type":"object","properties":{
               "command":{"type":"string","description":"要在 bash 中执行的命令，支持 && 链式与管道。常驻服务请用 nohup ... & 转后台。"},
-              "timeout":{"type":"integer","description":"可选超时秒数，默认 120"}},
-             "required":["command"]}""";
+              "timeout":{"type":"integer","description":"可选超时秒数，默认 %d；find/grep -r 之类整树扫描默认收口在 %ds"}},
+             "required":["command"]}""".formatted(ToolDefaults.DEF_BASH_TIMEOUT_MS / 1000, BASH_SCAN_TIMEOUT_SEC);
+    /** 扫描类命令被提前收口时的说明（拼在超时文案尾部）。 */
+    public static final String BASH_SCAN_CLAMPED =
+            "\n\n[已收口] 这是整树扫描命令，默认只给 %ds（不是 %ds），因为你要的几乎一定是找文件/搜内容——"
+                    + "那是 glob/grep 工具的活（走 ripgrep，够数即止，与目录体量无关）。"
+                    + "请改用 glob/grep；确实要全盘扫再显式传 timeout。";
     public static final String BASH_MISSING_COMMAND = "缺少 command 参数";
     /** 静默失败中文释义。 */
     public static final String BASH_ERR_CMD_NOT_FOUND_DESC = "命令不存在（本机没有该可执行文件）";
@@ -26,7 +44,8 @@ public final class ToolPrompts {
     public static final String BASH_ABORTED = "命令因任务取消被终止 (ERR_ABORTED)";
     /** 超时提示：%s = 已捕获尾部输出，%d = 超时秒数。 */
     public static final String BASH_TIMEOUT_TMPL = "命令超时(>%ds)，已终止。已捕获输出(尾部)：\n%s"
-            + "\n\n[提示] 若是常驻服务请转后台：nohup <cmd> > /tmp/x.log 2>&1 &";
+            + "\n\n[提示] 常驻服务请转后台：nohup <cmd> > /tmp/x.log 2>&1 &；"
+            + "若这是 find/grep 之类整树扫描，请改用 glob / grep 工具（内部走 ripgrep，够数即止，不会超时）。";
     public static final String BASH_NET_EMPTY_OUTPUT_HINT =
             "（无输出）网络请求失败：多为 DNS 不通 / 连接被重置 / 超时。curl -s 会把错误吞掉，"
                     + "请改用 web_fetch（走 JVM 系统代理，实测可达），或显式加 -x \"$https_proxy\" 与 -w '%{http_code}'。";
@@ -41,6 +60,41 @@ public final class ToolPrompts {
     public static final String BASH_HIDDEN_FAILURE_TMPL =
             "命令退出码为 0，但输出里有明确失败信号：%s (%s)。若你写了 `cmd1; echo exit=$?`，shell 只会把最后一条命令的"
                     + "状态当整体退出码，harness 因此看不到失败——请去掉这类包装。\n%s";
+
+    // ==================== glob / grep ====================
+    public static final String GLOB_DESCRIPTION =
+            "按 glob 模式快速列文件名（内部走 ripgrep，自动跳过 .git/.gitignore/node_modules/target 等重目录）。"
+                    + " 不确定文件在哪先用它，别用 bash 的 find/grep 扫全盘——大目录会一路撞满 shell 超时。"
+                    + " 最多返回 100 条，命中上限会提示你收窄模式。";
+    public static final String GLOB_SCHEMA = """
+            {"type":"object","properties":{
+              "pattern":{"type":"string","description":"glob 模式，如 \\"**/*.java\\"、\\"src/**/*.ts\\"、\\"*.{yml,yaml}\\"。不含 / 时按文件名匹配任意层级"},
+              "path":{"type":"string","description":"搜索目录（相对工作区或绝对路径）。留空即用当前工作目录，不要填 \\"undefined\\" 或 \\"null\\""}},
+             "required":["pattern"]}""";
+    public static final String GREP_DESCRIPTION =
+            "按正则搜文件内容，返回 文件:行号:行文本（内部走 ripgrep，同样自动跳过 .git/node_modules/target 等重目录）。"
+                    + " 用 include 按文件类型收窄，path 也可直接指向单个文件。"
+                    + " 要统计命中条数就用 bash 的 `rg -c`（不要用系统 grep -r 递归扫盘，那会撞满 shell 超时）。";
+    public static final String GREP_SCHEMA = """
+            {"type":"object","properties":{
+              "pattern":{"type":"string","description":"正则（ripgrep 语法），如 \\"log\\\\.info\\" 或 \\"class\\\\s+\\\\w+\\""},
+              "path":{"type":"string","description":"搜索目录或单个文件（相对工作区或绝对路径），默认当前工作目录"},
+              "include":{"type":"string","description":"文件过滤 glob，如 \\"*.java\\" 或 \\"*.{ts,tsx}\\""}},
+             "required":["pattern"]}""";
+    public static final String SEARCH_MISSING_PATTERN = "缺少 pattern 参数";
+    public static final String SEARCH_NO_MATCH = "没有匹配结果";
+    public static final String SEARCH_BAD_PATH = "路径不存在: %s";
+    public static final String SEARCH_GLOB_PATH_NOT_DIR = "glob 的 path 必须是目录，不能是文件: %s";
+    public static final String SEARCH_TRUNCATED_TMPL =
+            "\n\n(结果已截断：只返回前 %d 条。请收窄 pattern/path/include，范围更大的探索请改用 task 子智能体。)";
+    public static final String SEARCH_TIMEOUT_NOTE =
+            "\n\n(目录过大，%ds 内没扫完，以上是已扫到的部分。请缩小 path 范围，别整盘扫。)";
+    public static final String SEARCH_PARTIAL_NOTE = "\n\n(部分文件不可读已跳过，结果可能不完整。)";
+    public static final String SEARCH_CANCELLED = "搜索被取消 (ERR_ABORTED)";
+    public static final String GREP_FOUND_PREFIX = "Found ";
+    public static final String GREP_MATCHES_WORD = " matches";
+    public static final String GREP_LINE_PREFIX = "  Line ";
+    public static final String GREP_FILE_SUFFIX = ":";
 
     // ==================== read_file ====================
     public static final String READ_DESCRIPTION = "读取文本文件（带行号 N: 前缀）。截断时用 offset 续读。勿凭空猜路径。";
@@ -60,10 +114,9 @@ public final class ToolPrompts {
     public static final String READ_SHOWING_LINES = "\n(Showing lines ";
     public static final String READ_USE_OFFSET_CONTINUE = ". Use offset=";
     public static final String READ_TO_CONTINUE = " to continue.)";
-    /** 目录列举截断说明。 */
+    /** 目录列举截断说明：%d = 总项数，%d = 已列项数，%s = 工作区外标注。 */
     public static final String READ_DIR_CAP_TMPL =
-            "\n\n(共 %d 项，仅列前 %d 项%s。要精确找文件请用 bash `ls <dir> | grep <关键词>` 或 "
-                    + "`find <dir> -maxdepth 2 -name '<glob>'`，别整目录读。)";
+            "\n\n(共 %d 项，仅列前 %d 项%s。要按名字找文件请用 glob 工具、按内容找用 grep 工具，别用 bash `find` 整树扫（大目录会撞满 shell 超时），也别整目录读。)";
     public static final String READ_DIR_OUTSIDE_MARK = "：该目录在工作区外";
     public static final String READ_SUGGEST_HINT = "\n[提示] 你是想找: ";
     public static final String READ_SUGGEST_SUFFIX = " ?";

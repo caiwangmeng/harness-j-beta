@@ -31,7 +31,7 @@ import java.util.Map;
 
 /**
  * 纯手工装配（详细设计 §0 装配序列的完整版）：Provider(harness.json)→Retrying→CostTracker→
- * Store(SQLite/内存)→Registry(八件套工具)→Permission(grants 持久化)→Snapshot→Compaction→Engine。零框架。
+ * Store(SQLite/内存)→Registry(十件套工具)→Permission(grants 持久化)→Snapshot→Compaction→Engine。零框架。
  */
 public final class Assemble {
 
@@ -66,11 +66,14 @@ public final class Assemble {
         if (o.scriptedClient != null) provider = o.scriptedClient;
         LlmClient llm = new CostTracker(new RetryingLlmClient(provider, RetryPolicy.defaults()), store);
 
-        // 4. Registry：四原语 + glob/grep 语义并入 bash/find（工具预算制 P1）+ todo/question/skill/task。
+        // 4. Registry：四原语 + glob/grep（找文件/搜内容必须走有界检索，交给 bash find 会撞满 shell 超时）
+        //    + todo/question/skill/task。[详细设计 §5.4]
         ToolRegistry registry = new ToolRegistry(new Truncate(dataDir));
         registry.register(new ReadTool());
         registry.register(new WriteTool());
         registry.register(new EditTool());
+        registry.register(new GlobTool());
+        registry.register(new GrepTool());
         registry.register(new BashTool());
         registry.register(new TodoTool(new dev.harnessj.tool.gateway.TodoSink() {
             @Override

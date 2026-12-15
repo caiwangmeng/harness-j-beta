@@ -27,6 +27,47 @@ public final class BashTool implements BaseTool {
     private static final long DEFAULT_TIMEOUT_MS = ToolDefaults.DEF_BASH_TIMEOUT_MS;
     private static final int MAX_CAPTURE_BYTES = ToolDefaults.DEF_BASH_MAX_CAPTURE_BYTES;
     private static final Pattern NETWORK = Pattern.compile("\\b(curl|wget|nc|ncat|ssh|scp|git\\s+(clone|fetch|pull|ls-remote))\\b");
+    /** `sudo find /tmp .` 这类前缀词：不是命令本身，跳过它再看下一个 token。 */
+    private static final String[] CMD_PREFIXES = {"sudo", "env", "time", "nohup", "command", "do", "then", "!"};
+
+    /**
+     * 整树扫描判定：处于命令位（行首或 ; & | 之后）的 find/fd，或带 -r|-R|--recursive 的 grep/ls。
+     * 命中即把默认超时从 120s 钳到 20s 并在文案里指路 glob/grep——撞满两分钟才拿到一句"超时"
+     * 是最烧轮次的失败。按"命令位 + token 全等"匹配，避免误伤 `echo find the bug`、`git grep foo`。
+     */
+    public static boolean wholeTreeScan(String command) {
+        if (command == null || command.isBlank()) return false;
+        for (String seg : command.split("[;&|\n]+")) {
+            String[] tok = seg.trim().split("\s+");
+            int i = 0;
+            while (i < tok.length && (tok[i].isEmpty() || isPrefix(tok[i]))) i++;
+            if (i >= tok.length) continue;
+            String head = tok[i].replaceAll("^['\"]|['\"]$", "");
+            if (head.equals("find") || head.equals("fd")) return true;
+            if ((head.equals("grep") || head.equals("ls")) && recursiveAfter(tok, i + 1)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isPrefix(String tok) {
+        for (String p : CMD_PREFIXES) {
+            if (tok.equals(p)) return true;
+        }
+        return false;
+    }
+
+    /** 只看紧跟命令的那串 flag（遇到非 - 开头的 token 就停），杜绝 "grep foo -r" 之外的误判。 */
+    private static boolean recursiveAfter(String[] tok, int from) {
+        for (int i = from; i < tok.length; i++) {
+            String t = tok[i];
+            if (!t.startsWith("-")) return false;
+            if (t.equals("--recursive") || t.equals("-r") || t.equals("-R")) return true;
+            for (int c = 1; c < t.length() && t.charAt(c) != '='; c++) {
+                if (t.charAt(c) == 'r' || t.charAt(c) == 'R') return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * 失败信号：命令不存在、DNS 不通、连接被拒/超时。只在短输出里判定，避免把正常内容里的同名词误判成错误。
@@ -76,7 +117,9 @@ public final class BashTool implements BaseTool {
         String command = ctx.str("command", null);
         if (command == null || command.isBlank()) return ToolOutput.error(ToolPrompts.BASH_MISSING_COMMAND);
         ctx.ctx().checkCancelled();
-        long timeout = ctx.integer("timeout", 0) > 0 ? ctx.integer("timeout", 0) * 1000L : DEFAULT_TIMEOUT_MS;
+        boolean scan = wholeTreeScan(command);
+        long fallback = scan ? ToolDefaults.DEF_BASH_SCAN_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+        long timeout = ctx.integer("timeout", 0) > 0 ? ctx.integer("timeout", 0) * 1000L : fallback;
 
         // pipefail：管道任一段失败即非零（curl 失败被 sed/head 的 0 掩盖是真实踩过的坑）
         ProcessBuilder pb = new ProcessBuilder("bash", "-c", ToolDefaults.DEF_BASH_PIPEFAIL_PREFIX + command);
@@ -123,7 +166,10 @@ public final class BashTool implements BaseTool {
             synchronized (tail) {
                 out = String.join("\n", tail);
             }
-            return ToolOutput.ok(String.format(ToolPrompts.BASH_TIMEOUT_TMPL, timeout / 1000, out)).withMeta("tail", true).withMeta("skipTruncate", true);
+            String clamp = scan && ctx.integer("timeout", 0) <= 0
+                    ? String.format(ToolPrompts.BASH_SCAN_CLAMPED, timeout / 1000, DEFAULT_TIMEOUT_MS / 1000) : "";
+            return ToolOutput.ok(String.format(ToolPrompts.BASH_TIMEOUT_TMPL, timeout / 1000, out) + clamp)
+                    .withMeta("tail", true).withMeta("skipTruncate", true).withMeta("scanClamped", scan);
         }
         int code = p.exitValue();
         String out;

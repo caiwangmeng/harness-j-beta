@@ -6,6 +6,8 @@ package dev.harnessj.common;
 public final class ToolNames {
 
     public static final String BASH = "bash";
+    public static final String GLOB = "glob";
+    public static final String GREP = "grep";
     public static final String READ_FILE = "read_file";
     public static final String WRITE_FILE = "write_file";
     public static final String EDIT_FILE = "edit_file";

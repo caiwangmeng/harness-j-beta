@@ -16,6 +16,11 @@ public final class ToolDefaults {
     // ---- bash ----
     /** bash 命令默认超时（毫秒）。 */
     public static final long DEF_BASH_TIMEOUT_MS = 120_000L;
+    /**
+     * 整树扫描类命令（find/grep -r/ls -R/tree/du）的收口时长：模型该用 glob/grep，
+     * 给它 120s 只会白等；OC 不钳（它靠 tool description 路由 + rg 本身够快）。
+     */
+    public static final long DEF_BASH_SCAN_TIMEOUT_MS = 20_000L;
     /** bash 输出滚动缓冲尾部保留上限（字节）。 */
     public static final int DEF_BASH_MAX_CAPTURE_BYTES = 1_000_000;
     /** 静默失败判定的最大输出长度（字符）。 */
@@ -46,6 +51,38 @@ public final class ToolDefaults {
     public static final int DEF_SUGGEST_PREFIX_LEN = 3;
     /** 近似候选最多条数。 */
     public static final int DEF_SUGGEST_MAX = 3;
+
+    // ---- glob / grep（ripgrep 检索）----
+    /** glob 结果上限（对齐 OC glob.ts:49）。 */
+    public static final int DEF_SEARCH_GLOB_LIMIT = 100;
+    /** grep 结果上限（对齐 OC grep.ts:62）。 */
+    public static final int DEF_SEARCH_GREP_LIMIT = 100;
+    /** 单次检索硬上限（撞线即返回部分结果并标注，绝不等整棵树扫完；远低于 bash 的 120s）。 */
+    public static final long DEF_SEARCH_TIMEOUT_MS = 15_000L;
+    /** rg stderr 采集上限（字节）。 */
+    public static final int DEF_SEARCH_ERR_BYTES = 8 * 1024;
+    /** rg --json 单条记录上限（字节），超过丢弃。 */
+    public static final int DEF_SEARCH_MAX_RECORD_BYTES = 64 * 1024;
+    /** grep 命中行文本上限（字符）。 */
+    public static final int DEF_SEARCH_GREP_LINE_MAX = 2_000;
+    /** Java 兜底路径最多扫多少个文件。 */
+    public static final int DEF_SEARCH_SCAN_FILES_MAX = 200_000;
+    /** Java 兜底路径跳过超大文件（字节）。 */
+    public static final long DEF_SEARCH_GREP_FILE_MAX_BYTES = 5L * 1024 * 1024;
+    /** rg 正常收尾时等退出码的时间（毫秒）。 */
+    public static final long DEF_SEARCH_EXIT_WAIT_MS = 2_000L;
+    /** rg 进程 stderr 收尾等待（毫秒）。 */
+    public static final long DEF_SEARCH_READER_JOIN_MS = 500L;
+    /** rg 环境变量覆盖名。 */
+    public static final String DEF_SEARCH_RG_ENV = "HARNESS_RG";
+    /** PATH 未命中时的候选路径（~ 会展开成 user.home）。 */
+    public static final String[] DEF_SEARCH_RG_CANDIDATES = {
+            "~/.local/bin/rg", "/opt/homebrew/bin/rg", "/usr/local/bin/rg",
+            "~/.cargo/bin/rg", "/usr/bin/rg", "~/.cache/opencode/bin/rg"};
+    /** Java 兜底路径剪枝的重目录（rg 侧靠 .gitignore，兜底没有这个能力）。 */
+    public static final String[] DEF_SEARCH_SKIP_DIRS = {
+            ".git", ".hg", ".svn", "node_modules", "target", "build", "dist", "out",
+            ".venv", "venv", "__pycache__", ".gradle", ".idea", ".m2", "vendor"};
 
     // ---- web_fetch ----
     /** 单次下载上限（字节）。 */

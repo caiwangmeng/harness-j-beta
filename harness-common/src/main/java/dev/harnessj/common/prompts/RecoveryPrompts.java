@@ -11,8 +11,8 @@ public final class RecoveryPrompts {
     public static final String EDIT_NOT_FOUND = "请先用 read_file 重读最新内容与缩进，再重试 edit_file。";
     public static final String EDIT_MULTI_MATCH = "在 old_text 中增加上下相邻行以保证唯一，或设置 replace_all。";
     public static final String STALE_CONTENT = "文件已被外部改动，先 read_file 再 edit_file，勿基于旧内容编辑。";
-    public static final String FILE_NOT_FOUND = "勿凭空猜路径，先用 bash `ls -la` 或 `find` 确认目录结构。";
-    public static final String NO_SUCH_FILE = "先用 bash ls / find 确认路径存在。";
+    public static final String FILE_NOT_FOUND = "勿凭空猜路径，先用 glob（如 pattern=\"**/文件名片段*\"）或 read_file 列目录确认结构。";
+    public static final String NO_SUCH_FILE = "先用 glob 按名字找，或 read_file 传目录看一层，别用 bash find 扫盘。";
     public static final String PERMISSION_DENIED = "检查工作区权限限制，或换一个可写位置。";
     public static final String BASH_EXIT = "阅读上方 stderr 输出修正命令参数后重试，勿原样重复同一命令。";
     public static final String NET_UNREACHABLE =
