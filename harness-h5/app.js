@@ -676,6 +676,7 @@ function settleApproval(id, label) {
   const b = rec.node.querySelector('.btns');
   if (b) b.innerHTML = `<span class="done">${esc(label)}</span>`;
   if (state.pendingApproval === id) state.pendingApproval = null;
+  pollWaiting();   // 同 settleQuestion：批完立刻熄角标
 }
 function remindApproval(d) {
   const rec = approvals.get(d.requestId);
@@ -689,19 +690,34 @@ async function loadPending() {
   if (!state.session) return;
   let r = null;
   try { r = await api('/api/pending?session=' + encodeURIComponent(state.session)); } catch (e) { return; }
-  if (!r || !Array.isArray(r.pending)) return;
+  if (!r) return;
   // 历史重建后旧节点已游离：按钮点了也改不到画面，timer 还在空跑。先注销再按服务端态重建。
   for (const [id, rec] of approvals) {
     if (!rec.node.isConnected) { clearInterval(rec.timer); approvals.delete(id); }
   }
+  for (const [id, rec] of questions) {
+    if (!rec.node.isConnected) { clearInterval(rec.timer); questions.delete(id); }
+  }
   const skew = r.serverNow ? r.serverNow - Date.now() : 0;
-  for (const p of r.pending) {
-    if (approvals.has(p.id)) continue;
-    approvalCard({
-      requestId: p.id, tool: p.tool, resource: p.resource, reason: p.reason,
-      // 按服务端时钟折算剩余量，避免客户端时钟偏差把倒计时算成负数直接作废
-      deadlineAt: p.deadlineAt ? (p.deadlineAt - skew) : 0
-    });
+  if (Array.isArray(r.pending)) {
+    for (const p of r.pending) {
+      if (approvals.has(p.id)) continue;
+      approvalCard({
+        requestId: p.id, tool: p.tool, resource: p.resource, reason: p.reason,
+        // 按服务端时钟折算剩余量，避免客户端时钟偏差把倒计时算成负数直接作废
+        deadlineAt: p.deadlineAt ? (p.deadlineAt - skew) : 0
+      });
+    }
+  }
+  // 挂起提问同样可重放：刷新页面/切走再回来，未答完的问题必须还在，且保留已答进度
+  if (Array.isArray(r.questions)) {
+    for (const q of r.questions) {
+      if (questions.has(q.id)) continue;
+      questionCard({
+        requestId: q.id, questionsJson: q.questionsJson,
+        deadlineAt: q.deadlineAt ? (q.deadlineAt - skew) : 0, answered: q.answered, answers: q.answers
+      });
+    }
   }
 }
 function shortSid(s) { return (s || '').replace(/^.*[-_]/, '').slice(0, 8) || s || ''; }
@@ -712,43 +728,190 @@ function notify(title, body) {
     new Notification(title, { body: body || '' });
   } catch (e) {}
 }
+/*
+ * 提问卡片必须「一次问完、答完才走」。
+ * 旧实现是每题一组按钮、点任意一个就立刻 POST /api/answer，后台一收到答案就把引擎线程唤醒，
+ * 于是用户刚点第 1 题，Agent 已经带着「其余题 = (无回答)」开始跑了——这就是
+ * 「页面没等用户全部答完就开始」的直接成因。现在：
+ *   1) 所有问题渲染在同一张卡片，逐题只写本地 state，不发请求；
+ *   2) 底部一个「提交全部回答」，未答齐一直禁用并提示还差几题；
+ *   3) 提交时按题序组装 answers[] 一次性发出（后台同样会校验收齐才唤醒，双保险）；
+ *   4) 卡片可被 /api/pending 重放（刷新/SSE 断流不再丢提问），并有倒计时与「跳过」出口。
+ */
+const questions = new Map();   // requestId -> {node, picked:[], qs:[], deadlineAt, timer}
+/* 属性值转义：esc() 不动引号，label 里带 " 会把 data-v/title 撑破 */
+const att = (s) => esc(s).replace(/"/g, '&quot;');
 function questionCard(d) {
+  const id = d.requestId;
+  if (questions.has(id)) return;   // 事件推送与 /api/pending 拉取会重复到达
   let qs = [];
-  try { qs = JSON.parse(d.questionsJson || '[]'); } catch (e) {}
+  try {
+    qs = JSON.parse(d.questionsJson || '[]');
+    if (!Array.isArray(qs)) qs = [];
+  } catch (e) {}
+  if (!qs.length) qs = [{ question: '需要你确认', options: [] }];
   const m = msgNode('card q', 'Agent 提问');
-  let html = `<div class="t">❓ 需要你选择</div>`;
+  const rec = { node: m, picked: qs.map(() => ''), qs, deadlineAt: d.deadlineAt || 0, timer: 0 };
+  // 重放回填：/api/pending 会带上已记录的作答，刷新页面不必从头再点一遍
+  if (Array.isArray(d.answers)) {
+    d.answers.forEach((a, i) => { if (i < rec.picked.length && a) rec.picked[i] = String(a); });
+  }
+  questions.set(id, rec);
+  let html = `<div class="t">❓ 需要你确认（共 ${qs.length} 项，全部作答后点提交）<span class="cd"></span></div>`;
   qs.forEach((q, qi) => {
-    html += `<div style="margin:6px 0">${esc(q.question)}</div><div class="btns" data-q="${qi}">`;
-    (q.options || []).forEach((op, oi) => {
-      html += `<button class="btn" data-v="${esc(op.label)}">${esc(op.label)}</button>`;
-    });
-    html += `<input class="btn" style="width:120px" placeholder="或输入…" data-custom="1"></div>`;
+    const opts = Array.isArray(q.options) ? q.options : [];
+    html += `<div class="qi" data-q="${qi}">`
+      + `<div class="qq"><b>${qi + 1}/${qs.length}</b>${q.header ? ` <span class="qh">${esc(q.header)}</span>` : ''}`
+      + `<div class="qt">${esc(q.question)}</div></div>`;
+    if (opts.length) {
+      html += `<div class="btns">`;
+      opts.forEach((op) => {
+        const label = (op && op.label) ? op.label : String(op);
+        html += `<button class="btn" data-v="${esc(label)}" title="${esc(op && op.description ? op.description : label)}">${esc(label)}</button>`;
+      });
+      html += `</div>`;
+    }
+    html += `<input class="qin" placeholder="${opts.length ? '或自行输入…' : '请输入回答…'}" data-custom="1"></div>`;
   });
+  html += `<div class="btns qfoot">
+      <button class="btn p" data-act="submit" disabled>提交全部回答</button>
+      <button class="btn d" data-act="skip">跳过（按无回答继续）</button>
+      <span class="qhint"></span></div>`;
   m.innerHTML = html;
-  m.querySelectorAll('.btns').forEach(grp => {
-    grp.querySelectorAll('button').forEach(btn => {
+
+  const foot = m.querySelector('[data-act="submit"]');
+  const hint = m.querySelector('.qhint');
+  const paint = () => {
+    if (!foot.isConnected) return;   // 卡片已落终态（被别处答完/超时/RunDone 收卡）：别再改游离节点
+    const left = rec.picked.filter((v) => !String(v || '').trim()).length;
+    foot.disabled = left > 0;
+    foot.textContent = left > 0 ? `还差 ${left} 项未作答` : `提交全部回答（${qs.length} 项）`;
+    hint.classList.toggle('ok', left === 0);
+    hint.textContent = left === 0 ? '已答齐，可以提交' : `已答 ${qs.length - left}/${qs.length}`;
+  };
+  rec.paint = paint;
+
+  m.querySelectorAll('.qi').forEach((grp) => {
+    const qi = +grp.dataset.q;
+    const inp = grp.querySelector('[data-custom]');
+    // 回填视觉：选项命中就高亮，否则把已记录的自由文本写回输入框
+    const pre = rec.picked[qi];
+    if (pre) {
+      let hit = false;
+      grp.querySelectorAll('button[data-v]').forEach((b) => {
+        const on = b.dataset.v === pre;
+        b.classList.toggle('sel', on);
+        if (on) hit = true;
+      });
+      if (!hit) inp.value = pre;
+      grp.classList.add('answered');
+    }
+    const multi = !!qs[qi].multiple;   // 多选题：可勾若干项，逗号合并回灌
+    grp.querySelectorAll('button[data-v]').forEach((btn) => {
       btn.onclick = () => {
-        api('/api/answer', { id: d.requestId, answers: [btn.dataset.v] });
-        grp.innerHTML = `<span class="done">已回答: ${esc(btn.dataset.v)} ✓</span>`;
+        if (multi) {
+          const cur = rec.picked[qi] ? rec.picked[qi].split(', ') : [];
+          const at = cur.indexOf(btn.dataset.v);
+          if (at >= 0) cur.splice(at, 1); else cur.push(btn.dataset.v);
+          rec.picked[qi] = cur.join(', ');
+        } else {
+          rec.picked[qi] = btn.dataset.v;
+          inp.value = '';
+        }
+        grp.querySelectorAll('button[data-v]').forEach((b) => b.classList.toggle('sel',
+          multi ? rec.picked[qi].split(', ').includes(b.dataset.v) : b === btn));
+        grp.classList.toggle('answered', !!rec.picked[qi]);
+        paint();
+        autoScroll();
       };
     });
-    const inp = grp.querySelector('[data-custom]');
-    if (inp) inp.onkeydown = (e) => {
-      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;  // 同主输入框：IME 上屏不算提交
-      if (inp.value.trim()) {
-        api('/api/answer', { id: d.requestId, answers: [inp.value.trim()] });
-        grp.innerHTML = `<span class="done">已回答 ✓</span>`;
-      }
+    inp.oninput = () => {
+      rec.picked[qi] = inp.value.trim();
+      if (!multi) grp.querySelectorAll('button[data-v]').forEach((b) => b.classList.remove('sel'));
+      grp.classList.toggle('answered', !!rec.picked[qi]);
+      paint();
+    };
+    inp.onkeydown = (e) => {
+      // 同主输入框：IME 上屏不算提交；回车只跳到下一题，绝不提前发送
+      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      const next = m.querySelectorAll('.qi')[qi + 1];
+      if (next) next.querySelector('[data-custom]').focus(); else foot.focus();
     };
   });
+
+  foot.onclick = () => {
+    if (rec.picked.some((v) => !String(v || '').trim())) return;
+    foot.disabled = true;
+    api('/api/answer', { id: id, answers: rec.picked.slice(), session: state.session })
+      .then((r) => {
+        if (r && r.answered === false) return settleQuestion(id, '该提问已结束（超时或任务已停止）');
+        // 后台坚持「收齐才唤醒」；complete=false 说明服务端仍缺题 → 恢复按钮让用户补答
+        if (r && r.complete === false && r.remaining > 0) {
+          addNote(`后台仍缺 ${r.remaining} 项答案，请补答后再提交`, true);
+          paint();
+          return;
+        }
+        settleQuestion(id, '已提交全部回答 ✓');
+      })
+      .catch(() => { addNote('提交失败，答案未送达，请重试', true); paint(); });
+  };
+  m.querySelector('[data-act="skip"]').onclick = () => {
+    const blanks = rec.picked.map((v) => (String(v || '').trim() ? v : '（用户跳过了该问题）'));
+    m.querySelectorAll('.qfoot button').forEach((x) => { x.disabled = true; });
+    api('/api/answer', { id: id, answers: blanks, session: state.session })
+      .then(() => settleQuestion(id, '已跳过未答项，任务继续'))
+      .catch(() => { addNote('提交失败，请重试', true); paint(); });
+  };
+
+  tickQuestion(id);
+  rec.timer = setInterval(() => tickQuestion(id), 1000);
+  notify('会话 ' + shortSid(state.session) + ' 在等你回答 ' + qs.length + ' 个问题', '全部答完并提交后任务才继续');
+  paint();
   autoScroll();
+}
+function tickQuestion(id) {
+  const rec = questions.get(id);
+  if (!rec) return;
+  const cd = rec.node.querySelector('.cd');
+  if (!cd) return;
+  if (!rec.deadlineAt) { cd.textContent = ''; return; }
+  const left = rec.deadlineAt - Date.now();
+  if (left <= 0) {
+    settleQuestion(id, '⏱ 已超时未答齐（未答项按“无回答”处理）');
+    notify('提问已超时', '未答完的问题按无回答处理，任务已按现状继续');
+    return;
+  }
+  const s = Math.ceil(left / 1000);
+  cd.textContent = '· 剩 ' + (s >= 60 ? Math.floor(s / 60) + '分' + (s % 60) + '秒' : s + '秒');
+  cd.classList.toggle('urgent', s <= 60);
+}
+function settleQuestion(id, label) {
+  const rec = questions.get(id);
+  if (!rec) return;
+  clearInterval(rec.timer);
+  questions.delete(id);
+  const b = rec.node.querySelector('.qfoot');
+  if (b) b.innerHTML = `<span class="done">${esc(label)}</span>`;
+  rec.node.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+  rec.node.querySelectorAll('.qi [data-custom]').forEach((x) => { x.disabled = true; });
+  pollWaiting();   // 角标立刻回落，别等下一个轮询周期还亮着"在等你"
+}
+/**
+ * 提问进度回推（服务端对账用）：前端已提交但后台说没收齐时给出提示。
+ */
+function questionProgress(d) {
+  const rec = questions.get(d.requestId);
+  if (!rec) return;
+  const hint = rec.node.querySelector('.qhint');
+  if (hint) hint.textContent = `后台已收到 ${d.answered}/${d.total} 项`;
 }
 
 /* ---------------- SSE ---------------- */
 function connect() {
   if (state.es) state.es.close();
   state.es = new EventSource('/api/event?session=' + encodeURIComponent(state.session || ''));
-  state.es.onopen = () => { $('#conn').className = 'conn on'; loadPending(); };  // 重连即补拉：断开窗口内错过的事件服务端不会重送
+  state.es.onopen = () => { $('#conn').className = 'conn on'; loadPending(); pollWaiting(); };  // 重连即补拉：断开窗口内错过的事件服务端不会重送
   state.es.onerror = () => $('#conn').className = 'conn off';
   state.es.onmessage = (ev) => {
     let e;
@@ -800,6 +963,15 @@ function connect() {
       case 'QuestionAsked':
         questionCard(d);
         break;
+      case 'QuestionProgress':
+        questionProgress(d);
+        break;
+      case 'QuestionReplied':
+        // 已在别处答完/超时/被停止 → 卡片落终态，绝不留还能点的僵尸按钮
+        settleQuestion(d.requestId, d.rejected
+          ? (d.mode === 'timeout' ? '⏱ 超时未答齐，任务已按现状继续' : '已结束（' + (d.mode || '已取消') + '）')
+          : '已收齐全部回答 ✓');
+        break;
       case 'TodosUpdated':
         renderTodos(d.todosJson);
         break;
@@ -818,6 +990,11 @@ function connect() {
         spinStop();
         state.running = false;
         setRunning(false);
+        // 兜底收卡：本轮已结束（含 llm_error 等异常路径），还挂着的问题点了也没人接，
+        // 正常路径由 QuestionReplied 收，这里只清残留。
+        for (const [qid] of questions) settleQuestion(qid, '任务已结束，该提问失效');
+        for (const [aid] of approvals) settleApproval(aid, '任务已结束，该审批失效');
+        pollWaiting();   // 整轮结束 = 挂起项清零；无挂起项时上面两个 settle 不会触发刷新
         addStopBanner(d.stopReason);
         loadStats(true).then(async (s) => {
           const chip = el('wrap');
@@ -971,6 +1148,90 @@ async function renameSession(id, current) {
 }
 
 /* ---------------- 会话列表 ---------------- */
+/*
+ * "在等你"角标。缺了它会漏掉整类任务：SSE 的订阅过滤是按 sessionId 匹配事件文本，
+ * 页面停在会话 A 就永远收不到会话 B 的 PermissionAsked / QuestionAsked（服务端也不重送），
+ * 于是 B 挂在那儿等人，侧栏看起来一切正常，直到超时整轮作废。
+ * 计数走 /api/waiting 轮询（一次遍历 pending 表，极轻）而不是 SSE，就是这个原因。
+ */
+const WAIT_POLL_MS = 8000;
+const waiting = { sessions: {}, total: 0, orphan: 0 };
+let waitTimer = 0;
+let titleTimer = 0;
+let baseTitle = document.title;
+
+const waitOf = (sid) => waiting.sessions[sid] || null;
+function waitLabel(w) {
+  if (!w || !w.total) return '';
+  const parts = [];
+  if (w.questions) parts.push(w.questions + ' 问');
+  if (w.approvals) parts.push(w.approvals + ' 批');
+  return parts.join('·');
+}
+async function pollWaiting() {
+  let r = null;
+  try { r = await api('/api/waiting'); } catch (e) { return; }   // 后端重启/网络抖：保留旧角标，别清空
+  if (!r || !r.sessions) return;
+  const prev = waiting.sessions;
+  // 只对"新增"的待办弹通知，别每 8 秒骚扰一次
+  for (const sid of Object.keys(r.sessions)) {
+    const cur = r.sessions[sid];
+    const was = prev[sid] ? prev[sid].total : 0;
+    if (cur.total > was && sid !== state.session) {
+      notify('会话 ' + shortSid(sid) + ' 在等你：' + waitLabel(cur), '切过去处理，任务正挂起等待');
+    }
+  }
+  waiting.sessions = r.sessions;
+  waiting.total = r.total || 0;
+  waiting.orphan = r.orphan || 0;
+  paintWaiting();
+}
+/** 只改角标节点，不重建列表 DOM（重建会丢滚动位置并打断 hover）。 */
+function paintWaiting() {
+  document.querySelectorAll('#sessions .sess').forEach((d) => {
+    const w = waitOf(d.dataset.sid);
+    const slot = d.querySelector('.wait');
+    const txt = waitLabel(w);
+    if (!txt) { if (slot) slot.remove(); return; }
+    if (!slot) {
+      const b = document.createElement('span');
+      b.className = 'wait' + (w.questions ? ' q' : '');
+      d.querySelector('.ttl').appendChild(b);
+    }
+    const n = d.querySelector('.wait');
+    n.textContent = txt;
+    n.className = 'wait' + (w.questions ? ' q' : '') + (d.dataset.sid === state.session ? '' : ' alerting');
+    n.title = '该会话有任务挂起等你处理：提问 ' + (w.questions || 0) + ' 项 / 审批 ' + (w.approvals || 0) + ' 项';
+  });
+  const hint = $('#waiting-hint');
+  if (hint) {
+    // orphan = 子智能体（sub-*）会话的挂起审批：Session 里没有 parentSessionId 可回溯，
+    // 既进不了列表也无法折算到父会话，只能如实报数并说明去哪儿批，免得静默烂到超时。
+    hint.className = 'waiting-hint' + (waiting.orphan ? ' orphan' : '');
+    hint.textContent = waiting.orphan
+      ? `另有 ${waiting.orphan} 项子智能体审批无归属会话，需在命令行 /approve <id>`
+      : '';
+  }
+  paintTitle();
+}
+/** 后台标签页看不到侧栏，靠标题闪烁把人拉回来。 */
+function paintTitle() {
+  const on = waiting.total > 0;
+  if (titleTimer) { clearInterval(titleTimer); titleTimer = 0; }
+  if (!on) { document.title = baseTitle; return; }
+  if (!document.hidden) { document.title = baseTitle; return; }
+  let flip = false;
+  titleTimer = setInterval(() => {
+    flip = !flip;
+    document.title = (flip ? '⚠ 等你处理 ' + waiting.total + ' 项 · ' : '· ') + baseTitle;
+  }, 1500);
+}
+function startWaitPoll() {
+  if (waitTimer) return;
+  pollWaiting();
+  waitTimer = setInterval(pollWaiting, WAIT_POLL_MS);
+}
+
 async function loadSessions() {
   const list = await api('/api/sessions');
   const box = $('#sessions');
@@ -978,7 +1239,8 @@ async function loadSessions() {
   (list || []).forEach(s => {
     const shown = s.title === 'new session' ? s.id : s.title;
     const d = el('sess' + (s.id === state.session ? ' active' : ''));
-    d.innerHTML = `<div class="ttl">${esc(shown)}</div>
+    d.dataset.sid = s.id;
+    d.innerHTML = `<div class="ttl"><span class="nm">${esc(shown)}</span></div>
       <div class="stat">${s.turns || 0} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}${s.hit < 0 ? '' : ` · 命中 ${s.hit}%`}${ctxChip(s.ctx)}</div>
       <button class="ren" title="重命名会话（可反复修改）">✎</button>
       <button class="del" title="删除会话（不可恢复）">✕</button>`;
@@ -986,7 +1248,11 @@ async function loadSessions() {
     d.querySelector('.ren').onclick = (ev) => { ev.stopPropagation(); renameSession(s.id, shown); };
     d.querySelector('.del').onclick = (ev) => { ev.stopPropagation(); delSession(s.id); };
     box.appendChild(d);
+    // 首轮先用 /api/sessions 自带的计数落角标，之后由 pollWaiting 覆盖
+    const w = waitOf(s.id) || (s.waiting ? { total: s.waiting, approvals: s.waitingApprovals, questions: s.waitingQuestions } : null);
+    if (w) { waiting.sessions[s.id] = w; }
   });
+  paintWaiting();
   if (!state.session && list && list.length) selectSession(list[0].id);
 }
 async function delSession(id) {
@@ -1008,7 +1274,9 @@ async function delSession(id) {
     state.ctx = null;
     renderCtx();
   }
+  delete waiting.sessions[id];   // 本地缓存先清，否则角标会挂到下一次轮询才消失
   await loadSessions();   // 刷新列表；无选中时自动打开第一条
+  pollWaiting();
 }
 async function selectSession(id) {
   const inp = $('#input');   // 集中取一次：原先用了裸标识符 inp，strict 模式下 ReferenceError 会让切会话直接失败
@@ -1027,6 +1295,8 @@ async function selectSession(id) {
   renderWorkdir('');
   $('#crumb').textContent = 'session: ' + id;
   loadSessions();
+  // 切会话要重算"当前会话"：角标高亮只对非当前会话脉动（本页已能看到卡片，别再闪）
+  pollWaiting();
   connect();
   loadStats(true);
   loadWorkdir();
@@ -1290,4 +1560,15 @@ document.addEventListener('click', (e) => {
   asrStatus().then(paintMic);
   connect();
   await loadSessions();
+  startWaitPoll();        // 跨会话"在等你"角标：SSE 按会话过滤，别的会话只能靠拉
 })();
+
+/* 切回标签页：停掉标题闪烁、恢复静态标题并按服务端态刷新；
+   切走：让标题开始闪烁（后台标签页看不到侧栏角标，只能靠标题把人拉回来） */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { paintTitle(); return; }
+  if (titleTimer) { clearInterval(titleTimer); titleTimer = 0; }
+  document.title = baseTitle;
+  pollWaiting();
+  loadPending();          // 离开期间可能有人替我批了/答了，回来按服务端态重建
+});
