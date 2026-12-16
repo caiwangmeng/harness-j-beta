@@ -103,11 +103,30 @@ public final class Events {
 
     /**
      * question 工具：模型向人提问（与审批共用挂起-唤醒底座）。[OC question/index.ts:86-111]
+     *
+     * <p>askedAt/deadlineAt 必带：一次提问可能含多题，人要逐题作答，前端得显示"还剩多久"，
+     * 否则用户不知道这是阻塞式的——不点完任务就一直卡着。
      */
-    public record QuestionAsked(String requestId, String sessionId, String questionsJson) implements EventBus.Event {
+    public record QuestionAsked(String requestId, String sessionId, String questionsJson,
+                                long askedAt, long deadlineAt) implements EventBus.Event {
     }
 
-    public record QuestionReplied(String requestId, boolean rejected) implements EventBus.Event {
+    /**
+     * 提问结束（收齐/被拒/超时）。
+     *
+     * <p>sessionId 必带：ServeCommand 的 SSE 按行内是否出现 {@code "sessionId"} 值来过滤订阅者，
+     * 旧记录只有 (requestId, rejected) 两个字段 → 该事件被所有会话过滤掉，前端卡片永远停在
+     * "待选择"（僵尸按钮）。mode ∈ {answered, rejected, timeout, cancelled}。
+     */
+    public record QuestionReplied(String requestId, String sessionId, boolean rejected, String mode)
+            implements EventBus.Event {
+    }
+
+    /**
+     * 部分作答进度：一次提问含 N 题，用户点了其中 k 题时推送，供前端显示"已答 k/N，请答完再提交"。
+     */
+    public record QuestionProgress(String requestId, String sessionId, int answered, int total)
+            implements EventBus.Event {
     }
 
     /**

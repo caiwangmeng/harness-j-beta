@@ -168,7 +168,9 @@ public final class ToolPrompts {
     public static final String READ_DIR_SUFFIX = "/ (directory)";
 
     // ==================== write_file ====================
-    public static final String WRITE_DESCRIPTION = "创建或整体覆盖写入文件。局部改动请用 edit_file。";
+    public static final String WRITE_DESCRIPTION = "创建或整体覆盖写入文件。局部改动请用 edit_file。"
+            + "同文件被并发写入时引擎会自动等待取锁；但 write 是整体覆盖，会顶掉其它会话的改动，"
+            + "已存在的文件优先用 edit_file 做局部替换。";
     public static final String WRITE_SCHEMA = """
             {"type":"object","properties":{
               "path":{"type":"string"},
@@ -180,7 +182,9 @@ public final class ToolPrompts {
 
     // ==================== edit_file ====================
     public static final String EDIT_DESCRIPTION =
-            "精准字符串替换编辑。old_text 必须在文件中唯一（除非 replace_all）；失败请先 read_file 确认内容与缩进。";
+            "精准字符串替换编辑。old_text 必须在文件中唯一（除非 replace_all）；失败先 read_file 确认内容与缩进。"
+                    + "同文件被并发写入时引擎会自动等待并在最新内容上重放，一般无需重试；"
+                    + "报 ERR_STALE_CONTENT/ERR_EDIT_BUSY 时按错误里的最新片段改写，勿整文件重读。";
     public static final String EDIT_SCHEMA = """
             {"type":"object","properties":{
               "path":{"type":"string"},
@@ -191,7 +195,35 @@ public final class ToolPrompts {
     public static final String EDIT_MISSING_PATH = "缺少 path 参数";
     public static final String EDIT_MISSING_OLD = "缺少 old_text 参数";
     public static final String EDIT_FILE_NOT_FOUND = "文件不存在: %s，请先确认路径或改用 write_file";
-    public static final String EDIT_STALE = "文件在批准后已被外部修改 (ERR_STALE_CONTENT)。请重新 read_file 后再编辑。";
+    /**
+     * 陈旧写。%d = 文件最后改动距今秒数，%d = 文件当前总行数。
+     * 带最新片段（见 EDIT_STALE_NEAR_*），模型通常无需再 read_file 全量重读即可重编。
+     */
+    public static final String EDIT_STALE =
+            "目标区间已被其它会话/外部改动覆盖 (ERR_STALE_CONTENT)。文件最后改动在 %d 秒前，现共 %d 行。";
+    /** 锚点行没找到时的补充：此时才需要真重读。 */
+    public static final String EDIT_STALE_NO_ANCHOR =
+            "未能在最新内容中定位 old_text 的锚点行，请 read_file 重读该区域后再编辑。";
+    public static final String EDIT_STALE_NEAR_HEAD = "\nold_text 附近最新内容：\n";
+    public static final String EDIT_STALE_NEAR_TAIL =
+            "\n请直接据此重写 old_text/new_text 后再次 edit_file，不必整文件重读。";
+    /** 陈旧但目标区间没被碰到 → 已在最新内容上自动重放成功，只留一句痕。 */
+    public static final String EDIT_REPLAYED_NOTE = "（注：期间文件有其它改动，已在最新内容上重放本次替换）";
+    /** 等锁成功后留痕：%f = 等待秒数。仅超过提示阈值才追加。 */
+    public static final String EDIT_WAITED_NOTE = "，等待并发写 %1$.1fs";
+    /**
+     * 同文件被别的写者占住、等满预算仍拿不到锁。%d = 已等待秒数，%s = 对面会话，
+     * %d = 对面持锁秒数，%d = 文件多久没再变化。文案必须给出「别再盲目重试」的判据，
+     * 否则模型会连着撞同一把锁，白烧几轮往返。
+     */
+    public static final String EDIT_BUSY =
+            "该文件正被并发写入，等待 %d 秒仍未拿到写锁 (ERR_EDIT_BUSY)。"
+                    + "占用者=%s（已持有 %d 秒），文件最后变化在 %d 秒前。";
+    public static final String EDIT_BUSY_OTHER_OWNER = "未知（可能是另一个 harness 进程或外部工具）";
+    public static final String EDIT_BUSY_SELF_UNKNOWN = "本进程内的另一个写者";
+    /** 等锁期间 run 被用户停止。 */
+    public static final String EDIT_CANCELLED = "已取消：等待文件写锁期间该会话被停止 (ERR_CANCELLED)，本次编辑未执行。";
+    public static final String WRITE_CANCELLED = "已取消：等待文件写锁期间该会话被停止 (ERR_CANCELLED)，本次写入未执行。";
     public static final String EDIT_NOT_FOUND = "未找到 old_text (ERR_EDIT_NOT_FOUND)。请先用 read_file 重读最新内容与缩进后再编辑。";
     public static final String EDIT_MULTI_MATCH =
             "模糊匹配到 %d 处 (ERR_EDIT_MULTI_MATCH)。请在 old_text 增加上下相邻行以保证唯一，或用 replace_all。";
@@ -257,7 +289,9 @@ public final class ToolPrompts {
 
     // ==================== question ====================
     public static final String QUESTION_DESCRIPTION =
-            "向人类提出澄清问题并等待回答。questions: [{question, header(≤30字符), options:[{label,description}], multiple}]";
+            "向人类提出澄清问题并等待回答。questions: [{question, header(≤30字符), options:[{label,description}], multiple}]"
+                    + "。一次可提多个问题：交互端会把它们列在同一屏、逐题收集，**全部答完并点提交后才返回**"
+                    + "（中途只答一部分不会放行）。所以相关的问题请一次问完，别拆成多次调用。";
     public static final String QUESTION_SCHEMA =
             "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\",\"items\":{\"type\":\"object\","
                     + "\"properties\":{\"question\":{\"type\":\"string\"},\"header\":{\"type\":\"string\"},"
@@ -267,6 +301,9 @@ public final class ToolPrompts {
     public static final String QUESTION_NO_GATEWAY = "question 网关未绑定（交互入口才启用）";
     public static final String QUESTION_ANSWERED_HEADER = "User has answered:\n";
     public static final String QUESTION_NO_ANSWER = "(无回答)";
+    /** 部分未答说明：%d = 未答题数，%d = 总题数。 */
+    public static final String QUESTION_PARTIAL_NOTE
+            = "\n注意：其中 %d/%d 题没有得到回答，请就这些点自行给出保守假设并明确告知用户，不要当作已确认。";
     public static final String QUESTION_DENIED_OR_TIMEOUT = "提问被拒绝或超时，请基于已有信息决策或优雅收尾";
 
     // ==================== read_skill ====================

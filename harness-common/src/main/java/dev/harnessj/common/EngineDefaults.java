@@ -36,6 +36,12 @@ public final class EngineDefaults {
      */
     public static final long DEF_APPROVAL_TIMEOUT_MS = 900_000L;
     /**
+     * 提问等待上限（毫秒）。与审批同取值：一次 question 可含 N 题，人要逐题读选项再答，
+     * 旧的 120s（CliDefaults 遗留值）在多题下必然踩空，而超时=这一轮白跑。
+     * 可由环境变量 HARNESS_QUESTION_TIMEOUT_MS 覆盖。
+     */
+    public static final long DEF_QUESTION_TIMEOUT_MS = 900_000L;
+    /**
      * 审批到期前多久再提醒一次（前端据此弹系统通知 / 标题闪烁）。
      */
     public static final long DEF_APPROVAL_REMIND_LEAD_MS = 60_000L;

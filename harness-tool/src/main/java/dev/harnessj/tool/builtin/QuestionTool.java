@@ -38,9 +38,18 @@ public final class QuestionTool implements BaseTool {
             List<String> answers = gateway.ask(ctx.callId(), ctx.sessionId(), qs);
             StringBuilder sb = new StringBuilder(ToolPrompts.QUESTION_ANSWERED_HEADER);
             var qsNode = ctx.args().get("questions");
+            int missing = 0;
             for (int i = 0; i < qsNode.size(); i++) {
+                String a = i < answers.size() ? answers.get(i) : null;
+                // 空串也要显式标出来：等待已收齐才唤醒，出现空值只可能是超时兜底或用户主动跳过，
+                // 模型必须知道这一题没答案，不能拿空字符串当"用户同意了"继续往下做。
+                boolean blank = a == null || a.isBlank();
+                if (blank) missing++;
                 sb.append(qsNode.get(i).path("question").asText()).append(" = ")
-                        .append(i < answers.size() ? answers.get(i) : ToolPrompts.QUESTION_NO_ANSWER).append('\n');
+                        .append(blank ? ToolPrompts.QUESTION_NO_ANSWER : a).append('\n');
+            }
+            if (missing > 0 && missing < qsNode.size()) {
+                sb.append(ToolPrompts.QUESTION_PARTIAL_NOTE.formatted(missing, qsNode.size()));
             }
             return ToolOutput.ok(sb.toString().strip());
         } catch (InterruptedException e) {

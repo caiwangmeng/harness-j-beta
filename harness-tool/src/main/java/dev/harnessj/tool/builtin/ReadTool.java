@@ -126,7 +126,13 @@ public final class ReadTool implements BaseTool {
         int offset = Math.max(1, ctx.integer("offset", 1));
         int limit = ctx.integer("limit", DEFAULT_LIMIT);
 
-        List<String> lines = Files.readAllLines(resolved, StandardCharsets.UTF_8);
+        // 一次读全文：raw 用于登记 CAS 基准（必须与 EditTool 的 Files.readString 同一口径，
+        // 否则 hash 永远对不上，闸门会 100% 误判 stale），行视图再从 raw 切。
+        String raw = Files.readString(resolved, StandardCharsets.UTF_8);
+        // 登记「本会话读过此文件」的基准摘要。原实现里 recordRead 从没被调用过，
+        // 导致 EditTool 的 CAS 分支恒假 —— 多会话并发写同一文件是静默覆盖而非报错。
+        FileStates.recordRead(ctx.sessionId(), resolved, raw);
+        List<String> lines = FileStates.linesOf(raw);
         int total = lines.size();
         StringBuilder sb = new StringBuilder();
         int bytes = 0;

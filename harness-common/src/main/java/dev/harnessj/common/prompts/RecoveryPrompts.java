@@ -10,7 +10,19 @@ public final class RecoveryPrompts {
 
     public static final String EDIT_NOT_FOUND = "请先用 read_file 重读最新内容与缩进，再重试 edit_file。";
     public static final String EDIT_MULTI_MATCH = "在 old_text 中增加上下相邻行以保证唯一，或设置 replace_all。";
-    public static final String STALE_CONTENT = "文件已被外部改动，先 read_file 再 edit_file，勿基于旧内容编辑。";
+    public static final String STALE_CONTENT =
+            "错误里已附目标区间最新片段：据此重写 old_text 后直接再 edit_file 即可，"
+                    + "不要整文件重读（白烧 token）；锚点行找不到时才 read_file 该区域。";
+    /**
+     * 同文件并发写、等锁超时。关键是把「继续重试」和「换路」分开指：
+     * 对面还活着就等一轮再来，文件早就没动说明是残留/跨进程占用，重试只会一直撞。
+     */
+    public static final String EDIT_BUSY =
+            "同一文件被并发写占用。先判断：文件最后变化若在 10 秒内 → 对面还在写，"
+                    + "先做别的不依赖该文件的改动，隔 30-60 秒再重试本次编辑；"
+                    + "若已几十秒没变化 → 多半是其它 harness 进程或外部工具在写，"
+                    + "别再重试（会反复撞同一把锁），改用 bash 明确改该文件，或提示用户错开这两个会话。"
+                    + "根治办法是给并发会话指定不同工作目录/worktree。";
     public static final String FILE_NOT_FOUND = "勿凭空猜路径，先用 glob（如 pattern=\"**/文件名片段*\"）或 read_file 列目录确认结构。";
     public static final String NO_SUCH_FILE = "先用 glob 按名字找，或 read_file 传目录看一层，别用 bash find 扫盘。";
     public static final String PERMISSION_DENIED = "检查工作区权限限制，或换一个可写位置。";

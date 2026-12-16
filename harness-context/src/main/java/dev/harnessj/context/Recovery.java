@@ -32,6 +32,7 @@ public final class Recovery {
         if (err.contains("ERR_EDIT_NOT_FOUND")) return RecoveryPrompts.EDIT_NOT_FOUND;
         if (err.contains("ERR_EDIT_MULTI_MATCH")) return RecoveryPrompts.EDIT_MULTI_MATCH;
         if (err.contains("ERR_STALE_CONTENT")) return RecoveryPrompts.STALE_CONTENT;
+        if (err.contains("ERR_EDIT_BUSY")) return RecoveryPrompts.EDIT_BUSY;
         if (err.contains("ERR_FILE_NOT_FOUND")) return RecoveryPrompts.FILE_NOT_FOUND;
         if (err.contains("no such file or directory")) return RecoveryPrompts.NO_SUCH_FILE;
         if (err.contains("permission denied")) return RecoveryPrompts.PERMISSION_DENIED;

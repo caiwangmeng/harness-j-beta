@@ -177,6 +177,54 @@ public class IntegrationCheck {
         ok(st9.messages("s9").stream().anyMatch(m -> m.isObservation() && m.text().contains("方案A")),
                 "question 工具挂起-唤醒回灌答案");
 
+        // 9b. 多题必须答齐才唤醒（防"点一题就跑"回归）
+        EventBus bus9b = new EventBus();
+        var qm9b = new QuestionManager(bus9b);
+        String threeQs = "[{\"question\":\"选A?\"},{\"question\":\"选B?\"},{\"question\":\"选C?\"}]";
+        var got9b = new java.util.concurrent.atomic.AtomicReference<List<String>>();
+        var woke9b = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread asker = new Thread(() -> {
+            try {
+                got9b.set(qm9b.ask(Ctx.background(), "rq1", "s9b", threeQs, 5_000));
+                woke9b.set(true);
+            } catch (InterruptedException bad) {
+                got9b.set(List.of("interrupted"));
+            }
+        });
+        asker.start();
+        Thread.sleep(200);
+        boolean first = qm9b.resolve("rq1", List.of("甲"));                 // 只答第 1 题
+        Thread.sleep(200);
+        boolean second = qm9b.resolve("rq1", List.of("", "乙"));            // 补第 2 题（按题序对齐）
+        Thread.sleep(200);
+        ok(!first && !second && !woke9b.get(), "多题只答部分时不唤醒引擎线程");
+        ok(qm9b.remaining("rq1") == 1, "remaining 正确反映还差 1 题（实测 " + qm9b.remaining("rq1") + "）");
+        ok(qm9b.snapshot("s9b").size() == 1 && qm9b.snapshot("s9b").get(0).answered() == 2,
+                "snapshot 可重放挂起提问与作答进度");
+        boolean third = qm9b.resolve("rq1", List.of("", "", "丙"));         // 答完最后一题
+        asker.join(3_000);
+        ok(third && woke9b.get() && List.of("甲", "乙", "丙").equals(got9b.get()),
+                "答齐全部问题才唤醒且按题序回灌（" + got9b.get() + "）");
+
+        // 9c. 顺序补位（CLI /answer 一次一条）+ 空 questions 兜底为 1 题
+        var qm9c = new QuestionManager(new EventBus());
+        var woke9c = new java.util.concurrent.atomic.AtomicBoolean();
+        var got9c = new java.util.concurrent.atomic.AtomicReference<List<String>>();
+        Thread askerC = new Thread(() -> {
+            try {
+                got9c.set(qm9c.ask(Ctx.background(), "rq2", "s9c", "[]", 5_000));
+                woke9c.set(true);
+            } catch (InterruptedException bad) {
+                got9c.set(List.of("interrupted"));
+            }
+        });
+        askerC.start();
+        Thread.sleep(200);
+        boolean c1 = qm9c.answerNext("rq2", "唯一答案");
+        askerC.join(3_000);
+        ok(c1 && woke9c.get() && got9c.get().size() == 1 && "唯一答案".equals(got9c.get().get(0)),
+                "空 questions 兜底 1 题，answerNext 顺序补位即唤醒并回灌（" + got9c.get() + "）");
+
         // 10. snapshot track + revert（撤销最后一轮）
         Path repo = Files.createTempDirectory("snap");
         ShadowGit git = new ShadowGit(repo, tmp.resolve("snapdata"));

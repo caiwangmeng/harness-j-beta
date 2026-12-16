@@ -87,7 +87,10 @@ public final class Assemble {
             }
         }));
         QuestionManager questions = new QuestionManager(bus);
-        registry.register(new QuestionTool((id, sid, qs) -> questions.ask(dev.harnessj.ctx.Ctx.background(), id, sid, qs, CliDefaults.DEF_QUESTION_TIMEOUT_MS)));
+        // 提问等待必须 ≥ 人能读完 N 题选项并逐题作答的时间：旧值 120s 写死在 CliDefaults，
+        // 多题场景一超时引擎就带着半截答案继续跑（表现为"没答完就开始"）。与审批同源可配。
+        long questionTimeout = longConf("HARNESS_QUESTION_TIMEOUT_MS", EngineDefaults.DEF_QUESTION_TIMEOUT_MS);
+        registry.register(new QuestionTool((id, sid, qs) -> questions.ask(dev.harnessj.ctx.Ctx.background(), id, sid, qs, questionTimeout)));
         registry.register(new ReadSkillTool());
         registry.register(new WebFetchTool());   // P0：网页抓取收口（替代 bash curl 试探）
         TaskTool taskTool = new TaskTool();

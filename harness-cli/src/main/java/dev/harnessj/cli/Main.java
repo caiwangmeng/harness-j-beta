@@ -282,8 +282,15 @@ public final class Main {
             return true;
         }
         if (line.startsWith("/answer ")) {
+            // 一次提问可含 N 题：这里按"顺序补位"填入下一个未答槽位，答完最后一题才唤醒引擎。
+            // 旧实现一次 resolve 就 complete，等于用户答第 1 题任务就开跑了。
             String[] f = line.split("\\s+", 3);
-            app.questions().resolve(f[1], List.of(f.length > 2 ? f[2] : ""));
+            String id = f[1];
+            boolean done = app.questions().answerNext(id, f.length > 2 ? f[2] : "");
+            int left = app.questions().remaining(id);
+            System.out.println(done ? "[answer] 已收齐，继续执行"
+                    : left > 0 ? "[answer] 已记录，还剩 " + left + " 题：/answer " + id + " <答案>"
+                    : "[answer] 该提问已结束（超时/取消）");
             return true;
         }
         return false;

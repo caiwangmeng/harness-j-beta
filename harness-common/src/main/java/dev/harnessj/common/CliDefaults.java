@@ -64,8 +64,6 @@ public final class CliDefaults {
     public static final String DEF_ANTHROPIC_URL_HINT = "anthropic";
     /** SQLite 文件名。 */
     public static final String DEF_DB_FILE = "harness.db";
-    /** 提问等待超时（毫秒）。 */
-    public static final long DEF_QUESTION_TIMEOUT_MS = 120_000L;
     /** 引擎运行超时（毫秒）。 */
     public static final long DEF_RUN_TIMEOUT_MS = 120_000L;
 

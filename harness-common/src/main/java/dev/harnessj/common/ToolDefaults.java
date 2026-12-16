@@ -52,6 +52,22 @@ public final class ToolDefaults {
     /** 近似候选最多条数。 */
     public static final int DEF_SUGGEST_MAX = 3;
 
+    // ---- edit / write（多会话并发写同一文件）----
+    /**
+     * 同文件写锁的最长等待（毫秒）。默认 60s：够把「另一个会话正在写这个文件」这类
+     * 毫秒级竞争完全吸收在进程内（零 token 成本），又不至于像无限等那样把一个卡死的
+     * run 拖成整轮静默暴死。实测 45s 与 60s 差别不大，取与 approvalTimeout 同量级好记。
+     */
+    public static final long DEF_EDIT_LOCK_WAIT_MS = 60_000L;
+    /** 等待预算上限（环境变量调大也不超过它，防排障变量把写路径永久挂死）。 */
+    public static final long DEF_EDIT_LOCK_WAIT_MAX_MS = 300_000L;
+    /** 单次 tryLock 轮询步长（毫秒）。要短：停止按钮点下去得在这么久了结等待。 */
+    public static final long DEF_EDIT_LOCK_POLL_MS = 500L;
+    /** 判定「冲突方仍在活跃写入」的 mtime 新鲜窗口（毫秒）：mtime 在此窗口内变过就算活跃。 */
+    public static final long DEF_EDIT_BUSY_ACTIVE_WINDOW_MS = 10_000L;
+    /** 等锁超过这个时长（毫秒）才在成功回执里留痕：毫秒级竞争不值得花 token。 */
+    public static final long DEF_EDIT_WAIT_NOTE_MS = 2_000L;
+
     // ---- glob / grep（ripgrep 检索）----
     /** glob 结果上限（对齐 OC glob.ts:49）。 */
     public static final int DEF_SEARCH_GLOB_LIMIT = 100;

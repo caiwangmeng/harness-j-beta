@@ -6,6 +6,7 @@ import dev.harnessj.event.EventBus;
 import dev.harnessj.event.Events;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -250,6 +251,35 @@ public final class ApprovalManager {
 
     public int pendingCount() {
         return pending.size();
+    }
+
+    /**
+     * 某会话挂起的审批数（入口层算"在等你"角标用）。
+     *
+     * @param sessionId null/空 = 全部会话
+     */
+    public int pendingCount(String sessionId) {
+        return snapshot(sessionId).size();
+    }
+
+    /**
+     * 按会话聚合的挂起审批数（一次遍历得出，供 {@code /api/sessions}、{@code /api/waiting} 用）。
+     *
+     * <p>不做逐会话调 {@link #pendingCount(String)}：那是每问一次就全表扫一遍，会话数一多，
+     * 前端几秒一次的侧栏轮询会把 pending 表扫成热点。
+     *
+     * <p>返回值<b>含</b> {@code sub-*}（子智能体会话）——本类不做归因判断，交给入口层决定怎么展示。
+     * 注意子智能体复用同一个 ApprovalManager 且 Session 里没有 parentSessionId 字段，
+     * 所以 {@code sub-*} 的挂起审批无法折算到父会话；入口层把它单列成 orphan 计数提示出来（见
+     * {@code ServeCommand} 的 {@code /api/waiting}），而不是静默烂到超时。
+     */
+    public Map<String, Integer> counts() {
+        Map<String, Integer> out = new HashMap<>();
+        for (Pending p : pending.values()) {
+            if (p.sessionId() == null) continue;
+            out.merge(p.sessionId(), 1, Integer::sum);
+        }
+        return out;
     }
 
     /**

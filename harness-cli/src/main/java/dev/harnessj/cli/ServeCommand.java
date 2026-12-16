@@ -10,6 +10,7 @@ import dev.harnessj.multiinput.AsrEngine;
 import dev.harnessj.multiinput.AsrFactory;
 import dev.harnessj.multiinput.Audio;
 import dev.harnessj.permission.ApprovalManager;
+import dev.harnessj.permission.QuestionManager;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.MessageJson;
 import dev.harnessj.store.Session;
@@ -48,7 +49,8 @@ import java.util.concurrent.TimeUnit;
  * POST /api/workdir {session,workdir}  指定/切换会话工作目录（可反复；运行中拒绝）
  * POST /api/rename {session,title}     会话改名（可反复；以用户指定为准）
  * POST /approve {id,decision:once|always|reject,tool?}
- * POST /answer {id,answers:[..]}
+ * POST /answer {id,answers:[..]|answer,session?}  按题序累加；收齐全部问题才唤醒引擎
+ * GET  /api/pending?session=   挂起审批 pending[] + 挂起提问 questions[]（可重放）
  * GET  /event[?session=]    SSE 流（TextDelta/ThinkingDelta/ToolCallStarted/Done、PermissionAsked/RunDone...）
  * </pre>
  */
@@ -144,6 +146,11 @@ public final class ServeCommand {
         return s.id() != null && !s.id().startsWith(CliDefaults.DEF_SUB_SESSION_PREFIX);
     }
 
+    /** 同上但按 id 判断：挂起表里只有 sessionId，没有 Session 对象可查。 */
+    private static boolean isUserSessionId(String sid) {
+        return sid != null && !sid.isEmpty() && !sid.startsWith(CliDefaults.DEF_SUB_SESSION_PREFIX);
+    }
+
     private static String suffix(Path f) {
         String n = f.getFileName().toString();
         int i = n.lastIndexOf('.');
@@ -201,6 +208,29 @@ public final class ServeCommand {
 
     private static String esc(String s) {
         return s == null ? "" : s.replace("\"", "'").replace("\n", " ");
+    }
+
+    /**
+     * JSON 字符串字面量（含引号）。questionsJson 本身就是 JSON 文本，用 esc() 会把引号换成
+     * 单引号、换行压成空格 → 前端 JSON.parse 直接失败，重建出来的卡片是空的。必须正式转义。
+     */
+    private static String jsonStr(String s) {
+        try {
+            return M.writeValueAsString(s == null ? "" : s);
+        } catch (Exception bad) {
+            return "\"\"";
+        }
+    }
+
+    /** 字符串数组的 JSON 片段（不含外层方括号）。 */
+    private static String jsonList(List<String> vs) {
+        if (vs == null || vs.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < vs.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(jsonStr(vs.get(i)));
+        }
+        return sb.toString();
     }
 
     /**
@@ -264,17 +294,63 @@ public final class ServeCommand {
             }
             StringBuilder sb = new StringBuilder("[");
             boolean first = true;
+            // 挂起项按会话聚合一次即可：原先逐会话查要全表扫 2N 遍，侧栏轮询会把它打成热点
+            Map<String, Integer> waitA = app.approvals().counts();
+            Map<String, Integer> waitQ = app.questions().counts();
             for (Session s : app.store().listSessions()) {
                 if (!isUserSession(s)) continue;
                 if (!first) sb.append(',');
                 first = false;
+                // waiting = 审批数 + 提问数。缺了它，页面停在 A 会话时 B 会话的 question
+                // 卡片推不到（SSE 按会话过滤）也查不到，人根本不知道有任务在等自己答完。
+                int wa = waitA.getOrDefault(s.id(), 0);
+                int wq = waitQ.getOrDefault(s.id(), 0);
                 sb.append("{\"id\":\"").append(s.id()).append("\",\"title\":\"").append(esc(s.title()))
                         .append("\",\"workdir\":\"").append(esc(s.workDir()))
                         .append("\",").append(usageJson(s))
                         .append(",").append(ctxJson(s.id()))
+                        .append(",\"waiting\":").append(wa + wq)
+                        .append(",\"waitingApprovals\":").append(wa)
+                        .append(",\"waitingQuestions\":").append(wq)
                         .append(",\"updated\":\"").append(s.updatedAt()).append("\"}");
             }
             json(ex, 200, sb.append(']').toString());
+        });
+
+        // 侧栏角标专用：比 /api/sessions 轻得多（不查 store、不算 ctx），供前端几秒一次轮询。
+        // 为什么轮询而不是靠 SSE：SSE 的 clients filter 按 sessionId 匹配事件文本，页面停在 A 会话
+        // 就收不到 B 会话的 PermissionAsked/QuestionAsked（服务端也不重送），跨会话感知只能靠拉。
+        server.createContext("/api/waiting", ex -> {
+            Map<String, Integer> a = app.approvals().counts();
+            Map<String, Integer> q = app.questions().counts();
+            java.util.Set<String> sids = new java.util.LinkedHashSet<>(a.keySet());
+            sids.addAll(q.keySet());
+            StringBuilder sb = new StringBuilder("{\"sessions\":{");
+            boolean first = true;
+            int total = 0;
+            int orphan = 0;
+            for (String sid : sids) {
+                if (sid == null || sid.isEmpty()) continue;
+                int wa = a.getOrDefault(sid, 0);
+                int wq = q.getOrDefault(sid, 0);
+                // 子智能体（sub-*）复用同一个 ApprovalManager 会发审批，但 Session 里没有
+                // parentSessionId 可回溯，既进不了会话列表也无法折算到父会话（/api/pending 按
+                // 精确 sid 查也查不到）→ 这类挂起在页面上无主。这里如实计入 orphan 并在
+                // 侧栏提示，至少不再静默烂到超时。批准仍需回 CLI 用 /approve <id>。
+                if (!isUserSessionId(sid)) {
+                    orphan += wa + wq;
+                    continue;
+                }
+                if (!first) sb.append(',');
+                first = false;
+                total += wa + wq;
+                sb.append(jsonStr(sid)).append(":{\"approvals\":").append(wa)
+                        .append(",\"questions\":").append(wq).append(",\"total\":").append(wa + wq).append('}');
+            }
+            sb.append("},\"total\":").append(total)
+                    .append(",\"orphan\":").append(orphan)
+                    .append(",\"serverNow\":").append(System.currentTimeMillis()).append('}');
+            json(ex, 200, sb.toString());
         });
 
         server.createContext("/api/stats", ex -> {
@@ -352,6 +428,8 @@ public final class ServeCommand {
             }
             thinking.remove(sid);
             stopped.remove(sid);
+            // 该会话的文件 CAS 基准一并清掉：不然删掉的会话条目会一直攒在进程级表里
+            dev.harnessj.tool.builtin.FileStates.forgetSession(sid);
             json(ex, 200, "{\"deleted\":" + app.store().deleteSession(sid) + ",\"session\":\"" + esc(sid) + "\"}");
         });
 
@@ -422,6 +500,8 @@ public final class ServeCommand {
             Ctx c = active.remove(sid);
             if (c != null) c.cancel("ui-stop");
             app.approvals().cancelSession(sid, "任务已停止");
+            // 挂起中的提问也要停：否则 question 工具线程一直 park 到超时，run 不会真正结束。
+            app.questions().cancelSession(sid, "任务已停止");
             json(ex, 200, "{\"stopped\":" + (c != null) + "}");
         });
 
@@ -481,7 +561,26 @@ public final class ServeCommand {
                         .append(",\"deadlineAt\":").append(p.deadlineAt()).append('}');
             }
             // serverNow：前端据此折算时钟偏移，避免客户端时间不准把倒计时算成负数直接作废。
-            sb.append("],\"count\":").append(ps.size())
+            sb.append("],\"count\":").append(ps.size());
+            // 挂起提问一并重放：提问与审批同样只在 SSE 里推一次，刷新/切走再切回必须能重建卡片，
+            // 否则用户看不到待答问题 → 120s 超时 → 半截答案被当"已答完"喂回模型（本轮白跑）。
+            sb.append(",\"questions\":[");
+            List<QuestionManager.PendingQuestion> qList = app.questions().snapshot(sid);
+            for (int i = 0; i < qList.size(); i++) {
+                QuestionManager.PendingQuestion q = qList.get(i);
+                if (i > 0) sb.append(',');
+                sb.append("{\"id\":\"").append(esc(q.requestId()))
+                        .append("\",\"session\":\"").append(esc(q.sessionId()))
+                        // questionsJson 里是模型原话，必然带换行与引号：走 JSON 转义，不能只用 esc() 糊掉
+                        .append("\",\"questionsJson\":").append(jsonStr(q.questionsJson()))
+                        // 已答内容一并回传：刷新页面后回填勾选，用户不必从头再答一遍
+                        .append(",\"answers\":[").append(jsonList(q.answers())).append(']')
+                        .append(",\"answered\":").append(q.answered())
+                        .append(",\"total\":").append(q.total())
+                        .append(",\"askedAt\":").append(q.askedAt())
+                        .append(",\"deadlineAt\":").append(q.deadlineAt()).append('}');
+            }
+            sb.append("],\"questionCount\":").append(qList.size())
                     .append(",\"serverNow\":").append(System.currentTimeMillis()).append('}');
             json(ex, 200, sb.toString());
         });
@@ -490,8 +589,24 @@ public final class ServeCommand {
             JsonNode b = body(ex);
             var answers = new java.util.ArrayList<String>();
             b.path("answers").forEach(a -> answers.add(a.asText()));
-            app.questions().resolve(b.path("id").asText(), answers);
-            json(ex, 200, "{\"answered\":true}");
+            String id = b.path("id").asText("");
+            // 越权校验同 /api/approve：别的会话不能替本会话作答。
+            String caller = b.path("session").asText("");
+            String owner = app.questions().owner(id);
+            if (!caller.isBlank() && owner != null && !caller.equals(owner)) {
+                log.warn("拒绝跨会话作答 id={} caller={} owner={}", id, caller, owner);
+                json(ex, 403, "{\"answered\":false,\"complete\":false,\"error\":\"该提问属于其它会话\"}");
+                return;
+            }
+            // 收齐才唤醒：只答了部分问题时 resolve 返回 false，引擎线程继续挂着等（这正是本次修复点）。
+            boolean existed = app.questions().owner(id) != null;
+            boolean complete = answers.isEmpty()
+                    ? app.questions().answerNext(id, b.path("answer").asText(""))
+                    : app.questions().resolve(id, answers);
+            int remaining = app.questions().remaining(id);
+            // answered=false = 该提问已终结（超时/被停止/重复提交），页面据此收起僵尸卡片
+            json(ex, 200, "{\"answered\":" + existed + ",\"complete\":" + complete
+                    + ",\"remaining\":" + remaining + "}");
         });
 
         Map<LinkedBlockingQueue<String>, String> clients = new ConcurrentHashMap<>();

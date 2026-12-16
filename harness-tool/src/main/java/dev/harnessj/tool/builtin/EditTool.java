@@ -6,9 +6,11 @@ import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.tool.BaseTool;
 import dev.harnessj.tool.ToolOutput;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 /**
  * edit_file：多级模糊匹配，把容错做在工具底层吸收 LLM 缩进/换行幻觉。[JC F-07][详细设计 §5.2]
@@ -111,18 +113,47 @@ public final class EditTool implements BaseTool {
         if (!Files.exists(resolved))
             return ToolOutput.error(String.format(ToolPrompts.EDIT_FILE_NOT_FOUND, resolved));
 
-        String content = Files.readString(resolved, StandardCharsets.UTF_8);
-
-        // CAS：read 后文件被外部改动 → 拒绝盲写。[OC core/tool/edit.ts:191]
-        if (FileStates.wasRead(resolved) && !FileStates.unchangedSinceRead(resolved, content)) {
-            return ToolOutput.error(ToolPrompts.EDIT_STALE);
+        final String sid = ctx.sessionId();
+        FileStates.LockResult<ToolOutput> lr;
+        try {
+            lr = FileStates.withPathLock(ctx.ctx(), sid, resolved,
+                    () -> applyEdit(resolved, sid, oldText, newText, all));
+        } catch (InterruptedException gone) {
+            // 等锁期间用户点了停止：这不是错误，别把它伪装成 ERR_EDIT_BUSY 让模型再去"重试"
+            return ToolOutput.error(ToolPrompts.EDIT_CANCELLED);
         }
+        if (lr.busy()) return ToolOutput.error(FileStates.busyText(resolved, lr.waitedMs()));
+        ToolOutput out = lr.value();
+        // 真等过（>= 提示阈值）才在回执里留痕：常见毫秒级竞争不值得花 token
+        if (!out.isError() && lr.waitedMs() >= dev.harnessj.common.ToolDefaults.DEF_EDIT_WAIT_NOTE_MS) {
+            out = ToolOutput.ok(out.output() + String.format(ToolPrompts.EDIT_WAITED_NOTE, lr.waitedMs() / 1000.0));
+        }
+        return out;
+    }
+
+    /**
+     * 锁内完成「读盘 → 匹配 → 写回」，整段原子，别的会话/批次看不到中间态。
+     *
+     * <p>CAS 语义相对原实现做了关键改动：陈旧不再一律拒写，而是<b>先在最新内容上重试匹配</b>——
+     * old_text 仍唯一命中就说明外部改动没碰到目标区间，直接落上（乐观重放），一次额外轮次都不产生。
+     * 只有目标区间真被改掉/变得不唯一时才报 ERR_EDIT_STALE，且把最新片段一并带回，
+     * 让模型免掉一次 read_file 全量重读就能重编。[OC core/tool/edit.ts:191][详细设计 §374]
+     */
+    private ToolOutput applyEdit(Path resolved, String sid, String oldText, String newText, boolean all)
+            throws IOException {
+        String content = Files.readString(resolved, StandardCharsets.UTF_8);
+        boolean stale = FileStates.wasRead(sid, resolved) && !FileStates.unchangedSinceRead(sid, resolved, content);
 
         MatchResult mr = ladder(content, oldText);
         if (mr.count == 0) {
-            return ToolOutput.error(ToolPrompts.EDIT_NOT_FOUND);
+            // 陈旧 + 找不到 → 是并发改动吃掉了目标区间，报 STALE（比 NOT_FOUND 更准，救援方向也不同）
+            return stale
+                    ? ToolOutput.error(staleText(resolved, content, oldText))
+                    : ToolOutput.error(ToolPrompts.EDIT_NOT_FOUND);
         }
         if (mr.count > 1 && !all) {
+            // 歧义是"不知道改哪一处"，与陈旧是两回事；这里报 STALE 会把救援方向带偏。
+            // 但陈旧时不附带区间窗口：多处命中让"附近内容"失去定位意义，白占 token。
             return ToolOutput.error(String.format(ToolPrompts.EDIT_MULTI_MATCH, mr.count));
         }
         // 阶梯可能归一化了行尾/空白：命中来自哪档就在哪个基准串上替换。
@@ -136,10 +167,76 @@ public final class EditTool implements BaseTool {
         } else {
             result = base.substring(0, mr.first) + newText + base.substring(mr.first + mr.matchLen);
         }
-        Files.writeString(resolved, result, StandardCharsets.UTF_8);
-        FileStates.markChanged(resolved, result);
-        return ToolOutput.ok(String.format(ToolPrompts.EDIT_OK_TMPL, mr.level));
+        FileStates.writeAtomicUtf8(resolved, result);
+        FileStates.markChanged(sid, resolved, result);
+        String note = stale ? ToolPrompts.EDIT_REPLAYED_NOTE : "";
+        return ToolOutput.ok(String.format(ToolPrompts.EDIT_OK_TMPL, mr.level) + note);
     }
+
+    /**
+     * 陈旧且目标区间已被改动：给出「谁改了 + 现在长什么样」的可直接重编证据。
+     *
+     * <p>刻意不把整个文件贴回来（一次 read_file 全量重读要 8~15K token），只用 old_text
+     * 的首个非空锚点行定位，命中就带 ±{@value #STALE_CONTEXT_PAD} 行窗口。
+     */
+    private static String staleText(Path resolved, String content, String oldText) {
+        long ageSec = Math.max(0, (System.currentTimeMillis() - FileStates.mtimeMs(resolved)) / 1000);
+        List<String> cons = FileStates.linesOf(content);
+        StringBuilder sb = new StringBuilder(String.format(ToolPrompts.EDIT_STALE, ageSec, cons.size()));
+        int at = anchorLine(content, oldText, cons);
+        if (at < 0) {
+            sb.append(ToolPrompts.EDIT_STALE_NO_ANCHOR);
+        } else {
+            sb.append(ToolPrompts.EDIT_STALE_NEAR_HEAD).append(window(cons, at, STALE_CONTEXT_PAD))
+                    .append(ToolPrompts.EDIT_STALE_NEAR_TAIL);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 找 old_text 在最新内容里的锚点行下标（0-based）。
+     *
+     * <p>取「最长的非空行」而不是首行——首行常是纯符号或空行，满文件都是命中，反而误导。
+     * 行口径用 {@link FileStates#linesOf}，与 read_file 显示的行号严格一致，
+     * 否则模型按提示里的行号写 old_text 会持续 EDIT_NOT_FOUND。
+     */
+    private static int anchorLine(String content, String oldText, List<String> cons) {
+        String best = "";
+        for (String o : FileStates.linesOf(oldText)) {
+            String t = o.strip();
+            // 至少 6 个非空白字符才具备定位价值
+            if (t.replaceAll("\\s", "").length() >= 6 && t.length() > best.length()) best = t;
+        }
+        if (best.isEmpty()) return -1;
+        int exact = -1, fuzzy = -1;
+        for (int i = 0; i < cons.size(); i++) {
+            String c = cons.get(i);
+            if (c.equals(best)) {
+                exact = i;
+                break;
+            }
+            if (fuzzy < 0 && c.strip().equals(best)) fuzzy = i;
+        }
+        return exact >= 0 ? exact : fuzzy;
+    }
+
+    /** 以 at 为中心取 ±pad 行，带行号前缀（与 read_file 同格式，模型不用换读法）。 */
+    private static String window(List<String> cons, int at, int pad) {
+        int from = Math.max(0, at - pad);
+        int to = Math.min(cons.size() - 1, at + pad);
+        StringBuilder sb = new StringBuilder();
+        for (int i = from; i <= to; i++) {
+            String ln = cons.get(i);
+            if (ln.length() > dev.harnessj.common.ToolDefaults.DEF_READ_MAX_LINE_LENGTH) {
+                ln = ln.substring(0, dev.harnessj.common.ToolDefaults.DEF_READ_MAX_LINE_LENGTH) + "...";
+            }
+            sb.append(sb.length() > 0 ? "\n" : "").append(i + 1).append(": ").append(ln);
+        }
+        return sb.toString();
+    }
+
+    /** 陈旧窗口半径：够看清被改动的那段，又不至于变成一次迷你 read_file。 */
+    private static final int STALE_CONTEXT_PAD = 4;
 
     private record MatchResult(int count, int first, int matchLen, String level, String normalizedContent,
                                String normalizedOld) {
