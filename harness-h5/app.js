@@ -375,11 +375,52 @@ function goBottom() {       // 只滚，不改 pinned 意图
   lastSetTop = streamEl.scrollTop;   // 取回写值（内容不足时会被浏览器夹到最大值）
   syncJumpBtn();
 }
-function stick() { state.pinned = true; goBottom(); }   // 用户主动发送/切会话/载入历史
+function stick() { state.pinned = true; settleBottom(); }   // 用户主动发送/切会话/载入历史
 function autoScroll() { if (state.pinned) goBottom(); } // 各处仍调它；未贴底则完全不动
+
+/* ---------------- 贴底的「布局沉降期」(修：点会话/刷新后不停在最上面) ----------------
+ * content-visibility: auto（§4.6 P1，.wrap.turn 上）让刚插入、尚在视口外的轮次
+ * 先按 contain-intrinsic-size 估高（140px/轮），真实高度要等浏览器分帧铺开才长出来。
+ * 于是整屏重建那一刻 goBottom() 读到的 scrollHeight 只有一屏高（实测 610），
+ * scrollTop 被浏览器夹回 0；等高度长成 5620 之后，再没有任何人补这一刀 ——
+ * 结果就是"点一个会话，画面停在最上面，且因为 pinned 仍为 true，连 ↓最新 按钮都不显示"。
+ * 单个 requestAnimationFrame 兜不住：铺开要好几帧（实测 2500ms 后仍是 0）。
+ * 所以这里给一个有终止条件的沉降定时器，而不是把 cv 关掉（那会退回首屏卡顿）。 */
+const SETTLE_MS = 1500;      // 沉降期上限：超大页也够铺完，到点就收手
+const SETTLE_STILL = 3;      // 连续 N 帧高度不再变化 = 布局已沉降
+let settleRaf = 0, settleUntil = 0, settleH = -1, settleStill = 0, settleWrote = -1;
+function settleBottom(ms) {
+  if (!state.pinned) return;
+  settleUntil = Math.max(settleUntil, performance.now() + (ms || SETTLE_MS));
+  settleH = -1; settleStill = 0;
+  if (settleRaf) { goBottom(); settleWrote = streamEl.scrollTop; return; }
+  const step = () => {
+    settleRaf = 0;
+    // 用户上翻（scroll/wheel/touch 会把 pinned 置回 false）或沉降超时 → 交还控制权
+    if (!state.pinned || performance.now() > settleUntil) { settleUntil = 0; return; }
+    // 流式 pump 已经在逐帧贴底了，不必再叠一份（每帧两次 scrollHeight 读取 = 两次 reflow）
+    if (pump) { settleUntil = 0; return; }
+    goBottom();
+    settleWrote = streamEl.scrollTop;    // 记下游标写入值，供 scroll 监听区分程序/用户
+    const h = streamEl.scrollHeight;
+    settleStill = h === settleH ? settleStill + 1 : 0;
+    settleH = h;
+    if (settleStill >= SETTLE_STILL && gapBottom() <= 1) return;   // 已贴稳，收工
+    settleRaf = requestAnimationFrame(step);
+  };
+  goBottom();
+  settleWrote = streamEl.scrollTop;
+  settleRaf = requestAnimationFrame(step);
+}
+function stopSettle() {
+  if (settleRaf) { cancelAnimationFrame(settleRaf); settleRaf = 0; }
+  settleUntil = 0; settleH = -1; settleStill = 0; settleWrote = -1;
+}
 function syncJumpBtn() {
   const b = $('#bottom');
-  if (b) b.classList.toggle('hidden', state.pinned || gapBottom() <= 4);
+  // 兜底：原先只看 pinned，可 content-visibility 下"pinned=true 但根本没贴到底"是可能出现的
+  // （见 settleBottom 注释），那样连 ↓最新 入口都被藏掉，用户只能硬滚。故再加一条距离判定。
+  if (b) b.classList.toggle('hidden', (state.pinned && gapBottom() <= PIN_MARGIN) || gapBottom() <= 4);
 }
 /* scroll 是高频事件，而 nearBottom()/syncJumpBtn() 都要读 scrollHeight（每次触发 reflow）。
    合并到一帧一次：拖滚动条期间的 reflow 从几十次降到个位数（§1-8 / §4.6）。 */
@@ -388,6 +429,15 @@ streamEl.addEventListener('scroll', () => {
   if (lastSetTop >= 0 && Math.abs(streamEl.scrollTop - lastSetTop) <= 2) {
     lastSetTop = -1;                 // 程序自己滚的，忽略
     return;
+  }
+  // 沉降期内的 scroll 多数是我们逐帧写 scrollTop 的副产物，此时 lastSetTop 很可能已被
+  // 下一帧的更大目标值覆盖（回声匹配不上），照常重算会把"程序滚动"误判成"用户上翻"，
+  // 于是自己把 settleBottom 取消掉 —— 表现就是仍然停在上面。
+  // 但也不能无条件吞：拖滚动条只发 scroll 不发 wheel/touch，所以拿"我们最后写入的游标"
+  // 比对，对不上就是用户介入 → 正常走 pinned 重算并终止沉降。
+  if (settleRaf) {
+    if (Math.abs(streamEl.scrollTop - settleWrote) <= 2) { syncJumpBtn(); return; }
+    stopSettle();
   }
   if (scrollEval) return;
   scrollEval = requestAnimationFrame(() => {
@@ -1260,6 +1310,7 @@ const SUM = {                  // 摘要态阈值：与后端 maxChars（响应�
 
 function resetPager() {
   state.pager = { newest: 0, oldest: 0, hasMore: true, loading: false, pages: 0, capped: false, maxChars: 4000 };
+  stopSettle();   // 整屏要被换掉：上个会话遗留的沉降定时器若还在逐帧 goBottom，会把新画面甩乱
   state.pagerTotalTurns = 0;
   state.pagerTotalMsgs = 0;
   state.rawCache = new Map();
@@ -1506,6 +1557,8 @@ async function loadPage(mode) {
     const next = streamEl.scrollHeight - prevH + prevT;
     streamEl.scrollTop = next;
     lastSetTop = next;                    // 复用回声机制，别被 scroll 监听误判成"用户上翻"
+    // 用户在往上翻，贴底沉降到此为止：否则下一帧的 goBottom 会把刚锚好的位置甩回底部
+    stopSettle();
     // 页边界接缝的说明在 buildTurns 里已随 .turn.cont 一起给出，这里不再补标记
     // 熔断：游标没前进 = 翻页原地打转（IO 会反复命中，表现为页面直接卡死）
     if (!r.items.length || r.oldest >= p.oldest) {
@@ -1541,8 +1594,9 @@ async function loadPage(mode) {
     state.loadedMsgs = r.items.length;
     state.tailAt = performance.now();
     state.pinned = pinned;                // 重建期间的事件不得改写用户意图
-    if (state.pinned) goBottom();
-    requestAnimationFrame(() => { if (state.pinned) goBottom(); });  // 布局完成后再贴一次底
+    // 必须走 settleBottom 而不是裸 goBottom：见上方「布局沉降期」注释——
+    // content-visibility 下刚插入的轮次高度还没铺开，一次 scrollTop 会被夹回 0。
+    settleBottom();
   }
   paintPager();
   observeTop();
@@ -1580,7 +1634,7 @@ function legacyRenderAll(msgs) {
   state.loadedMsgs = msgs.length;
   state.pagerTotalMsgs = msgs.length;
   state.pinned = pinned;
-  if (state.pinned) goBottom();
+  settleBottom();
 }
 function addDivider(label) {
   ensureTurn().appendChild(el('divider', esc(label)));
@@ -1681,10 +1735,9 @@ async function refreshTail() {
   if (state.turnEl === last || !state.turnEl) state.turnEl = fresh;
   state.pager.newest = r.newest || state.pager.newest;
   state.tailAt = performance.now();
-  if (state.pinned) {
-    goBottom();
-    requestAnimationFrame(() => { if (state.pinned) goBottom(); });
-  }
+  // 尾轮是 replaceWith 换进去的新节点，同样吃 content-visibility 的延迟铺开
+  // （长回答里 diff/代码块撑高也在事后），一次 goBottom 会夹回旧位置。
+  settleBottom();
 }
 
 /* ---------------- 工作目录（当前会话，可反复指定） ---------------- */
