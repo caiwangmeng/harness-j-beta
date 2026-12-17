@@ -11,6 +11,7 @@ const state = {
   curBubble: null,     // 流式中的 assistant 文本节点
   curBuf: '',
   curThinking: null,
+  pendingText: '',   // TextDelta 到下一帧之间的增量缓冲（配合 insertAdjacentText 单次落地）
   raf: 0,
   stats: { turns: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, prompt: 0, hit: -1 },
   ctx: null,           // 上下文窗口快照（后台 ContextMeter 出数，见 /api/stats 的 ctx 与 ContextWindow 事件）
@@ -19,6 +20,18 @@ const state = {
   thinking: false,
   pinned: true,
   workdir: '',
+  pagerTotalTurns: 0,
+  pagerTotalMsgs: 0,
+  loadedMsgs: 0,
+  /* ---- 历史分页 / 渲染窗口（方案 §4.1）----
+   * pager：游标与翻页状态。oldest 是下一次向上翻页的 before 游标，pages 防死循环，
+   * capped 是熔断位（IO 反复命中却翻不动时置位，宁可停下也不能让页面自旋卡死）。
+   * rawCache：seq -> 完整消息。展开原文命中缓存就不必再回源。 */
+  pager: { newest: 0, oldest: 0, hasMore: true, loading: false, pages: 0, capped: false, maxChars: 4000 },
+  rawCache: new Map(),
+  turnEl: null,        // 当前轮的 .wrap.turn 宿主（DOM 组织单位 = 分页单位）
+  loadedTurns: 0,      // 已渲染的轮数（服务端逐页回传 turns 累加，不用页数×页大小去估）
+  tailAt: 0,           // 上次整屏渲染完成的时刻，用于压掉刚渲染完就被 IO 触发的连锁加载
 };
 
 /* ---------------- api ---------------- */
@@ -368,13 +381,21 @@ function syncJumpBtn() {
   const b = $('#bottom');
   if (b) b.classList.toggle('hidden', state.pinned || gapBottom() <= 4);
 }
+/* scroll 是高频事件，而 nearBottom()/syncJumpBtn() 都要读 scrollHeight（每次触发 reflow）。
+   合并到一帧一次：拖滚动条期间的 reflow 从几十次降到个位数（§1-8 / §4.6）。 */
+let scrollEval = 0;
 streamEl.addEventListener('scroll', () => {
   if (lastSetTop >= 0 && Math.abs(streamEl.scrollTop - lastSetTop) <= 2) {
     lastSetTop = -1;                 // 程序自己滚的，忽略
-  } else {
+    return;
+  }
+  if (scrollEval) return;
+  scrollEval = requestAnimationFrame(() => {
+    scrollEval = 0;
     state.pinned = nearBottom();     // 用户上翻 → 立刻停止跟随；翻回底部 → 恢复
     syncJumpBtn();
-  }
+    scheduleCull();                  // 上翻途中节点数越界就顺手折叠（只在 !pinned 时动手）
+  });
 }, { passive: true });
 streamEl.addEventListener('wheel', (e) => {
   if (e.deltaY < 0) { state.pinned = false; syncJumpBtn(); }   // 上滚即刻交还控制权
@@ -398,40 +419,63 @@ function stopPump() {
   if (pump) { cancelAnimationFrame(pump); pump = 0; }
 }
 
-function msgNode(role, label) {
-  const w = el('wrap');
+/* ---------------- 轮（turn）宿主 ----------------
+ * DOM 组织单位 = 分页单位 = 一轮（一条 USER + 其后所有 ASSISTANT）。[方案 §4.1]
+ * 这是 §4.2 首屏一页 / §4.3 上滑加载 / §4.5 运行期淘汰三项机制能成立的前提：
+ * 都按整轮插入、移动、折叠，不会出现"半轮悬空的工具卡"。 */
+function turnNode() {
+  const w = el('wrap turn');
+  w.dataset.turn = '1';
+  return w;
+}
+/** 当前轮的宿主；没有就新建一个挂到尾部（SSE 实时写入全走这里）。 */
+function ensureTurn() {
+  if (state.turnEl && state.turnEl.isConnected) return state.turnEl;
+  const w = turnNode();
+  streamEl.appendChild(w);
+  state.turnEl = w;
+  scheduleCull();   // 新轮开出来 = 轮数 +1，越界就地折叠（rAF 合并，不额外花帧）
+  return w;
+}
+/** 下一条消息开新轮（用户发指令 / 注入指令时调）。 */
+function beginTurn() {
+  state.turnEl = null;
+}
+function msgNode(role, label, host) {
+  const w = host || ensureTurn();
   const m = el('msg ' + role);
   m.appendChild(el('role', label || role));
   w.appendChild(m);
-  streamEl.appendChild(w);
   return m;
 }
-function addUser(text) {
-  if (text.startsWith('[SYSTEM REMINDER')) return addNote(text, false);
-  const m = msgNode('user');
+function addUser(text, host) {
+  if (text.startsWith('[SYSTEM REMINDER')) return addNote(text, false, host);
+  const m = msgNode('user', null, host);
   const b = el('bubble');
   b.textContent = text;
   m.appendChild(b);
   autoScroll();
 }
-function addNote(text, isErr) {
-  const m = msgNode('note' + (isErr ? ' e' : ''));
-  m.classList.add('msg');
+function addNote(text, isErr, host) {
+  const m = msgNode('note' + (isErr ? ' e' : ''), null, host);
   m.innerHTML = (isErr ? '⚠ ' : '◈ ') + esc(text).slice(0, 400);
   autoScroll();
 }
 function ensureBubble() {
   finalizeThinking();
-  if (state.curBubble) return state.curBubble;
+  // isConnected 必须查：refreshTail()/上滑加载会整体替换节点，指针若还指着游离节点，
+  // 后续 SSE 就全写进一个不在画面上的孤儿里（表现为"回答不见了"）。
+  if (state.curBubble && state.curBubble.isConnected) return state.curBubble;
   const m = msgNode('assistant', 'assistant' + (state.running ? ' · 生成中' : ''));
   const b = el('bubble md');
   m.appendChild(b);
   state.curBubble = b;
   state.curBuf = '';
+  state.pendingText = '';
   return b;
 }
 function ensureThinking(phase) {
-  if (state.curThinking) return state.curThinking;
+  if (state.curThinking && state.curThinking.isConnected) return state.curThinking;
   const plan = phase === 'plan';
   const m = msgNode('assistant', plan ? '慢思考 · 规划轮' : '模型推理');
   const t = el('thinking ' + (plan ? 'plan' : 'model'),
@@ -440,10 +484,27 @@ function ensureThinking(phase) {
   state.curThinking = t;
   return t;
 }
+/**
+ * 流式收尾：整篇 md() 只在这里跑一次（§1-7），并按 §4.4 的摘要态给行数上限。
+ * 超长时保留「展开全文」入口，正文留在 curBuf 里就地切，不必回源。
+ */
 function finalizeBubble() {
-  if (state.curBubble) state.curBubble.innerHTML = md(state.curBuf) || '<span style="color:#6a6a74">…</span>';
+  const b = state.curBubble;
+  if (b && b.isConnected) {
+    const buf = String(state.curBuf || '');   // 快照：下面就把 curBuf 清空了，闭包不能引用活状态
+    const lines = buf.split('\n');
+    if (lines.length > SUM.text) {
+      b.innerHTML = md(lines.slice(0, SUM.text).join('\n'))
+        + `<button type="button" class="fold">⤓ 展开全文（另有 ${fmtNum(lines.length - SUM.text)} 行，流式期间未整篇解析）</button>`;
+      const fold = b.querySelector('.fold');
+      fold.onclick = () => { b.innerHTML = md(buf); fold.remove(); };
+    } else {
+      b.innerHTML = md(buf) || '<span style="color:#6a6a74">…</span>';
+    }
+  }
   state.curBubble = null;
   state.curBuf = '';
+  state.pendingText = '';
   autoScroll();
 }
 function finalizeThinking() {
@@ -471,49 +532,81 @@ function metaHtml(m) {
 const TOOL_ICON = { bash: '$', read_file: '→', write_file: '←', edit_file: '✎', read_skill: '✦', task: '◆', todowrite: '□', question: '❓' };
 const DOTS = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let spinTimer = 0, spinI = 0;
+/* 当前在转的 spinner 节点。原先每 80ms 做一次 document.querySelectorAll('.spinner')
+   —— 长任务里那是全树扫描，纯浪费（§1-8）。Set 只装真在转的几个，节点被摘掉后
+   靠 isConnected 自愈，不需要调用方显式 unregister。 */
+const spinners = new Set();
+function spinPaint() {
+  for (const n of spinners) {
+    if (!n.isConnected) { spinners.delete(n); continue; }
+    n.textContent = DOTS[spinI];
+  }
+}
 function spinStart() {
   if (spinTimer) return;
-  spinTimer = setInterval(() => {
-    spinI = (spinI + 1) % DOTS.length;
-    document.querySelectorAll('.spinner').forEach((n) => { n.textContent = DOTS[spinI]; });
-  }, 80);
+  spinTimer = setInterval(() => { spinI = (spinI + 1) % DOTS.length; spinPaint(); }, 80);
 }
 function spinStop() {
   if (!spinTimer) return;
   clearInterval(spinTimer);
   spinTimer = 0;
-  document.querySelectorAll('.spinner').forEach((n) => { n.textContent = '⋯'; });
+  for (const n of spinners) if (n.isConnected) n.textContent = '⋯';
+  spinners.clear();
 }
 const parseArgs = (a) => { try { return JSON.parse(a) || {}; } catch (e) { return {}; } };
 const extLang = (p) => (p && p.includes('.') ? p.split('.').pop().toLowerCase() : '');
 const kv = (a, n) => Object.keys(a).slice(0, n || 3).map((k) => `${k}=${typeof a[k] === 'string' ? a[k] : JSON.stringify(a[k])}`).join(', ');
 const trunc = (s, n) => { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n) + '…' : s; };
 
-/* edit_file：从 arguments 现算 unified 风格行级 diff（头尾各留 2 行上下文） */
-function diffOf(oldT, newT) {
+/* edit_file：从 arguments 现算 unified 风格行级 diff（头尾各留 2 行上下文）。
+ * maxRows 是本次修复最核心的一刀：原先这里完全无上限，改一次几千行的文件就生成几千个
+ * <span class="dl"> 节点 —— 实测是浏览器渲染层崩溃的最大单点炸弹。[方案 §1-3 / §4.4]
+ * 返回 hidden = 被折叠掉的行数，>0 时调用方挂「展开完整 diff」入口。 */
+function diffOf(oldT, newT, maxRows) {
   const a = String(oldT || '').split('\n'), b = String(newT || '').split('\n');
   let p = 0;
   while (p < a.length && p < b.length && a[p] === b[p]) p++;
   let s = 0;
   while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const cap = maxRows == null ? SUM.diff : maxRows;
   const rows = [];
-  a.slice(Math.max(0, p - 2), p).forEach((l) => rows.push(['ctx', l]));
+  let hidden = 0;
+  const push = (k, lines) => {
+    for (const l of lines) {
+      if (cap > 0 && rows.length >= cap) { hidden++; continue; }
+      rows.push([k, l]);
+    }
+  };
+  a.slice(Math.max(0, p - 2), p).forEach((l) => { if (cap <= 0 || rows.length < cap) rows.push(['ctx', l]); });
   const del = a.slice(p, a.length - s), add = b.slice(p, b.length - s);
-  del.forEach((l) => rows.push(['del', l]));
-  add.forEach((l) => rows.push(['add', l]));
-  b.slice(b.length - s, b.length - s + 2).forEach((l) => rows.push(['ctx', l]));
-  return { rows, del: del.length, add: add.length };
+  push('del', del);
+  push('add', add);
+  b.slice(b.length - s, b.length - s + 2).forEach((l) => { if (cap <= 0 || rows.length < cap) rows.push(['ctx', l]); else hidden++; });
+  return { rows, del: del.length, add: add.length, hidden };
 }
-function diffBlock(oldT, newT) {
-  const d = diffOf(oldT, newT);
+function diffBlock(oldT, newT, maxRows) {
+  const d = diffOf(oldT, newT, maxRows);
   const body = d.rows.map(([k, l]) => `<span class="dl ${k}">${k === 'ctx' ? ' ' : k === 'add' ? '+' : '-'} ${esc(l) || '&nbsp;'}</span>`).join('');
+  // +A/−B 徽标算的是**全量**增删行数，不是被折叠后剩下的那几条 —— 折叠只影响显示，不能骗人
   const badge = `<span class="badge add">+${d.add}</span> <span class="badge del">−${d.del}</span>`;
-  return { html: `<div class="diff">${body}</div>`, badge };
+  return { html: `<div class="diff">${body}</div>`, badge, hidden: d.hidden };
 }
-function codePanel(text, lang) {
-  const lines = String(text || '').replace(/\n$/, '').split('\n').slice(0, 400);
-  return `<pre class="code" data-ln><button class="copy" title="复制">⧉</button><code>`
-    + lines.map((l) => `<span class="pl">${hl(l, lang) || '&nbsp;'}</span>`).join('') + `</code></pre>`;
+/**
+ * write_file 的代码面板。原先 400 行是**硬切且不吭声**（§1-4：全链路唯一覆盖 write_file 的上限，
+ * 但用户看不到被切了）——现在照旧设上限，同时把 hidden 报给调用方去挂展开入口。
+ * maxLines<=0 = 展开态，一行不切。
+ */
+function codePanel(text, lang, maxLines) {
+  const all = String(text || '').replace(/\n$/, '').split('\n');
+  const cap = maxLines == null ? SUM.code : maxLines;
+  const cut = cap > 0 && all.length > cap;
+  const lines = cut ? all.slice(0, cap) : all;
+  return {
+    html: `<pre class="code" data-ln><button class="copy" title="复制">⧉</button><code>`
+      + lines.map((l) => `<span class="pl">${hl(l, lang) || '&nbsp;'}</span>`).join('') + `</code></pre>`,
+    hidden: cut ? all.length - cap : 0,
+    total: all.length,
+  };
 }
 function todoList(items) {
   const icon = { completed: '[✓]', in_progress: '[•]', pending: '[ ]' };
@@ -539,27 +632,68 @@ function toolTitle(name, a) {
     default: return `${esc(name)} <span class="arg">${esc(trunc(kv(a, 2), 90))}</span>`;
   }
 }
-function toolBodyHtml(name, a, output, isError) {
+/**
+ * 工具卡正文。opt 给的是「摘要态」口径（渲染窗口的一部分），SSE 实时渲染与历史回放共用一套骨架：
+ *  · seq>0     —— 该消息的游标，>0 才可能回源 /api/raw 取完整原文（0 = 流式期间还没有落库行）
+ *  · cut       —— 服务端把 arguments 切过（edit_file 的 old/new_text 是残缺的，diff 只是预览）
+ *  · stateCut  —— 服务端把 output/error 切过
+ *  · live      —— SSE 增量刷新中：outputPreview 只有 150 字符，不能当"完整输出"下结论
+ */
+function toolBodyHtml(name, a, output, isError, opt) {
+  const o = opt || {};
+  // o.full=true = 展开态：一行都不折（用于点击后重建完整正文）。上限置 0 即关闭折叠。
+  const capDiff = o.full ? 0 : SUM.diff;
+  const capOut = o.full ? 0 : SUM.output;
   let h = '';
   if (name === 'bash' && a.command) h += `<div class="cmd">${esc(a.command)}</div>`;
   if (name === 'edit_file') {
-    const d = diffBlock(a.old_text, a.new_text);
+    const d = diffBlock(a.old_text, a.new_text, capDiff);
     h += d.html;
+    // d.hidden>0 只覆盖"前端按行折叠"这一种看不全；**o.cut 才是权威信号**：
+    // 入参本身不是合法 JSON（如含裸换行的旧数据）时 parseArgs 返回 {}，diff 是空的、
+    // hidden=0，若只看 hidden 就永远不给入口，用户再也没机会看到完整 diff（实测 seq=5999）。
+    if (d.hidden > 0 || o.cut) {
+      // 上限生效必须说清楚"还有多少没显示"，否则用户以为改动就只有这些（比不折叠更坏）。
+      h += `<button type="button" class="fold">⤓ 展开完整 diff（`
+        + (d.hidden > 0 ? `另有 ${fmtNum(d.hidden)} 行未显示` : '入参已被服务端截断')
+        + (o.cut ? ' · arguments 不完整' : '') + '）</button>';
+    }
   }
-  if (name === 'write_file' && a.content) h += codePanel(a.content, extLang(a.path));
+  if (name === 'write_file' && a.content) {
+    const c = codePanel(a.content, extLang(a.path), o.full ? 0 : SUM.code);
+    h += c.html;
+    if (c.hidden > 0 || o.cut) {
+      h += `<button type="button" class="fold">⤓ 展开完整内容${c.hidden > 0
+        ? `（另有 ${fmtNum(c.hidden)} 行，共 ${fmtNum(c.total)} 行）` : '（入参已被服务端截断）'}</button>`;
+    }
+  }
   if (name === 'todowrite' && Array.isArray(a.todos)) h += todoList(a.todos);
   if (output != null && String(output).length) {
-    h += `<div class="out${isError ? ' err' : ''}">${esc(stripAnsi(output))}</div>`;
+    const lines = stripAnsi(String(output)).split('\n');
+    const capped = capOut > 0 && lines.length > capOut;
+    const shown = capped ? lines.slice(0, capOut).join('\n') : lines.join('\n');
+    h += `<div class="out${isError ? ' err' : ''}">${esc(shown)}`
+      + (capped ? `\n… 另有 ${fmtNum(lines.length - capOut)} 行未显示（共 ${fmtNum(lines.length)} 行）` : '')
+      + `</div>`;
+    if (capped || o.stateCut) {
+      // 两种"看不全"要分开说：行数被前端折叠 vs 服务端按 maxChars 切过字符
+      const why = capped
+        ? `另有 ${fmtNum(lines.length - capOut)} 行未显示（共 ${fmtNum(lines.length)} 行）`
+        : `服务端已按 ${fmtNum(state.pager.maxChars || 4000)} 字符截断，展开取完整原文`;
+      h += `<button type="button" class="fold">⤓ 展开完整输出（${why}）</button>`;
+    }
   }
   return h;
 }
-function toolCard(callId, name, args, status, output) {
+function toolCard(callId, name, args, status, output, opt) {
+  const o = opt || {};
   let card = document.querySelector(`.tool[data-id="${CSS.escape(callId)}"]`);
   if (!card) {
-    const host = ensureBubbleHost();
+    const host = o.host || ensureBubbleHost();
     card = el('tool ' + (status || 'pending'));
     card.dataset.id = callId;
     card.dataset.name = name || '';
+    if (o.seq) card.dataset.seq = o.seq;         // 回源原文靠它
     card.innerHTML = `<div class="head"><span class="st"></span>`
       + `<span class="ic">${TOOL_ICON[name] || '⚙'}</span><span class="title"></span><span class="bg"></span>`
       + `<span class="hint"></span></div><div class="body"></div>`;
@@ -570,7 +704,12 @@ function toolCard(callId, name, args, status, output) {
   const raw = card.dataset.args || '';
   const a = parseArgs(raw);
   card.querySelector('.title').innerHTML = Object.keys(a).length ? toolTitle(name, a) : esc(trunc(raw || name, 140));
-  if (name === 'edit_file' && Object.keys(a).length) card.querySelector('.bg').innerHTML = diffOf(a.old_text, a.new_text).badge;
+  // 徽标要自己算 +A/−B：原先写 diffOf(...).badge，而 diffOf 根本不返回 badge
+  // → 每张 edit_file 卡的徽标位都是字符串 "undefined"（既有 bug，顺手修）。
+  if (name === 'edit_file' && Object.keys(a).length) {
+    const d = diffOf(a.old_text, a.new_text, 1);   // 只为拿 add/del 计数，不需要行内容
+    card.querySelector('.bg').innerHTML = `<span class="badge add">+${d.add}</span> <span class="badge del">−${d.del}</span>`;
+  }
   if (status) {
     const wasOpen = card.classList.contains('open');
     card.className = 'tool ' + status + (wasOpen ? ' open' : '');
@@ -584,17 +723,64 @@ function toolCard(callId, name, args, status, output) {
     const st = card.querySelector('.st');
     st.className = 'st run';
     st.innerHTML = '<span class="spinner">' + DOTS[spinI] + '</span>';
+    spinners.add(st.firstChild);   // 注册进模块级集合，替掉每 80ms 一次的全树 querySelectorAll
   }
   const body = card.querySelector('.body');
-  const html = toolBodyHtml(name, Object.keys(a).length ? a : {}, output, status === 'err');
-  if (html) body.innerHTML = html;
+  const html = toolBodyHtml(name, Object.keys(a).length ? a : {}, output, status === 'err', o);
+  // body.innerHTML 每次状态刷新都会重写一遍，所以折叠入口的点击必须在赋值后重新绑定
+  if (html) { body.innerHTML = html; bindFold(card, body, name, o, status === 'err'); }
   if (status === 'err') card.classList.add('open');
   autoScroll();
+  scheduleCull();   // 运行期节点封顶：SSE 每来一张工具卡都可能越界（§4.5）
   return card;
+}
+/**
+ * 「展开完整 diff / 完整输出」：首屏只建摘要节点，原文按 seq 回源 /api/raw 后**只在该节点**
+ * 跑一次 diffOf()/渲染（§4.4）。展开新增的节点仍在这一个 .msg 里，§4.5 的按轮计数照旧成立。
+ */
+function bindFold(card, body, name, o, isError) {
+  if (!o || !o.seq) return;           // 流式期间还没有落库游标：不给回源入口（RunDone 后尾轮刷新会补上）
+  card.querySelectorAll('.fold').forEach((f) => {
+    if (f.dataset.bound) return;
+    f.dataset.bound = '1';
+    f.onclick = async () => {
+      f.disabled = true;
+      const tip = f.textContent;
+      f.textContent = '取原文…';
+      const m = await fetchRaw(o.seq);
+      if (!m) { f.textContent = '展开失败，点此重试'; f.disabled = false; return; }
+      const p = (m.parts || []).find((x) => x && x.k === 'tool' && (!o.callId || x.callId === o.callId))
+        || (m.parts || []).find((x) => x && x.k === 'tool');
+      if (!p) { f.textContent = tip; f.disabled = false; return; }
+      const st = p.state || {};
+      const out = st.output != null ? st.output : st.error;
+      const full = { seq: o.seq, callId: p.callId, full: true };   // full=true → 不设行数上限
+      const args = parseArgs(p.arguments || '');
+      const html = toolBodyHtml(name, args, out, st.s === 'failed', full);
+      if (html) body.innerHTML = html;
+      card.classList.add('open');
+      // 展开态本身不再产生 .fold（因为没东西被折叠），所以"收起"入口要显式补一个。
+      // 旧写法是 body.querySelector('.fold') 然后改文案 —— 展开态里根本没有 .fold，
+      // 那个分支永远走不到（且 document.querySelector 版本还会误伤别轮）。
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.className = 'fold';
+      back.textContent = '⤒ 收起，回到摘要态';
+      back.onclick = () => {
+        body.innerHTML = toolBodyHtml(name, args, out, isError, o);
+        bindFold(card, body, name, o, isError);
+        if (state.pinned) goBottom();
+      };
+      body.appendChild(back);
+      if (state.pinned) goBottom();
+    };
+  });
 }
 /* 没有仍在跑的工具卡就停掉帧定时器 */
 function spinMaybeStop() {
-  if (!document.querySelector('.tool.pending .spinner, .tool.running .spinner')) spinStop();
+  for (const n of spinners) if (n.isConnected) return;   // 还有在转的就别停定时器
+  spinners.clear();
+  spinStop();
 }
 function toggleTool(card) {
   card.classList.toggle('open');
@@ -603,8 +789,8 @@ function toggleTool(card) {
   body.innerHTML = '<div class="out">（无输出）</div>';
 }
 function ensureBubbleHost() {
-  // 工具卡片挂在最近一个 assistant 消息块里；没有则新开一个
-  if (state.curBubble) return state.curBubble.closest('.msg');
+  // 工具卡片挂在最近一个 assistant 消息块里；没有则在本轮内新开一个
+  if (state.curBubble && state.curBubble.isConnected) return state.curBubble.closest('.msg');
   const m = msgNode('assistant');
   const b = el('bubble md');
   m.appendChild(b);
@@ -625,7 +811,7 @@ const drafts = new Map();      // sessionId -> 未发送的输入内容（各会
 function approvalCard(d) {
   const id = d.requestId;
   if (approvals.has(id)) return;   // 事件推送与 /api/pending 拉取会重复到达
-  const m = msgNode('card', '需要人工审批');
+  const m = msgNode('card live', '需要人工审批');
   m.innerHTML = `<div class="t">🔒 ${esc(d.tool)} <span class="cd"></span></div>
     <div class="res">${esc((d.resource || '').slice(0, 300))}</div>
     <div class="reason">${esc(d.reason || '')}</div>
@@ -750,7 +936,7 @@ function questionCard(d) {
     if (!Array.isArray(qs)) qs = [];
   } catch (e) {}
   if (!qs.length) qs = [{ question: '需要你确认', options: [] }];
-  const m = msgNode('card q', 'Agent 提问');
+  const m = msgNode('card q live', 'Agent 提问');   // live: 倒计时挂在 JS 里，刷新/淘汰时不得被静默替换
   const rec = { node: m, picked: qs.map(() => ''), qs, deadlineAt: d.deadlineAt || 0, timer: 0 };
   // 重放回填：/api/pending 会带上已记录的作答，刷新页面不必从头再点一遍
   if (Array.isArray(d.answers)) {
@@ -934,14 +1120,27 @@ function connect() {
         ensureThinking(d.phase).appendChild(document.createTextNode(d.text || ''));
         autoScroll();
         break;
-      case 'TextDelta':
+      case 'TextDelta': {
         ensureBubble();
         state.curBuf += d.text || '';
-        if (!state.raf) state.raf = requestAnimationFrame(() => {
-          state.raf = 0;
-          if (state.curBubble) { state.curBubble.textContent = state.curBuf; autoScroll(); }
-        });
+        // 只追加增量，不再每帧把整篇重写成 textContent —— 旧写法第 n 帧要重排 n 个字符，
+        // 一段长回答就是 O(n²)（§1-7）。markdown 解析留到 finalizeBubble() 一次做完，
+        // 并且走 §4.4 的摘要态。
+        if (d.text) {
+          state.pendingText = (state.pendingText || '') + d.text;
+          if (!state.raf) state.raf = requestAnimationFrame(() => {
+            state.raf = 0;
+            const t = state.pendingText;
+            if (!t) return;
+            state.pendingText = '';
+            if (state.curBubble && state.curBubble.isConnected) {
+              state.curBubble.insertAdjacentText('beforeend', t);
+              autoScroll();
+            }
+          });
+        }
         break;
+      }
       case 'ToolCallStarted':
         finalizeBubble();
         spinStart();
@@ -997,12 +1196,20 @@ function connect() {
         pollWaiting();   // 整轮结束 = 挂起项清零；无挂起项时上面两个 settle 不会触发刷新
         addStopBanner(d.stopReason);
         loadStats(true).then(async (s) => {
-          const chip = el('wrap');
-          chip.appendChild(el('done', `■ ${s.turns} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}`
-            + (s.hit < 0 ? '' : ` · 命中 ${s.hit}%`) + ctxChip(state.ctx)));
+          const txt = `■ ${s.turns} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}`
+            + (s.hit < 0 ? '' : ` · 命中 ${s.hit}%`) + ctxChip(state.ctx);
+          // 尾轮刷新（§4.4 必做）：落库真值带完整 output/usage/diff，SSE 预览只有 150 字符。
+          // 只重建最后一轮，不再全树 innerHTML='' 重建 —— 那正是旧版每轮跑完都卡一下的成因。
+          await refreshTail();
+          // chip 放在尾轮之后（不在 .wrap.turn 内）：refreshTail() 替换尾轮节点时不会被连带清掉，
+          // 也就不需要旧版"append → 重建 → 再 append 一次"的补丁写法。
+          const old = $('#done-chip');
+          if (old) old.remove();
+          const chip = el('wrap done-wrap');
+          chip.id = 'done-chip';
+          chip.appendChild(el('done', txt));
           streamEl.appendChild(chip);
-          await loadHistory();          // 用落库真值重建：每轮 usage、edit diff、待办清单
-          streamEl.appendChild(chip);
+          beginTurn();   // chip 之后另起一轮：下一条注入/新指令不得再挤进刚结束的这轮
           autoScroll();
         });
         loadSessions();
@@ -1014,6 +1221,9 @@ function setRunning(on) {
   $('#stop').classList.toggle('hidden', !on);
   $('#send').classList.toggle('hidden', on);
   $('#inject-hint').textContent = on ? '● 任务运行中 —— 直接输入即可注入新指令' : '';
+  // 运行中禁点撤销：与后端 /api/revert 的 409 同语义，别让用户在引擎正写文件时触发回滚
+  const rv = $('#revert');
+  if (rv) rv.disabled = on || !state.session;
   if (on) startPump(); else { stopPump(); syncJumpBtn(); }   // 回答结束立刻交还滚动控制权
 }
 
@@ -1028,72 +1238,453 @@ function addStopBanner(r) {
   if (r.startsWith('cancelled')) return addNote('已取消：' + r.slice(9), false);
   if (r.startsWith('llm_error')) return addNote('模型错误：' + r.slice(10), true);
   const t = STOP_TXT[r] || ['■ 结束：' + r, ''];
-  const w = el('wrap');
-  w.appendChild(el('banner', '<b>' + esc(t[0]) + '</b>' + esc(t[1])));
-  streamEl.appendChild(w);
+  ensureTurn().appendChild(el('banner', '<b>' + esc(t[0]) + '</b>' + esc(t[1])));
 }
 
-/* ---------------- 历史加载 ---------------- */
-async function loadHistory() {
-  if (!state.session) return;
-  let msgs;
-  // 先取数据再重建：拉取失败时保留当前视图，绝不留下白屏
+/* ---------------- 历史分页 / 渲染窗口（方案 §4.2–§4.4） ----------------
+ * 病根是"整条链路没有渲染窗口"：数据量、DOM 节点数、解析成本三者都随会话长度无界增长。
+ * 这里立三道闸：① 首屏只渲染最新一页；② 上滑按需加载更早（哨兵 + IntersectionObserver）；
+ * ③ 长内容一律摘要态、原文不进 HTML（点开展开时按 seq 回源 /api/raw）。 */
+const PAGE_TURNS = 8;          // 首屏页大小；服务端同名默认值见 WebDefaults.DEF_HISTORY_TURNS
+const MAX_PAGES = 20;          // 同会话连续翻页上限（防 IO 自旋）
+const MAX_TURNS_DOM = 60;      // 运行期保留的轮数上限（§4.5），超出折叠成胶囊
+const TAIL_GUARD_MS = 600;     // 刚整屏渲染完的一小段窗口内不让 IO 立刻再拉一页
+const SUM = {                  // 摘要态阈值：与后端 maxChars（响应里回传）是两套东西——
+  text: 40,                    // 后端按字符切"给浏览器的数据"，这里按行切"实际建多少 DOM 节点"
+  reasoning: 30,
+  output: 200,
+  diff: 300,                   // 原先 diffOf 完全无上限：改一次几千行的文件就是几千个节点，最大单点炸弹
+  code: 400,                   // write_file 面板（旧代码里是硬编码 400 且不吭声，这里挪进来统一口径）
+  user: 60,
+};
+
+function resetPager() {
+  state.pager = { newest: 0, oldest: 0, hasMore: true, loading: false, pages: 0, capped: false, maxChars: 4000 };
+  state.pagerTotalTurns = 0;
+  state.pagerTotalMsgs = 0;
+  state.rawCache = new Map();
+  state.turnEl = null;
+  state.tailAt = 0;
+  state.loadedTurns = 0;
+  // 折叠胶囊里的节点已经随 streamEl.innerHTML='' 一起作废：不清这个数组，
+  // 下次 cullTurns 会往同一批下标上追加，胶囊点击就会接回一屏**别的会话**的内容。
+  collapsed.length = 0;
+}
+
+/* ---- 顶部常驻：哨兵（IO 观察目标）+ 手动「加载更早」胶囊（老浏览器/排障降级） ---- */
+function ensureChrome() {
+  if (!document.getElementById('top-sentinel')) {
+    const s = document.createElement('div');
+    s.id = 'top-sentinel';
+    streamEl.appendChild(s);
+  }
+  let hd = document.getElementById('pager-hd');
+  if (!hd) {
+    hd = el('pager-hd');
+    hd.id = 'pager-hd';
+    hd.innerHTML = '<button class="earlier" type="button">⤒ 加载更早</button><span class="pager-info"></span>';
+    streamEl.appendChild(hd);
+  }
+  const btn = hd.querySelector('.earlier');
+  // 按钮可能来自 index.html（首屏就在，不用等 JS 造），所以 onclick 每次都要绑上；
+  // 重复赋同一个语义的函数没有副作用，比"忘了绑导致降级入口是死的"划算。
+  btn.onclick = () => loadPage('older');
+  return hd;
+}
+function paintPager(msg) {
+  const hd = ensureChrome();
+  const info = hd.querySelector('.pager-info'), btn = hd.querySelector('.earlier');
+  // 一条历史都没有（新会话）就别挂个空工具条在顶上占位
+  hd.classList.toggle('hidden', !msg && !state.pager.hasMore && !state.pager.pages);
+  const p = state.pager, totalT = state.pagerTotalTurns || 0, totalM = state.pagerTotalMsgs || 0;
+  // 主口径用「条」（方案 §4.1）：单轮会话（一条提问 + 几百条工具往返）被字节闸门裁页后
+  // turns 会是 0，只显示"已加载 0 / 1 轮"等于骗人；条数在裁页后依然诚实。轮数作辅助。
+  const done = totalM ? Math.min(totalM, state.loadedMsgs) : state.loadedMsgs;
+  const tTxt = totalT && state.loadedTurns ? ` · ${Math.min(totalT, state.loadedTurns)} / ${totalT} 轮` : '';
+  info.textContent = msg || (p.capped ? '⚠ 翻页已熔断（游标不再前进），请刷新页面'
+    : totalM ? (p.hasMore ? `已加载 ${done} / ${totalM} 条${tTxt}` : `已加载全部 ${totalM} 条 · ${totalT} 轮`) : '');
+  btn.classList.toggle('hidden', !p.hasMore || p.loading || p.capped);
+}
+
+/* ---- 原文回源：命中 rawCache 就不重复请求 ---- */
+async function fetchRaw(seq) {
+  const hit = state.rawCache.get(seq);
+  if (hit) return hit;
+  let r = null;
   try {
-    msgs = await api('/api/history?session=' + encodeURIComponent(state.session));
+    r = await api('/api/raw?session=' + encodeURIComponent(state.session) + '&seq=' + seq);
   } catch (e) {
-    addNote('历史重载失败，已保留当前画面：' + ((e && e.message) || e), true);
+    addNote('取原文失败：' + ((e && e.message) || e), true);
+    return null;
+  }
+  if (!r || r.error) {   // 过大拒绝是 200 + error：走这条提示分支，不给巨型响应
+    addNote('无法展开原文：' + ((r && r.error) || '接口无响应'), true);
+    return null;
+  }
+  let m = null;
+  try { m = JSON.parse(r.data); } catch (e) { return addNote('原文解析失败', true), null; }
+  state.rawCache.set(seq, m);
+  return m;
+}
+
+/**
+ * 「展开全文/完整 diff」按钮。展开动作只在该节点跑一次 md()/diffOf()——
+ * 首屏那几百个节点里，长文本一律只占一个摘要块。
+ */
+function addMore(host, label, seq, idx, field, raw) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'more';
+  b.textContent = label;
+  b.onclick = async () => {
+    b.disabled = true;
+    b.textContent = '取原文…';
+    const m = await fetchRaw(seq);
+    if (!m) { b.textContent = '展开失败，点此重试'; b.disabled = false; return; }
+    // run 会整块重写 host（含把这个按钮一起冲掉），b.remove() 只是兜个空引用，无害
+    const p = (m.parts || [])[idx] || {};
+    const v = String(p[field] || '');
+    if (raw) host.textContent = v; else host.innerHTML = md(v);
+    b.remove();
+    if (state.pinned) goBottom();
+  };
+  host.appendChild(b);
+  return b;
+}
+
+/** 摘要态富文本：超行/被服务端截断 → 只渲染前 N 行 + 展开入口。 */
+function putLong(host, part, field, seq, idx, opt) {
+  const v = String(part[field] || '');
+  const lines = v.split('\n');
+  const capped = lines.length > opt.lines || part.cut;
+  // 展开是"整块重写 host"，所以标题一类的常驻元素必须待在 host 之外
+  // （.thinking 的 <b>「◌ 模型推理」就靠这个才不会被冲掉）。
+  const body = document.createElement('div');
+  body.className = 'lt';
+  host.appendChild(body);
+  if (opt.raw) body.textContent = capped ? lines.slice(0, opt.lines).join('\n') : v;
+  else body.innerHTML = md(capped ? lines.slice(0, opt.lines).join('\n') : v);
+  if (!capped) return;
+  const left = Math.max(1, lines.length - opt.lines);
+  // 字符数优先用服务端回传的 rawLen（那才是"原文一共多长"的真值）；
+  // 没被服务端截断、只是本地按行折叠时，就只能老实说"约 N 行未显示"。
+  const label = part.rawLen
+    ? `展开全文（原文 ${fmtNum(part.rawLen)} 字符，另有约 ${left} 行未显示）`
+    : `展开全文（另有约 ${left} 行未显示）`;
+  addMore(body, label, seq, idx, field, !!opt.raw);
+}
+
+/* ---- 一条落库消息 → DOM（全部塞进给定轮宿主，绝不直接碰 streamEl） ---- */
+function renderMessage(m, host) {
+  const seq = m.seq || 0;
+  if (m.role === 'SYSTEM') return;                 // 系统提示词不进回放视图
+  if (m.role === 'USER') {
+    if (m.toolCallId) return;                      // observation 由工具卡片呈现，避免同一份输出建两遍节点
+    (m.parts || []).forEach((p, i) => {
+      if (p.k === 'compaction') { host.appendChild(el('divider', '上下文压缩')); return; }
+      if (p.k !== 'text' || !p.text) return;
+      if (p.synthetic) return void addNote(p.text, false, host);
+      const mm = msgNode('user', null, host);
+      const b = el('bubble');
+      mm.appendChild(b);
+      putLong(b, p, 'text', seq, i, { lines: SUM.user, raw: true });
+    });
     return;
   }
-  if (!Array.isArray(msgs)) { addNote('历史重载返回异常，已保留当前画面', true); return; }
-  const pinned = state.pinned;
-  streamEl.innerHTML = '';
-  state.curBubble = null;
-  state.curBuf = '';
-  for (const m of msgs) {
-    if (m.role === 'SYSTEM') continue;
-    if (m.toolCallId) continue;   // observation 由工具卡片呈现
-    if (m.role === 'USER') {
-      for (const p of (m.parts || [])) {
-        if (p.k === 'compaction') addDivider('上下文压缩');
-        else if (p.k === 'text' && p.text) (p.synthetic ? addNote : addUser)(p.text, false);
-      }
-      continue;
+  if (m.role !== 'ASSISTANT') return;
+  let last = null;
+  (m.parts || []).forEach((p, i) => {
+    if (p.k === 'reasoning' && p.text) {
+      const mm = msgNode('assistant', '推理' + (p.endMs && p.startMs ? ' · ' + fmtMs(p.endMs - p.startMs) : ''), host);
+      const t = el('thinking model', '<b>◌ 模型推理</b>');
+      mm.appendChild(t);
+      putLong(t, p, 'text', seq, i, { lines: SUM.reasoning });
+      last = mm;
+    } else if (p.k === 'tool') {
+      last = renderHistoryTool(p, i, seq, host);
+    } else if (p.k === 'text' && p.text) {
+      const mm = msgNode('assistant', p.synthetic ? 'system note' : ('assistant' + (m.summary ? ' · 压缩摘要' : '')), host);
+      const b = el('bubble md');
+      mm.appendChild(b);
+      putLong(b, p, 'text', seq, i, { lines: SUM.text });
+      last = mm;
     }
-    if (m.role !== 'ASSISTANT') continue;
-    let host = null;
-    for (const p of (m.parts || [])) {
-      if (p.k === 'reasoning' && p.text) {
-        const mm = msgNode('assistant', '推理' + (p.endMs && p.startMs ? ' · ' + fmtMs(p.endMs - p.startMs) : ''));
-        mm.appendChild(el('thinking model', '<b>◌ 模型推理</b>' + md(p.text)));
-        host = mm;
-      } else if (p.k === 'tool') {
-        const s = (p.state && p.state.s) || 'pending';
-        let st = s === 'completed' ? 'ok' : s === 'failed' ? 'err' : s === 'running' ? 'running' : 'pending';
-        let out = String((p.state && (p.state.output || p.state.error)) || '').slice(0, 6000);
-        // 会话早已结束却还挂着 running/pending：那是被中止的残骸，不能一直转圈
-        if ((st === 'running' || st === 'pending') && !state.running) {
-          st = 'stale';
-          out = out || '（本轮已中止，该调用没有回传结果）';
-        }
-        toolCard(p.callId || ('tmp' + Math.random()), p.name, p.arguments, st, out);
-        if (st === 'running') spinStart();
-      } else if (p.k === 'text' && p.text) {
-        const mm = msgNode('assistant', p.synthetic ? 'system note' : ('assistant' + (m.summary ? ' · 压缩摘要' : '')));
-        mm.appendChild(el('bubble md', md(p.text)));
-        host = mm;
-      }
-    }
-    const meta = metaHtml(m);
-    if (meta && host) host.insertAdjacentHTML('beforeend', meta);
+  });
+  const meta = metaHtml(m);
+  if (meta && last) last.insertAdjacentHTML('beforeend', meta);
+}
+
+/** 历史里的工具卡：与 SSE 共用 toolCard 骨架，但摘要态与回源入口由这里给。 */
+function renderHistoryTool(p, idx, seq, host) {
+  const s = (p.state && p.state.s) || 'pending';
+  let st = s === 'completed' ? 'ok' : s === 'failed' ? 'err' : s === 'running' ? 'running' : 'pending';
+  let out = String((p.state && (p.state.output || p.state.error)) || '');
+  if ((st === 'running' || st === 'pending') && !state.running) {
+    st = 'stale';
+    out = out || '（本轮已中止，该调用没有回传结果）';
   }
-  state.pinned = pinned;              // 清空重建期间的事件不得改写用户意图
-  if (state.pinned) goBottom();       // 用户若在翻历史，重建后不打扰
-  requestAnimationFrame(() => { if (state.pinned) goBottom(); });  // 布局完成后再贴一次底
+  return toolCard(p.callId || ('tmp' + seq + '_' + idx), p.name, p.arguments, st, out,
+    // callId 必带：一条 assistant 消息里可能有多个工具卡，展开时靠它挑回自己那一部分
+    { host, seq, callId: p.callId, cut: !!p.cut, stateCut: !!(p.state && p.state.cut) });
+}
+
+/* ---- 一轮 = 一个 .wrap.turn ---- */
+function buildTurns(items) {
+  const frag = document.createDocumentFragment();
+  let host = null, turns = 0, cont = false;
+  for (const m of (items || [])) {
+    const start = m.role === 'USER' && !m.toolCallId;   // 与后端 Seq.turnStart() 同判据
+    if (start || !host) {
+      host = turnNode();
+      if (!start) { host.classList.add('cont'); host.appendChild(el('cont-hd', '⤒ 上文续（这一轮更早的内容在上一页）')); }
+      else turns++;
+      frag.appendChild(host);
+      if (!start) cont = true;
+    }
+    renderMessage(m, host);
+  }
+  return { frag, turns, cont };
+}
+
+/** 关掉进场动画：几百个 .msg 同时跑 fadein 是首屏卡顿的组成部分。 */
+function withAnimOff(fn) {
+  streamEl.classList.add('no-anim');
+  try { fn(); } finally {
+    requestAnimationFrame(() => streamEl.classList.remove('no-anim'));
+  }
+}
+
+async function loadPage(mode) {
+  if (!state.session) return;
+  const p = state.pager;
+  if (mode === 'older') {
+    if (p.loading || !p.hasMore || p.capped) return;
+    // 还没有任何游标（首屏未落地 / 刚 resetPager 又被 IO 命中）时，before=0 等价于
+    // "从最新一条取"，会把最新一页当成"更早一页"再插一遍 —— 画面直接出现重复轮次。
+    // 此时正确动作是补一次整屏，而不是翻页。
+    if (!p.oldest) return loadPage('tail');
+    if (p.pages >= MAX_PAGES) {
+      p.capped = true;
+      paintPager(`⚠ 已连续加载 ${MAX_PAGES} 页，暂停自动翻页（点上方按钮继续）`);
+      return;
+    }
+  }
+  p.loading = true;
+  paintPager();
+  const sid = state.session;
+  const q = mode === 'older' ? `&before=${p.oldest}` : '';
+  let r = null;
+  try {
+    r = await api(`/api/history?session=${encodeURIComponent(sid)}&turns=${PAGE_TURNS}${q}`);
+  } catch (e) {
+    p.loading = false;
+    addNote('历史加载失败，已保留当前画面：' + ((e && e.message) || e), true);
+    return;
+  }
+  if (sid !== state.session) return;   // 请求期间切了会话：这批数据已经无主，直接丢
+  p.loading = false;
+  // 兼容老后端（裸数组）：退回旧的全量渲染并如实告知，绝不白屏
+  if (Array.isArray(r)) {
+    legacyRenderAll(r);
+    addNote('后端版本过旧，历史未分页（升级 harness-j 后重开页面）', true);
+    return;
+  }
+  if (!r || !Array.isArray(r.items)) {
+    addNote('历史接口返回异常，已保留当前画面', true);
+    return;
+  }
+  state.pagerTotalTurns = r.totalTurns || 0;
+  state.pagerTotalMsgs = r.totalMsgs || 0;
+  if (r.maxChars) p.maxChars = r.maxChars;
+  const { frag } = buildTurns(r.items);   // 「⤒ 上文续」接缝说明在 buildTurns 内部已给出
+  if (mode === 'older') {
+    const prevH = streamEl.scrollHeight, prevT = streamEl.scrollTop;
+    const anchor = firstTurnEl();
+    if (anchor) streamEl.insertBefore(frag, anchor); else streamEl.appendChild(frag);
+    // 滚动锚定用「高度差法」：刻意不记首个可见节点再对齐 —— .no-anim 的进场位移与
+    // 代码块/表格撑高会让偏移算不准；配合"一次性 insert"，高度差才是稳定的。
+    const next = streamEl.scrollHeight - prevH + prevT;
+    streamEl.scrollTop = next;
+    lastSetTop = next;                    // 复用回声机制，别被 scroll 监听误判成"用户上翻"
+    // 页边界接缝的说明在 buildTurns 里已随 .turn.cont 一起给出，这里不再补标记
+    // 熔断：游标没前进 = 翻页原地打转（IO 会反复命中，表现为页面直接卡死）
+    if (!r.items.length || r.oldest >= p.oldest) {
+      p.capped = true;
+      p.hasMore = false;
+      paintPager('⚠ 翻页游标未前进，已停止自动加载（避免死循环请求）');
+    } else {
+      p.oldest = r.oldest;
+      p.pages++;
+      // 条数逐页累加即可；轮数只在"整轮齐了"时计（后端 countTurns 数的是页内 USER，
+      // 页首那条上一轮的尾巴不算，等下一页把它的 USER 带回来才计一次 → 不重不漏）。
+      state.loadedTurns += r.turns || 0;
+      state.loadedMsgs += r.items.length;
+    }
+  } else {
+    state.curBubble = null;
+    state.curBuf = '';
+    const pinned = state.pinned;
+    withAnimOff(() => {
+      streamEl.innerHTML = '';
+      ensureChrome();
+      // 引导页原先被 innerHTML='' 一起清掉后再也不回来（切到一个空会话就变纯白）。
+      // 这里显式重建，且只在真的没有任何历史时给。
+      if (!r.items.length) streamEl.appendChild(emptyGuide());
+      streamEl.appendChild(frag);
+    });
+    p.newest = r.newest;
+    p.oldest = r.oldest;
+    p.hasMore = !!r.hasMore;
+    p.capped = false;
+    p.pages = r.hasMore ? 1 : 0;
+    state.loadedTurns = r.turns || 0;
+    state.loadedMsgs = r.items.length;
+    state.tailAt = performance.now();
+    state.pinned = pinned;                // 重建期间的事件不得改写用户意图
+    if (state.pinned) goBottom();
+    requestAnimationFrame(() => { if (state.pinned) goBottom(); });  // 布局完成后再贴一次底
+  }
+  paintPager();
+  observeTop();
+  return r;
+}
+function emptyGuide() {
+  const d = el('empty');
+  d.id = 'empty';
+  d.innerHTML = `<div class="empty-logo">⌁</div><h2>给 Agent 一个任务</h2>`
+    + `<p>例如：<code>分析当前目录结构并生成 README</code> · <code>找到最近的 Bug 并修复</code></p>`
+    + `<p class="hint">运行中可继续输入 —— 会即时注入给模型转向；支持工具审批与流式输出</p>`;
+  return d;
+}
+/**
+ * 首个"内容"节点：轮本身，或被折叠成的胶囊。
+ * 只查 .wrap.turn 会跳过胶囊 —— 那会把新拉到的**更早**内容插到"该轮已折叠"胶囊之后
+ * （胶囊代表的是较老的轮），顺序直接错乱，看起来就像历史跳着缺。
+ */
+function firstTurnEl() {
+  return streamEl.querySelector('.wrap.turn, .turn-fold');
+}
+/** loadHistory 保留为「整屏重画最新一页」的入口（selectSession / 撤销等既有调用点不变）。 */
+function loadHistory() { return loadPage('tail'); }
+
+/* 老后端（/api/history 返回裸数组）降级：旧的全量渲染路径，只在新前端遇旧后端时走一次。 */
+function legacyRenderAll(msgs) {
+  const pinned = state.pinned;
+  withAnimOff(() => {
+    streamEl.innerHTML = '';
+    ensureChrome();
+    const { frag } = buildTurns(msgs.map((m, i) => Object.assign({ seq: i + 1 }, m)));
+    streamEl.appendChild(frag);
+  });
+  state.pager.hasMore = false;   // 没有游标可用：hasMore=false 就让 IO 与按钮双双收口
+  state.loadedMsgs = msgs.length;
+  state.pagerTotalMsgs = msgs.length;
+  state.pinned = pinned;
+  if (state.pinned) goBottom();
 }
 function addDivider(label) {
-  const w = el('wrap');
-  w.appendChild(el('divider', esc(label)));
-  streamEl.appendChild(w);
+  ensureTurn().appendChild(el('divider', esc(label)));
+}
+
+/* ---------------- 上滑按需加载（方案 §4.3） ----------------
+ * 用 IntersectionObserver 而不是 scroll 计算：scroll 里读 scrollHeight 每次触发 reflow
+ * （§1-8 的既有病灶），而哨兵可见与否由浏览器在合成阶段给出，零 reflow。 */
+let topIO = 0;
+function observeTop() {
+  const s = document.getElementById('top-sentinel');
+  if (!s) return;
+  if (!('IntersectionObserver' in window)) return;   // 老浏览器：顶部手动胶囊兜底
+  if (topIO) topIO.disconnect();
+  topIO = new IntersectionObserver((entries) => {
+    if (!entries.some((e) => e.isIntersecting)) return;
+    if (performance.now() - state.tailAt < TAIL_GUARD_MS) return;   // 刚整屏渲染完，别连锁拉页
+    loadPage('older');
+  }, { root: streamEl, rootMargin: '240px 0px 0px 0px' });
+  topIO.observe(s);
+}
+
+/* ---------------- 运行期淘汰（方案 §4.5） ----------------
+ * SSE 期间 toolCard 一路 append，§4.3 的翻页机制管不到它，必须单独设节点上限。
+ * 折叠成定高胶囊 + 数据留在本地（下面 collapsed 里挂的是**脱离文档的原节点**），
+ * 点击直接接回来：不重新请求、不重新解析 markdown —— 重建成本为零，
+ * 且刻意不用「等高占位 div」：摘要态与展开态高度本就不同，.md 里的代码块/表格
+ * 还会在字体度量完成后二次撑高，固定像素占位一定算不准（表现为滚动条乱跳）。 */
+const collapsed = [];      // [{ph, node, count}] 与 DOM 中的顺序一致
+function isTerminalTurn(w) {
+  if (!w.querySelector('.msg')) return false;
+  if (w.querySelector('.tool.pending, .tool.running')) return false;      // toolCard 靠 querySelector 复用节点，
+  if (w.querySelector('.msg.card')) return false;                        // 摘掉后 ToolCallDone 会在底部新建错位卡
+  if (w === state.turnEl) return false;
+  const bubble = state.curBubble && state.curBubble.closest('.wrap.turn');
+  const thinking = state.curThinking && state.curThinking.closest('.wrap.turn');
+  return w !== bubble && w !== thinking;
+}
+function cullTurns() {
+  if (state.pinned) return;    // 贴底时不动头部，免得改坏 goBottom() 的 scrollHeight 语义
+  const turns = Array.from(streamEl.querySelectorAll('.wrap.turn'));
+  let excess = turns.length - MAX_TURNS_DOM;
+  if (excess <= 0) return;
+  for (const w of turns) {
+    if (excess <= 0) break;
+    if (!isTerminalTurn(w)) continue;
+    const n = w.querySelectorAll('.msg').length;
+    // 胶囊本身要跟着 .wrap 一起居中（它是 .wrap.turn 的替身，直接挂在 #stream 下）
+    const ph = el('wrap turn-fold', `<div class="tf">⤒ 该轮已折叠（${n} 条消息），点击展开</div>`);
+    ph.title = '折叠只为省下 layout/paint；内容仍在内存里，展开不请求后端';
+    collapsed.push({ ph, node: w, count: n });
+    ph.dataset.ci = String(collapsed.length - 1);   // 下标即身份：数组只增不删，索引稳定
+    ph.onclick = () => {
+      const rec = collapsed[+ph.dataset.ci];
+      if (!rec || rec.node.isConnected) { ph.remove(); return; }
+      const h0 = streamEl.scrollHeight;
+      ph.replaceWith(rec.node);
+      streamEl.scrollTop += streamEl.scrollHeight - h0;   // 就地补回增量，不把视口甩走
+      lastSetTop = streamEl.scrollTop;
+      ph.dataset.ci = '';
+      rec.ph.remove();
+    };
+    w.replaceWith(ph);
+    excess--;
+  }
+  // 折叠的节点仍在 DOM 里占位（胶囊），游标刻意**不**上移：pager.oldest 一旦前移，
+  // 下一次 before= 取数就会与已折叠内容重叠（前端插重复卡片）。数据没丢，就不该动游标。
+}
+/* 折叠胶囊与运行期计数挂在渲染主链上：SSE 每来一个工具卡都可能越界。 */
+let cullQueued = 0;
+function scheduleCull() {
+  if (cullQueued) return;
+  cullQueued = requestAnimationFrame(() => { cullQueued = 0; cullTurns(); });
+}
+
+/* ---------------- 尾轮刷新（方案 §4.4「连带必做」） ----------------
+ * SSE 的 outputPreview 只有 EngineDefaults.DEF_PREVIEW_CHARS=150 字符，原先靠
+ * RunDone → 全量 loadHistory() 补齐完整 output/usage/diff。改成分页后必须只重建尾部那一轮，
+ * 否则工具卡永远只有 150 字符、.meta 的 token 行缺失。整棵树的 innerHTML='' 重建（§1-5）
+ * 恰恰是每轮跑完都卡一下的元凶，这里换成"单个节点替换"。 */
+async function refreshTail() {
+  const sid = state.session;
+  let r = null;
+  try { r = await api(`/api/history?session=${encodeURIComponent(sid)}&turns=1`); } catch (e) { return; }
+  if (sid !== state.session || !r || Array.isArray(r) || !Array.isArray(r.items) || !r.items.length) return;
+  const { frag } = buildTurns(r.items);
+  const fresh = frag.querySelector('.wrap.turn');
+  if (!fresh) return;
+  const all = streamEl.querySelectorAll('.wrap.turn');
+  const last = all.length ? all[all.length - 1] : null;
+  // 仍在等待中的审批/提问卡片是"活的"（挂在 approvals/questions 里跑倒计时），
+  // 落库历史里没有它们 —— 替换尾轮前必须先搬走，否则卡片会凭空消失（§7-4 回归项）。
+  const live = last ? Array.from(last.querySelectorAll('.msg.live')).filter((n) => n.isConnected) : [];
+  if (last) last.replaceWith(fresh); else streamEl.appendChild(fresh);
+  live.forEach((n) => fresh.appendChild(n));
+  // 正在流式写入的那一轮被换掉了：宿主指针必须跟到新节点，否则下一条 SSE
+  // 会因为 isConnected=false 而另起一轮，把同一轮劈成两半。
+  if (state.turnEl === last || !state.turnEl) state.turnEl = fresh;
+  state.pager.newest = r.newest || state.pager.newest;
+  state.tailAt = performance.now();
+  if (state.pinned) {
+    goBottom();
+    requestAnimationFrame(() => { if (state.pinned) goBottom(); });
+  }
 }
 
 /* ---------------- 工作目录（当前会话，可反复指定） ---------------- */
@@ -1255,6 +1846,29 @@ async function loadSessions() {
   paintWaiting();
   if (!state.session && list && list.length) selectSession(list[0].id);
 }
+/* ---------------- 撤销改动（影子 git 快照回滚）----------------
+ * 后端 /api/revert 已经做了三重收敛，这里只负责入口与确认，不复制任何判定：
+ *   · 白名单=本会话 edit/write 过的文件，用户自己的文件与别的会话不受牵连（实测）
+ *   · 运行中后端返 409，这里也先挡一层（省一次无谓请求，也避免用户在跑的时候误点）
+ *   · bash 产物不在识别范围，需要整仓回滚走「高级」分支（all=true）
+ */
+async function revertChanges(all) {
+  if (!state.session) return addNote('请先选择或新建会话', true);
+  if (state.running) return addNote('任务运行中，请先停止再撤销改动', true);
+  const scope = all
+    ? '整仓回滚：会按快照差异还原/删除文件（含 bash 产物），范围可能大于本会话改动。'
+    : '只撤销本会话通过 edit_file / write_file 改过的文件；你自己改的与别的会话不受影响。';
+  if (!window.confirm('撤销最近一轮的文件改动？\n' + scope + '\n这会改动磁盘文件'
+          + '（回滚前状态已另存快照，再点一次可来回切换）。')) return;
+  let r = null;
+  try { r = await api('/api/revert', { session: state.session, steps: 1, all: !!all }); } catch (e) {}
+  if (!r) return addNote('撤销失败：接口无响应', true);
+  if (!r.ok) return addNote('未撤销：' + (r.error || '回滚未产生任何文件变化'), true);
+  addNote('已撤销到 ' + (r.to || '?') + '（还原 ' + r.restored + ' 个、删除 ' + r.deleted + ' 个'
+          + (r.skipped ? '，另有 ' + r.skipped + ' 个非本会话文件未动' : '')
+          + '）。注意：对话历史里模型仍认为自己改过这些文件，必要时重新说明现状。', false);
+}
+
 async function delSession(id) {
   if (!window.confirm('删除会话 ' + id + ' ？消息、待办与计量记录一并清除，不可恢复。')) return;
   let r = null;
@@ -1269,6 +1883,10 @@ async function delSession(id) {
     state.running = false;
     setRunning(false);
     streamEl.innerHTML = '';
+    // 删掉的会话不能把游标/原文缓存/折叠节点留在内存里：残留的 rawCache 会把已删消息
+    // 继续显示在页面上，collapsed 里的游离节点更是永远点不回来。
+    resetPager();
+    if (topIO) { topIO.disconnect(); topIO = 0; }
     $('#crumb').textContent = '选择或新建会话';
     $('#stats').textContent = '';
     state.ctx = null;
@@ -1289,6 +1907,10 @@ async function selectSession(id) {
   state.statsAt = 0;
   state.ctx = null;         // 快照随会话走：先清空，loadStats(true) 立刻读回该会话的真值
   renderCtx();
+  // 分页游标与原文缓存必须随会话一起重置：留着旧会话的 oldest，新会话第一页就会从
+  // 一个毫不相干的游标开始翻（表现为"历史少一截"或反复请求同一页）。
+  resetPager();
+  if (topIO) { topIO.disconnect(); topIO = 0; }
   state.pinned = true;
   state.running = false;
   setRunning(false);
@@ -1301,8 +1923,9 @@ async function selectSession(id) {
   loadStats(true);
   loadWorkdir();
   await loadHistory();
-  // 必须在 loadHistory 之后：它会 streamEl.innerHTML='' 整体重建，
+  // 必须在历史渲染之后：loadPage('tail') 仍会 streamEl.innerHTML='' 整屏重画，
   // 先建卡片会被连带清掉（实测「服务端有 pending、页面却不弹」就是这个竞态）。
+  // 新增的上滑加载只往首部 insert，不碰这条时序。
   loadPending();
   try {
     const st = await api('/api/status?session=' + encodeURIComponent(id));
@@ -1495,6 +2118,7 @@ async function send() {
   inp.value = '';
   growInput();             // 清值不会触发 input 事件，主动收回自动增高留下的高度与溢出角标
   $('#empty') && $('#empty').remove();
+  beginTurn();           // 一条用户指令开启一轮：后续 assistant/工具/审批全进同一个 .wrap.turn
   addUser(text);
   stick();
   const resp = await api('/api/run', { session: state.session, prompt: text, thinking: state.thinking });
@@ -1515,6 +2139,9 @@ async function send() {
 /* ---------------- 绑定 ---------------- */
 $('#think').onclick = () => setThinking(!state.thinking);
 $('#wdset').onclick = () => setWorkdir();
+// Shift+点击 = 整仓回滚（含 bash 产物，范围更大）。刻意不做成第二个按钮：
+// 页面顶栏已经很挤，而这是少数场景，鼠标悬停 title 里有说明。
+$('#revert').onclick = (e) => revertChanges(e.shiftKey);
 $('#mic').onclick = () => micToggle();
 $('#bottom').onclick = () => { stick(); streamEl.focus?.(); };
 $('#input').addEventListener('keydown', (e) => {

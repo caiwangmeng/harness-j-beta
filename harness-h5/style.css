@@ -144,6 +144,11 @@ body {
   font: 11px var(--mono); cursor: pointer; padding: 1px 6px; }
 .wd .wd-btn:hover { background: var(--accent-soft-bg); color: var(--accent); }
 .wd.set { border-color: var(--accent); }
+/* 撤销改动按钮：顶栏里弱化显示（它不是主操作），但可用时给明确可点态 */
+.rv-btn { border: 1px solid var(--border); border-radius: 6px; background: transparent;
+  color: var(--muted); font: 11px var(--mono); cursor: pointer; padding: 3px 8px; white-space: nowrap; }
+.rv-btn:hover:not(:disabled) { background: var(--accent-soft-bg); color: var(--accent); border-color: var(--accent); }
+.rv-btn:disabled { opacity: .38; cursor: not-allowed; }
 .stats { font: 12px var(--mono); color: var(--dim); margin-left: auto; padding-left: 14px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stats .hit { font-weight: 600; }
@@ -173,6 +178,46 @@ body {
 
 .stream { flex: 1; overflow-y: auto; padding: 22px 0 12px; overscroll-behavior: contain; }
 .wrap { max-width: 820px; margin: 0 auto; padding: 0 24px; }
+/* 离屏消息少算 layout/paint（§4.6 补充项）。auto 关键字让浏览器记住上次实际尺寸，
+   比裸 140px 稳定得多；但它不能替代分页与淘汰——DOM 节点与 paint 记录还在，只是不算内部布局。 */
+.wrap.turn { content-visibility: auto; contain-intrinsic-size: auto 140px; }
+/* 整屏重建时一次性关掉进场动画：几百个 .msg 同时跑 fadein 是首屏卡顿的组成部分 */
+.stream.no-anim .msg, .stream.no-anim .wrap { animation: none !important; }
+
+/* 上滑按需加载：IO 的观察目标（1px，必须留在文档流最前面） */
+#top-sentinel { height: 1px; position: relative; }
+.pager-hd { max-width: 820px; margin: 0 auto; padding: 0 24px 10px; display: flex; gap: 10px; align-items: center; }
+.pager-hd .earlier {
+  font: 11px var(--mono); color: var(--dim); background: var(--panel2);
+  border: 1px solid var(--border); border-radius: 20px; padding: 4px 12px; cursor: pointer;
+}
+.pager-hd .earlier:hover { color: var(--accent); border-color: var(--accent); }
+.pager-info { font: 11px var(--mono); color: var(--faint); }
+
+/* 摘要态与展开入口 */
+.fold, .more {
+  display: block; width: 100%; text-align: left; margin: 5px 0 2px;
+  font: 11px var(--mono); color: var(--secondary); background: none;
+  border: 1px dashed var(--border-strong); border-radius: 6px; padding: 4px 9px; cursor: pointer;
+}
+.fold:hover, .more:hover { color: var(--accent); border-color: var(--accent); }
+.fold[disabled], .more[disabled] { opacity: .6; cursor: wait; }
+.lt { min-width: 0; }
+
+/* 运行期淘汰胶囊：定高、居中、可点回原节点（数据在内存，不请求后端）。
+   刻意不做等高占位 div —— 摘要态与展开态高度不同，固定像素必算不准（滚动条乱跳）。 */
+/* .turn-fold 复用 .wrap 的居中宽度，外观画在内层 .tf 上（否则边框会顶满 820px 含 padding） */
+.turn-fold { margin-bottom: 12px; }
+.turn-fold .tf {
+  padding: 6px 12px;
+  font: 11px var(--mono); color: var(--faint); text-align: center; cursor: pointer;
+  border: 1px dashed var(--border-strong); border-radius: 8px; background: var(--panel);
+}
+.turn-fold:hover .tf { color: var(--accent); border-color: var(--accent); }
+
+/* 页边界：新页首条是上一轮的尾巴时给它一条明确的接缝说明，而不是让人以为丢了内容 */
+.turn.cont { border-top: 1px solid var(--border); padding-top: 8px; }
+.cont-hd { font: 11px var(--mono); color: var(--faint); margin-bottom: 6px; }
 
 .empty { text-align: center; margin-top: 14vh; color: var(--dim); }
 .empty-logo { font-size: 52px; color: var(--accent); opacity: .85; }
