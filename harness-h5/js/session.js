@@ -1,0 +1,122 @@
+/* harness-j H5 · 由 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价 */
+
+import { approvals, notify, questions, shortSid } from './card.js';
+import { ctxChip } from './ctx.js';
+import { esc } from './md.js';
+import { delSession, selectSession } from './revert.js';
+import { el } from './scroll.js';
+import { $, api, state } from './state.js';
+import { fmtTok, promptOf } from './stats.js';
+import { renameSession } from './workdir.js';
+
+/* ---------------- 会话列表 ---------------- */
+/*
+ * "在等你"角标。缺了它会漏掉整类任务：SSE 的订阅过滤是按 sessionId 匹配事件文本，
+ * 页面停在会话 A 就永远收不到会话 B 的 PermissionAsked / QuestionAsked（服务端也不重送），
+ * 于是 B 挂在那儿等人，侧栏看起来一切正常，直到超时整轮作废。
+ * 计数走 /api/waiting 轮询（一次遍历 pending 表，极轻）而不是 SSE，就是这个原因。
+ */
+const WAIT_POLL_MS = 8000;
+const waiting = { sessions: {}, total: 0, orphan: 0 };
+let waitTimer = 0;
+// （原 `let titleTimer = 0;` 的初值已并入 state.js 的 state 字面量）
+let baseTitle = document.title;
+
+const waitOf = (sid) => waiting.sessions[sid] || null;
+function waitLabel(w) {
+  if (!w || !w.total) return '';
+  const parts = [];
+  if (w.questions) parts.push(w.questions + ' 问');
+  if (w.approvals) parts.push(w.approvals + ' 批');
+  return parts.join('·');
+}
+async function pollWaiting() {
+  let r = null;
+  try { r = await api('/api/waiting'); } catch (e) { return; }   // 后端重启/网络抖：保留旧角标，别清空
+  if (!r || !r.sessions) return;
+  const prev = waiting.sessions;
+  // 只对"新增"的待办弹通知，别每 8 秒骚扰一次
+  for (const sid of Object.keys(r.sessions)) {
+    const cur = r.sessions[sid];
+    const was = prev[sid] ? prev[sid].total : 0;
+    if (cur.total > was && sid !== state.session) {
+      notify('会话 ' + shortSid(sid) + ' 在等你：' + waitLabel(cur), '切过去处理，任务正挂起等待');
+    }
+  }
+  waiting.sessions = r.sessions;
+  waiting.total = r.total || 0;
+  waiting.orphan = r.orphan || 0;
+  paintWaiting();
+}
+/** 只改角标节点，不重建列表 DOM（重建会丢滚动位置并打断 hover）。 */
+function paintWaiting() {
+  document.querySelectorAll('#sessions .sess').forEach((d) => {
+    const w = waitOf(d.dataset.sid);
+    const slot = d.querySelector('.wait');
+    const txt = waitLabel(w);
+    if (!txt) { if (slot) slot.remove(); return; }
+    if (!slot) {
+      const b = document.createElement('span');
+      b.className = 'wait' + (w.questions ? ' q' : '');
+      d.querySelector('.ttl').appendChild(b);
+    }
+    const n = d.querySelector('.wait');
+    n.textContent = txt;
+    n.className = 'wait' + (w.questions ? ' q' : '') + (d.dataset.sid === state.session ? '' : ' alerting');
+    n.title = '该会话有任务挂起等你处理：提问 ' + (w.questions || 0) + ' 项 / 审批 ' + (w.approvals || 0) + ' 项';
+  });
+  const hint = $('#waiting-hint');
+  if (hint) {
+    // orphan = 子智能体（sub-*）会话的挂起审批：Session 里没有 parentSessionId 可回溯，
+    // 既进不了列表也无法折算到父会话，只能如实报数并说明去哪儿批，免得静默烂到超时。
+    hint.className = 'waiting-hint' + (waiting.orphan ? ' orphan' : '');
+    hint.textContent = waiting.orphan
+      ? `另有 ${waiting.orphan} 项子智能体审批无归属会话，需在命令行 /approve <id>`
+      : '';
+  }
+  paintTitle();
+}
+/** 后台标签页看不到侧栏，靠标题闪烁把人拉回来。 */
+function paintTitle() {
+  const on = waiting.total > 0;
+  if (state.titleTimer) { clearInterval(state.titleTimer); state.titleTimer = 0; }
+  if (!on) { document.title = baseTitle; return; }
+  if (!document.hidden) { document.title = baseTitle; return; }
+  let flip = false;
+  state.titleTimer = setInterval(() => {
+    flip = !flip;
+    document.title = (flip ? '⚠ 等你处理 ' + waiting.total + ' 项 · ' : '· ') + baseTitle;
+  }, 1500);
+}
+function startWaitPoll() {
+  if (waitTimer) return;
+  pollWaiting();
+  waitTimer = setInterval(pollWaiting, WAIT_POLL_MS);
+}
+
+async function loadSessions() {
+  const list = await api('/api/sessions');
+  const box = $('#sessions');
+  box.innerHTML = '';
+  (list || []).forEach(s => {
+    const shown = s.title === 'new session' ? s.id : s.title;
+    const d = el('sess' + (s.id === state.session ? ' active' : ''));
+    d.dataset.sid = s.id;
+    d.innerHTML = `<div class="ttl"><span class="nm">${esc(shown)}</span></div>
+      <div class="stat">${s.turns || 0} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}${s.hit < 0 ? '' : ` · 命中 ${s.hit}%`}${ctxChip(s.ctx)}</div>
+      <button class="ren" title="重命名会话（可反复修改）">✎</button>
+      <button class="del" title="删除会话（不可恢复）">✕</button>`;
+    d.onclick = () => selectSession(s.id);
+    d.querySelector('.ren').onclick = (ev) => { ev.stopPropagation(); renameSession(s.id, shown); };
+    d.querySelector('.del').onclick = (ev) => { ev.stopPropagation(); delSession(s.id); };
+    box.appendChild(d);
+    // 首轮先用 /api/sessions 自带的计数落角标，之后由 pollWaiting 覆盖
+    const w = waitOf(s.id) || (s.waiting ? { total: s.waiting, approvals: s.waitingApprovals, questions: s.waitingQuestions } : null);
+    if (w) { waiting.sessions[s.id] = w; }
+  });
+  paintWaiting();
+  if (!state.session && list && list.length) selectSession(list[0].id);
+}
+
+
+export { WAIT_POLL_MS, baseTitle, loadSessions, paintTitle, paintWaiting, pollWaiting, startWaitPoll, waitLabel, waitOf, waitTimer, waiting };

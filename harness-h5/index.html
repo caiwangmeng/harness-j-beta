@@ -66,6 +66,9 @@
     </footer>
   </main>
 </div>
-<script src="app.js?v=26"></script>
+<!-- 单文件 app.js 已按分区拆成 ES Module（18 个，见 js/）。
+     后端 ServeCommand.handleStatic 按 webDir 任意路径取文件、.js→text/javascript 且 no-cache，
+     所以无需构建、无需 bundle；入口 js/main.js 负责 boot。 -->
+<script type="module" src="js/main.js?v=27"></script>
 </body>
 </html>
