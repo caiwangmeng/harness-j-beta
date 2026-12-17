@@ -100,7 +100,13 @@ run(Signal→Ctx.cancel，Provider SSE 循环同步退出，状态安全落库�
 
 ### harness-h5（Web 控制台，独立目录 `/Users/apple/soft/ai/harness-front/harness-h5`）
 
-opencode 风格深色 UI，零构建 vanilla JS 三件套(index.html/style.css/app.js)：
+opencode 风格深色 UI，零构建零依赖 vanilla JS：`index.html` + `style.css` + `js/`（18 个 ES Module）。
+入口 `js/main.js` 以 `<script type="module">` 加载，**无需 bundler/npm/dev-server**——后端 `handleStatic`
+本就按 webDir 取任意路径、`.js→text/javascript` 且 `no-cache`，`import` 直接生效。
+模块划分即功能地图（state/stats/ctx/md/scroll/turn/tool/card/sse/pager/history/cull/workdir/session/revert/mic/input/main），
+循环依赖刻意允许：跨模块引用都在函数调用期，无模块在顶层求值时读别的模块活值。
+自检脚手架 `harness-front/tools/h5-check.js`（Node ESM 链接 + Proxy 全局抓漏 import）与
+`h5-equiv.js`（新旧实现纯函数对照），可在改动后重跑。
 
 - **持续会话**：侧栏多会话切换，`/api/history` 首屏回放，`/api/sessions` 新建
 - **响应式流**：`/api/event` SSE → TextDelta 打字机(rAF 节流)、ThinkingDelta 慢思考块、ToolCall 卡片(run/ok/err

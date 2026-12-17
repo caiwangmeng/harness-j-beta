@@ -1076,7 +1076,8 @@ public final class ServeCommand {
         };
         byte[] b = Files.readAllBytes(f);
         ex.getResponseHeaders().set("Content-Type", ct);
-        // 前端是本地迭代中的静态文件：禁止启发式缓存，避免刷新拿到旧 app.js。
+        // 前端是本地迭代中的静态文件：禁止启发式缓存，避免刷新拿到旧的 js/*.js。
+        // 按 webDir 取任意路径 + 上面那张后缀表，已足以直接伺服 ES Module（import 无需构建）。
         ex.getResponseHeaders().set("Cache-Control", "no-cache");
         ex.sendResponseHeaders(200, b.length);
         ex.getResponseBody().write(b);
