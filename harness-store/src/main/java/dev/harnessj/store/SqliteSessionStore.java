@@ -5,11 +5,13 @@ import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.MessageJson;
 import dev.harnessj.schema.Part;
+import dev.harnessj.schema.Seq;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -294,6 +296,85 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             throw new RuntimeException(e);
         }
         return out;
+    }
+
+    /**
+     * 走 msg_sid(session_id,seq) 索引倒扫，取到 limit 条即止——不再全表读。
+     * 参数顺序 (session_id, before, before, limit)：{@code (? <= 0 OR seq < ?)} 让"从最新开始"
+     * 与"从游标往前"共用一条 SQL，不必分支拼串。
+     */
+    @Override
+    public List<Seq> pageMessages(String sessionId, long beforeSeq, int limit) {
+        List<Seq> out = new ArrayList<>();
+        if (sessionId == null || limit <= 0) return out;
+        long before = Math.max(0, beforeSeq);
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT seq,data FROM message WHERE session_id=? AND (? <= 0 OR seq < ?)"
+                        + " ORDER BY seq DESC LIMIT ?")) {
+            ps.setString(1, sessionId);
+            ps.setLong(2, before);
+            ps.setLong(3, before);
+            ps.setInt(4, limit);
+            ResultSet rs = ps.executeQuery();
+            while (rs.next()) out.add(new Seq(rs.getLong(1), MessageJson.fromJson(rs.getString(2))));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        Collections.reverse(out);   // SQL 是 DESC（为了"取最近 limit 条"），对外契约是升序
+        return out;
+    }
+
+    @Override
+    public long lastSeq(String sessionId) {
+        if (sessionId == null) return 0;
+        // 与 nextSeq() 同源但不同义：这里要"最后已存在的一个"，nextSeq 给的是"下一个"，混用游标会偏 1。
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT COALESCE(MAX(seq),0) FROM message WHERE session_id=?")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            return rs.next() ? rs.getLong(1) : 0;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public int messageCount(String sessionId) {
+        if (sessionId == null) return 0;
+        try (PreparedStatement ps = db.prepareStatement("SELECT COUNT(*) FROM message WHERE session_id=?")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            return rs.next() ? rs.getInt(1) : 0;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * 轮数走 JSON1 一条索引内计数（与 {@code migrate()} 的回填同一口径）。老库没有 JSON1
+     * 就退回游标遍历——O(n) 但只在页面拉历史时发生一次，且不能因为它把整个接口打红。
+     */
+    @Override
+    public int turnCount(String sessionId) {
+        if (sessionId == null) return 0;
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT COUNT(*) FROM message WHERE session_id=?"
+                        + " AND json_extract(data,'$.role')='USER'"
+                        + " AND json_extract(data,'$.toolCallId') IS NULL")) {
+            ps.setString(1, sessionId);
+            ResultSet rs = ps.executeQuery();
+            return rs.next() ? rs.getInt(1) : 0;
+        } catch (Exception noJson1) {
+            // 老库无 JSON1：退回全量遍历。O(n) 但只在页面拉历史时发生，且不能因为它把接口打红。
+            int n = 0;
+            for (Message m : messages(sessionId)) if (isTurnStart(m)) n++;
+            return n;
+        }
+    }
+
+    /** 与 {@code Seq.turnStart()} 同一判据，两处都要用故显式命名而不是就地写条件。 */
+    private static boolean isTurnStart(Message m) {
+        return m != null && m.role() == Message.Role.USER && !m.isObservation();
     }
 
     @Override

@@ -1,8 +1,10 @@
 package dev.harnessj.store;
 
+import dev.harnessj.common.StoreDefaults;
 import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
+import dev.harnessj.schema.Seq;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -171,6 +173,66 @@ public final class InMemorySessionStore implements SessionStore {
     @Override
     public List<Message> workingMemory(String sessionId) {
         return Projection.workingMemory(messages(sessionId));
+    }
+
+    /**
+     * 下标即游标：history 按插入序，seq = index + {@link StoreDefaults#DEF_SEQ_START}（与 SQLite 侧对齐）。
+     */
+    @Override
+    public List<Seq> pageMessages(String sessionId, long beforeSeq, int limit) {
+        List<Seq> out = new ArrayList<>();
+        if (sessionId == null || limit <= 0) return out;
+        var lock = lock(sessionId);
+        lock.readLock().lock();
+        try {
+            List<Message> list = history.getOrDefault(sessionId, List.of());
+            int to = beforeSeq <= 0 ? list.size() : (int) Math.min(list.size(), Math.max(0, beforeSeq - StoreDefaults.DEF_SEQ_START));
+            int from = Math.max(0, to - limit);
+            for (int i = from; i < to; i++) {
+                out.add(new Seq(i + (long) StoreDefaults.DEF_SEQ_START, list.get(i)));
+            }
+        } finally {
+            lock.readLock().unlock();
+        }
+        return out;
+    }
+
+    @Override
+    public long lastSeq(String sessionId) {
+        var lock = lock(sessionId);
+        lock.readLock().lock();
+        try {
+            List<Message> list = history.get(sessionId);
+            return list == null || list.isEmpty() ? 0 : list.size() - 1L + StoreDefaults.DEF_SEQ_START;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public int messageCount(String sessionId) {
+        var lock = lock(sessionId);
+        lock.readLock().lock();
+        try {
+            return history.getOrDefault(sessionId, List.of()).size();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public int turnCount(String sessionId) {
+        var lock = lock(sessionId);
+        lock.readLock().lock();
+        try {
+            int n = 0;
+            for (Message m : history.getOrDefault(sessionId, List.of())) {
+                if (m != null && m.role() == Message.Role.USER && !m.isObservation()) n++;
+            }
+            return n;
+        } finally {
+            lock.readLock().unlock();
+        }
     }
 
     @Override

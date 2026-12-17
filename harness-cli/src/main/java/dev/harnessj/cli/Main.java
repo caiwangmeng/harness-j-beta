@@ -89,11 +89,23 @@ public final class Main {
         String prompt = null, session = null, model = null, provider = CliDefaults.DEF_PROVIDER, config = null;
         Path dir = null;
         boolean thinking = false, plan = false, yolo = true, mem = false, noSnap = false;
+        boolean all = false;   // revert --all：不受"本会话写过"白名单限制，整仓回滚
+        int steps = 0;         // revert --steps N / --steps last：回滚到第 N 个检查点
         int turns = 0;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             switch (a) {
                 case "run" -> {
+                }
+                case "--all" -> all = true;
+                case "--steps" -> {
+                    String v = i + 1 < args.length ? args[++i] : "last";
+                    if ("last".equals(v) || v.isBlank()) steps = 1;
+                    else if (v.matches("\\d+")) steps = Integer.parseInt(v);
+                    else {
+                        System.err.println("--steps 需要数字或 last，收到: " + v);
+                        System.exit(2);
+                    }
                 }
                 case "-p", "--prompt" -> prompt = args[++i];
                 case "-d", "--dir" -> dir = Path.of(args[++i]);
@@ -116,7 +128,8 @@ public final class Main {
                 }
             }
         }
-        return new Opts(prompt, session, dir, thinking, plan, yolo, turns, provider, model, config, mem, noSnap);
+        return new Opts(prompt, session, dir, thinking, plan, yolo, turns, provider, model, config, mem, noSnap,
+                all, steps);
     }
 
     /**
@@ -148,7 +161,7 @@ public final class Main {
 
     private static void repl(Assemble.App app, Opts o) throws Exception {
         System.out.println("harness-j REPL — 多轮持久会话；运行中直接输入即注入(下一轮转向)；"
-                + "/stop 中断 | /approve|/reject <id> | /answer <id> <ans> | /sessions | /compact | /exit");
+                + "/stop 中断 | /approve|/reject <id> | /answer <id> <ans> | /sessions | /compact | /revert [N] [all] | /exit");
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String sid = sessionId(app, o);
         RunLog.adoptSession(sid); // CLI 单会话：把启动文件并入 harness-<sid>.log
@@ -192,6 +205,35 @@ public final class Main {
                     continue;
                 }
                 compactNow(app, sid);
+                continue;
+            }
+            // 回滚：与 `harness revert` 同一实现（doRevert），避免两处漂移。
+            // 用法 /revert [N] [all] —— N=撤销最近 N 轮，all=整仓回滚（含 bash 产物）。
+            if (line.equals("/revert") || line.startsWith("/revert ")) {
+                if (running.get()) {
+                    System.out.println("(引擎运行中，先 /stop 再回滚——否则会与正在写的文件抢)");
+                    continue;
+                }
+                int rSteps = 1;
+                boolean rAll = false;
+                boolean bad = false;
+                for (String tok : line.substring("/revert".length()).trim().split("\\s+")) {
+                    if (tok.isEmpty() || tok.equals("last")) continue;
+                    if (tok.equals("all")) {
+                        rAll = true;
+                    } else if (tok.matches("\\d+")) {
+                        rSteps = Integer.parseInt(tok);
+                    } else {
+                        bad = true;
+                    }
+                }
+                if (bad) {
+                    System.out.println("用法: /revert [轮数N] [all]   例: /revert 2  或  /revert all");
+                    continue;
+                }
+                if (doRevert(app, sid, rSteps, rAll)) {
+                    System.out.println("(工作区文件已改变，后续对话基于旧内容——建议重新给出指令)");
+                }
                 continue;
             }
             if (handleCommand(app, line)) continue;
@@ -340,25 +382,65 @@ public final class Main {
         return "\"" + s.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"") + "\"";
     }
 
+    /**
+     * 回滚主体。CLI 子命令与 REPL 的 /revert 共用——两份实现必然漂移（尤其错误分支），
+     * 所以只留这一处。不含 app.onClose()：REPL 的 app 是长活的，收尾归调用方。
+     *
+     * @param steps 撤销最近 N 轮（&lt;1 按 1）
+     * @param all   true=不设本会话白名单，整仓回滚
+     * @return 是否真的动了文件（供 REPL 判断该不该提示"可继续"）
+     */
+    private static boolean doRevert(Assemble.App app, String sid, int steps, boolean all) {
+        List<String> hashes = dev.harnessj.snapshot.TouchedFiles.checkpoints(app.store().messages(sid));
+        if (hashes.isEmpty()) {
+            System.out.println("该会话没有快照记录（可能 --no-snapshot 或无 git）");
+            return false;
+        }
+        // hashes[i] = 第 i 轮的「轮前状态」。撤销最后 N 轮 ⇒ 回到 hashes[size-N]。
+        // 注意这不是"第 N 个文件版本"：mock/无工具的轮次也会产生检查点，
+        // 所以只改了 1 个文件的会话可能要 steps=2 才回到写入前（实测 e2e 撞过）。
+        // 越界就钳到最早一档，而不是报错——用户要的是"回到干净状态"。
+        int back = Math.max(1, steps);
+        int idx = Math.max(0, hashes.size() - back);
+        if (back > hashes.size()) {
+            System.out.println("该会话只有 " + hashes.size() + " 个检查点，回滚到最早一档");
+        }
+        String to = hashes.get(idx);
+        // "null" 字面量要挡：早期落库把 null 目录写成字符串 "null"，
+        // Path.of("null") 是相对路径，会让白名单全 miss → revert 误报"无内容可撤销"
+        Path wd = app.store().session(sid).map(dev.harnessj.store.Session::workDir)
+                .filter(w -> w != null && !w.isBlank() && !"null".equals(w))
+                .map(Path::of).orElse(Assemble.defaultWorkDir());
+        // 白名单=本会话真正写过的文件。影子仓 add -A 扫整仓，不加这道闸就会把
+        // 其它会话/用户自己的新文件当"快照后新增"删掉（实测缺陷）。
+        // all=true 显式越闸（null=不设限），因为这是用户自己要求的整仓回滚。
+        java.util.Set<Path> touched = all ? null
+                : dev.harnessj.snapshot.TouchedFiles.of(app.store().messages(sid), wd);
+        if (!all && touched.isEmpty()) {
+            System.out.println("该会话没有通过 edit_file/write_file 改过文件，无内容可撤销。"
+                    + "（bash 产物不在识别范围内；确要整仓回滚请加 --all / /revert all）");
+            return false;
+        }
+        dev.harnessj.snapshot.SnapshotHook.RevertResult r =
+                app.snapshots().forSession(sid, wd).revert(sid, to, touched);
+        if (!r.done()) {
+            // 原实现这里无条件打印"已撤销"，而 revert 其实因 head==null 静默 return 了
+            System.out.println("未撤销：" + (r.reason() == null ? "回滚未产生任何文件变化" : r.reason()));
+            return false;
+        }
+        System.out.println("已撤销到 " + to.substring(0, Math.min(8, to.length()))
+                + "（还原 " + r.restored() + " 个、删除 " + r.deleted() + " 个"
+                + (r.skipped() > 0 ? "，另有 " + r.skipped() + " 个非本会话文件未动" : "") + "）"
+                + (r.reason() == null ? "" : "  " + r.reason()));
+        return r.changed() > 0;
+    }
+
     private static void revert(Opts o) {
         Assemble.Options ao = o.toAssemble();
         ao.yolo = true;
         Assemble.App app = Assemble.build(ao);
         try {
-            String sid = sessionId(app, o);
-            List<String> hashes = new ArrayList<>();
-            for (Message m : app.store().messages(sid)) {
-                for (Part p : m.parts()) {
-                    if (p instanceof Part.StepFinish sf && sf.snapshotHash() != null) hashes.add(sf.snapshotHash());
-                }
-            }
-            if (hashes.isEmpty()) {
-                System.out.println("该会话没有快照记录（可能 --no-snapshot 或无 git）");
-                return;
-            }
-            String to = hashes.get(hashes.size() - 1); // 最后一轮开始前的状态 = 撤销最后一轮
-            app.snapshots().revert(to);
-            System.out.println("已撤销到 " + to.substring(0, Math.min(8, to.length())) + "（最后一轮之前的工作区状态）");
+            doRevert(app, sessionId(app, o), o.steps(), o.all());
         } finally {
             app.onClose().run();
         }
@@ -457,7 +539,9 @@ public final class Main {
                         # 缺省 $HARNESS_WORK_DIR（别名 HARNESS_WORKSPACE），再缺省才回落 cwd。
                         # bin/harness-j 总会显式传 --dir，别依赖启动时的 pwd。
                   harness bench              # 基准跑分（离线用确定性脚本，带 key 走真模型）
-                  harness revert -s <sid>    # git 影子快照撤销最后一轮
+                  harness revert [-s sid] [--steps N|last] [--all]
+                        # git 影子快照撤销。--steps N=回滚最近 N 轮（默认 1）；
+                        # --all=不设本会话白名单限制、整仓回滚（bash 产物也只有这里能撤）
                   harness sessions
                   harness compact [-s sid]  # 手动跑一次摘要压缩（REPL 内 /compact 同义）
                   harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
@@ -475,7 +559,7 @@ public final class Main {
 
     private record Opts(String prompt, String session, java.nio.file.Path dir, boolean thinking, boolean plan,
                         boolean yolo, int turns, String provider, String model, String config,
-                        boolean mem, boolean noSnapshot) {
+                        boolean mem, boolean noSnapshot, boolean all, int steps) {
         Assemble.Options toAssemble() {
             Assemble.Options a = new Assemble.Options();
             a.dir = dir;

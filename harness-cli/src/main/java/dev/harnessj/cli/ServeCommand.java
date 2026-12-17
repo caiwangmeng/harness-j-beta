@@ -1,6 +1,7 @@
 package dev.harnessj.cli;
 
 import dev.harnessj.common.CliDefaults;
+import dev.harnessj.common.WebDefaults;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -22,6 +23,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,14 +43,15 @@ import java.util.concurrent.TimeUnit;
  * GET  /api/asr-status      当前 ASR 后端可用性 {ready,engine,model,reason}
  * POST /api/asr             音频裸字节 → {text}（识别结果只回填输入框，不进消息历史）
  * POST /sessions {title?}   新建会话
- * GET  /history?session=    全量消息（parts 结构化 JSON，首屏渲染）
+ * GET  /api/history?session=&turns=&before=  分页历史（按轮切，长字段截断并标 cut/rawLen；turns 默认 8，before 为游标 seq）
+ * GET  /api/raw?session=&seq=    单条消息原文（截断视图点「展开全文/完整 diff」时按 seq 回源）
  * POST /run {session,prompt,thinking?} 空闲→开跑 started:true；运行中→落库注入 injected:true（引擎下一轮转向）
  * GET  /status?session=      {busy, thinking} —— 页面刷新后恢复按钮状态
  * POST /stop {session}      取消当前 run（状态安全落库）
  * GET  /api/workdir?session=     当前会话工作目录 {session,workdir,exists}
- * POST /api/workdir {session,workdir}  指定/切换会话工作目录（可反复；运行中拒绝）
- * POST /api/rename {session,title}     会话改名（可反复；以用户指定为准）
- * POST /approve {id,decision:once|always|reject,tool?}
+  * POST /api/workdir {session,workdir}  指定/切换会话工作目录（可反复；运行中拒绝）
+  * POST /api/revert {session,steps?,all?}  影子 git 回滚最近 steps 轮（默认1）；运行中拒绝
+  * POST /api/rename {session,title}     会话改名（可反复；以用户指定为准） * POST /approve {id,decision:once|always|reject,tool?}
  * POST /answer {id,answers:[..]|answer,session?}  按题序累加；收齐全部问题才唤醒引擎
  * GET  /api/pending?session=   挂起审批 pending[] + 挂起提问 questions[]（可重放）
  * GET  /event[?session=]    SSE 流（TextDelta/ThinkingDelta/ToolCallStarted/Done、PermissionAsked/RunDone...）
@@ -234,6 +237,151 @@ public final class ServeCommand {
     }
 
     /**
+     * 从<b>升序</b>消息窗口里切出"最近 turns 轮"，切点落在 USER 上。[历史分页方案 §3.5]
+     *
+     * <p>一轮 = 一条非 observation 的 USER + 其后所有 ASSISTANT。反向数轮边界，第 turns+1 个
+     * 边界之后再前移到下一个 USER —— 刻意不把某一轮劈成两半（§2-3 的分页语义：提问和它的
+     * 执行过程必须同页）。被前移甩掉的窗口头部并不丢：调用方按 {@code before=oldest} 翻下一页
+     * 时会把它连同更早的内容一起取回（游标是"严格小于"，天然无重叠、无空洞）。
+     *
+     * <p>整个窗口不足 turns 轮时全量返回：此时页首可能是"上一页未取完的轮"的尾巴（窗口受
+     * {@code WebDefaults.DEF_HISTORY_MAX_MSGS} 截短所致），前端容忍并标「⤒ 上文续」。
+     *
+     * @return 升序子列表；{@code turns<=0} 或空输入返回空列表（不抛，免得一个坏参数打断页面）
+     */
+    static List<dev.harnessj.schema.Seq> cutTurns(List<dev.harnessj.schema.Seq> asc, int turns) {
+        if (asc == null || asc.isEmpty() || turns <= 0) return List.of();
+        int count = 0, cut = -1;
+        for (int i = asc.size() - 1; i >= 0; i--) {
+            if (!asc.get(i).turnStart()) continue;
+            if (++count > turns) {
+                cut = i + 1;
+                break;
+            }
+        }
+        if (cut < 0) return asc;
+        while (cut < asc.size() && !asc.get(cut).turnStart()) cut++;
+        return asc.subList(Math.min(cut, asc.size()), asc.size());
+    }
+
+    /**
+     * 一页历史的全部裁页结论。抽成纯函数产物，是为了让"轮边界/游标/hasMore"这套最容易出错的
+     * 逻辑能在单测里直接断言，而不用为一个 boolean 去起整套服务。
+     *
+     * @param items   升序消息（页内容）
+     * @param hasMore 是否还有更早的一页（前端 IO 触发条件的唯一依据）
+     * @param oldest  本页最小 seq；空页 0 —— 下一页的 before 游标
+     * @param newest  本页最大 seq；空页 0
+     * @param turns   本页轮数
+     */
+    record HistoryPage(List<dev.harnessj.schema.Seq> items, boolean hasMore, long oldest, long newest, int turns) {
+    }
+
+    /**
+     * 由「游标窗口 + 页大小」裁出一页。窗口必须是 {@code pageMessages} 返回的升序列表。
+     */
+    static HistoryPage pageOf(List<dev.harnessj.schema.Seq> window, int turns) {
+        List<dev.harnessj.schema.Seq> win = window == null ? List.of() : window;
+        List<dev.harnessj.schema.Seq> page = cutTurns(win, turns);
+        // 两种"还有更早"：① 本轮裁页把窗口头部切掉了（留待下一页）；
+        // ② 窗口被 MAX_MSGS 读满，库里可能还有更多。
+        // 只按 ② 判会让"一轮就有 240 条消息"的会话永远翻不到头；只按 ① 判会在轮数刚好
+        // 等于 turns 时提前收工 —— 都得算上。
+        boolean windowFull = win.size() >= WebDefaults.DEF_HISTORY_MAX_MSGS;
+        // seq 从 1 起（StoreDefaults.DEF_SEQ_START）：窗口首条就是 1 → 已摸到库底，
+        // 此时即便读满也不能报 hasMore，否则前端白翻一页、还容易撞上熔断提示。
+        boolean reachedFloor = !win.isEmpty() && win.get(0).value() <= 1;
+        boolean hasMore = win.size() - page.size() > 0 || (windowFull && !reachedFloor);
+        return new HistoryPage(page, hasMore,
+                page.isEmpty() ? 0 : page.get(0).value(),
+                page.isEmpty() ? 0 : page.get(page.size() - 1).value(),
+                countTurns(page));
+    }
+
+    /**
+     * 页体积闸门：从页首（最老）丢起，直到总字节回到预算内。[历史分页方案 §3.5]
+     *
+     * <p>为什么条数上限不够：线上真实会话存在"一条提问 + 几百条工具往返"（只有 1 轮），
+     * 按轮裁页根本切不开，8 轮那一页实测 464KB。字节闸门是最后一道，且必须
+     * <b>从头部丢</b>——尾部那条最新消息绝不能掉（§2-11：首屏永远少一段回答）。
+     *
+     * <p>预算按 <b>UTF-8 字节</b>算，不能用 {@code String.length()}：响应体是按 UTF-8 写出的，
+     * 而中文一字占 3 个字节、占 1 个 char。用字符数比字节预算会少算近 4 成 —— 实测
+     * 384KB 的闸门在裁完后仍返回 429KB，等于闸门形同虚设。
+     *
+     * <p>丢了东西就把 hasMore 置回 true：被丢的部分不是不存在，而是留给 before=oldest 下一页
+     * 取回，所以不会丢消息，只会"首屏少显示几轮"。
+     *
+     * @param jsons  页内每条消息已序列化好的 JSON（顺序即升序）
+     * @param budget 允许的总字节（UTF-8）
+     * @return 起始下标（0 表示一个没丢）
+     */
+    static int trimToBytes(List<String> jsons, int budget) {
+        if (jsons == null || jsons.isEmpty()) return 0;
+        long total = 0;
+        for (String j : jsons) total += utf8Len(j) + 1;   // +1 = 逗号
+        if (total <= budget) return 0;
+        int from = 0;
+        // 至少留一条：宁可首屏超预算，也不能把最新消息裁没
+        while (from < jsons.size() - 1 && total > budget) {
+            total -= utf8Len(jsons.get(from)) + 1;
+            from++;
+        }
+        return from;
+    }
+
+    /** UTF-8 编码长度（与响应体写出字节数同口径），避免整串 getBytes 的额外分配。 */
+    static int utf8Len(String s) {
+        int n = 0;
+        for (int i = 0, len = s.length(); i < len; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) n += 1;
+            else if (c < 0x800) n += 2;
+            else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                n += 4;
+                i++;
+            } else n += 3;
+        }
+        return n;
+    }
+
+    /** 页内轮数（轮边界条数）。页首是上一轮尾巴时可能比"看起来的段数"少 1，这是有意口径。 */
+    static int countTurns(List<dev.harnessj.schema.Seq> asc) {
+        int n = 0;
+        if (asc != null) for (dev.harnessj.schema.Seq s : asc) if (s.turnStart()) n++;
+        return n;
+    }
+
+    /** turns：非法回默认，越界 clamp 到 [1, DEF_HISTORY_TURNS_MAX]，绝不放行 turns=99999 变成全表扫。 */
+    static int clampTurns(String raw) {
+        int v;
+        try {
+            v = raw == null || raw.isBlank() ? WebDefaults.DEF_HISTORY_TURNS : Integer.parseInt(raw.strip());
+        } catch (NumberFormatException bad) {
+            return WebDefaults.DEF_HISTORY_TURNS;
+        }
+        if (v <= 0) return WebDefaults.DEF_HISTORY_TURNS;
+        return Math.min(v, WebDefaults.DEF_HISTORY_TURNS_MAX);
+    }
+
+    /** 游标 seq：非法/负数一律当 0（= 从最新一条开始），不做"猜意图"。 */
+    static long clampCursor(String raw) {
+        try {
+            long v = raw == null || raw.isBlank() ? 0 : Long.parseLong(raw.strip());
+            return Math.max(0, v);
+        } catch (NumberFormatException bad) {
+            return 0;
+        }
+    }
+
+    /** 字节数说人话（/api/raw 拒绝过大响应时的提示文案）。 */
+    private static String fmtBytes(int b) {
+        return b < 1024 ? b + " 字节"
+                : b < 1024 * 1024 ? String.format("%.1fKB", b / 1024.0)
+                : String.format("%.1fMB", b / 1024.0 / 1024.0);
+    }
+
+    /**
      * 计量列：四档 token + 命中率 + 模型名（后端算好，页面只上色）。
      */
     private static String usageJson(Session s) {
@@ -401,6 +549,60 @@ public final class ServeCommand {
                     + "\",\"exists\":" + Files.isDirectory(Path.of(wd)) + "}");
         });
 
+        // 回滚：撤销本会话最近 N 轮对工作区的文件改动（影子 git 快照）。运行中拒绝，
+        // 否则会与正在跑的 run 抢着写文件。与 CLI `harness revert` 同一套底层，
+        // 只是这里给页面用、且必须把结构化结果回给前端展示。
+        server.createContext("/api/revert", ex -> {
+            JsonNode b = body(ex);
+            String sid = b.path("session").asText("");
+            if (sid.isBlank() || app.store().session(sid).isEmpty()) {
+                json(ex, 404, "{\"ok\":false,\"error\":\"会话不存在\"}");
+                return;
+            }
+            if (Boolean.TRUE.equals(busy.get(sid))) {
+                json(ex, 409, "{\"ok\":false,\"error\":\"会话正在运行，请先停止再回滚\"}");
+                return;
+            }
+            int steps = b.path("steps").asInt(1);
+            if (steps < 1) steps = 1;
+            boolean all = b.path("all").asBoolean(false);
+
+            // 检查点收集与 CLI 共用一处实现（TouchedFiles.checkpoints），避免两边遍历逻辑漂移
+            List<String> hashes = dev.harnessj.snapshot.TouchedFiles.checkpoints(app.store().messages(sid));
+            if (hashes.isEmpty()) {
+                json(ex, 200, "{\"ok\":false,\"error\":\"该会话没有快照记录（可能未开启快照或无 git）\"}");
+                return;
+            }
+            int idx = hashes.size() - steps;
+            if (idx < 0) idx = 0;
+            String to = hashes.get(idx);
+
+            // "null" 字面量与 CLI 侧同样要挡（历史落库把 null 目录写成字符串 "null"）
+            Path wd = app.store().session(sid).map(Session::workDir)
+                    .filter(w -> w != null && !w.isBlank() && !"null".equals(w))
+                    .map(Path::of).orElse(defaultWorkDir);
+            java.util.Set<Path> touched = all ? null
+                    : dev.harnessj.snapshot.TouchedFiles.of(app.store().messages(sid), wd);
+            if (!all && touched.isEmpty()) {
+                json(ex, 200, "{\"ok\":false,\"error\":\"该会话没有通过 edit_file/write_file 改过文件，"
+                        + "无内容可撤销（bash 产物不在识别范围，需要整仓回滚请传 all=true）\"}");
+                return;
+            }
+            dev.harnessj.snapshot.SnapshotHook.RevertResult r =
+                    app.snapshots().forSession(sid, wd).revert(sid, to, touched);
+            if (!r.done()) {
+                json(ex, 200, "{\"ok\":false,\"error\":" + jsonStr(r.reason() == null
+                        ? "回滚未产生任何文件变化" : r.reason()) + "}");
+                return;
+            }
+            log.info("/api/revert 完成 sid={} to={} 还原={} 删除={} 未动={}", sid,
+                    to.substring(0, Math.min(8, to.length())), r.restored(), r.deleted(), r.skipped());
+            json(ex, 200, "{\"ok\":true,\"session\":\"" + esc(sid) + "\",\"to\":\""
+                    + esc(to.substring(0, Math.min(8, to.length()))) + "\",\"restored\":" + r.restored()
+                    + ",\"deleted\":" + r.deleted() + ",\"skipped\":" + r.skipped()
+                    + ",\"steps\":" + steps + "}");
+        });
+
         // 会话改名：用户可反复修改，改名后以用户指定为准（首句自动命名只在默认名时生效，见引擎侧）。
         server.createContext("/api/rename", ex -> {
             JsonNode b = body(ex);
@@ -465,15 +667,129 @@ public final class ServeCommand {
             }
         });
 
+        // 分页历史（按「轮」切，长正文按 WebDefaults.DEF_HISTORY_MAX_CHARS 截断并标 cut/rawLen）。
+        // 打开会话只取最新一页，上滑到接近顶部时带 before=oldest 取更早一页 —— 见实施方案 §3.5。
         server.createContext("/api/history", ex -> {
             String sid = query(ex, "session");
-            var msgs = app.store().messages(sid);
-            StringBuilder sb = new StringBuilder("[");
-            for (int i = 0; i < msgs.size(); i++) {
-                if (i > 0) sb.append(',');
-                sb.append(MessageJson.toJson(msgs.get(i)));
+            if (sid == null || sid.isBlank() || app.store().session(sid).isEmpty()) {
+                json(ex, 404, "{\"ok\":false,\"error\":\"会话不存在\"}");
+                return;
             }
-            json(ex, 200, sb.append(']').toString());
+            // all=1：退回旧的「全量 + 裸数组」，仅供排障（新前端不使用）。先发后端再发前端时，
+            // 它同时也是旧前端的续命通道，稳定后再摘。
+            if ("1".equals(query(ex, "all"))) {
+                long t0 = System.currentTimeMillis();
+                List<Message> msgs = app.store().messages(sid);
+                StringBuilder sb = new StringBuilder("[");
+                for (int i = 0; i < msgs.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(MessageJson.toJson(msgs.get(i)));
+                }
+                log.warn("/api/history 命中 all=1 全量回退 sid={} msgs={} bytes={} ms={}"
+                        + "（老前端在打新后端，或有人在排障；该路径不分页、不截断，会随轮次线性变慢）",
+                        sid, msgs.size(), sb.length(), System.currentTimeMillis() - t0);
+                json(ex, 200, sb.append(']').toString());
+                return;
+            }
+            int turns = clampTurns(query(ex, "turns"));
+            long before = clampCursor(query(ex, "before"));
+            long t0 = System.currentTimeMillis();
+            // 一次读满硬上限条数，再按轮切：cutTurns 保证结果必然 <= MAX_MSGS（"轮数超宽先截到此"），
+            // 且切点尽量落在 USER 上，页边界不会把提问和它的执行过程切开。
+            List<dev.harnessj.schema.Seq> win =
+                    app.store().pageMessages(sid, before, WebDefaults.DEF_HISTORY_MAX_MSGS);
+            HistoryPage p = pageOf(win, turns);
+            List<dev.harnessj.schema.Seq> page = p.items();
+            boolean hasMore = p.hasMore();
+            long oldest = p.oldest();
+            long newest = p.newest();
+            int pageTurns = p.turns();
+
+            // 先序列化到列表，再按字节闸门裁页。裁完才知道最终页体积，而 oldest/turns/hasMore
+            // 都必须按**实际发出去**的内容回写 —— 否则前端拿到的 oldest 会指向一条没发出去的消息，
+            // 下一页就永远取不回来（表现为"翻页翻不到头"）。
+            List<String> jsons = new ArrayList<>(page.size());
+            List<long[]> stats = new ArrayList<>(page.size());   // 逐条 {截断字段数, 最大 rawLen}
+            for (dev.harnessj.schema.Seq s : page) {
+                long[] c = new long[2];
+                jsons.add(MessageJson.toHistoryJson(s.message(), s.value(),
+                        WebDefaults.DEF_HISTORY_MAX_CHARS, c));
+                stats.add(c);
+            }
+            int from = trimToBytes(jsons, WebDefaults.DEF_HISTORY_MAX_PAGE_BYTES);
+            if (from > 0) {
+                List<dev.harnessj.schema.Seq> kept = page.subList(from, page.size());
+                oldest = kept.get(0).value();
+                pageTurns = countTurns(kept);
+                hasMore = true;   // 裁掉的是更老的部分，不是不存在 —— 留给下一页
+                log.info("/api/history 页体积超闸门，从页首裁掉 {} 条 sid={} 闸门={} 裁后 msgs={}",
+                        from, sid, WebDefaults.DEF_HISTORY_MAX_PAGE_BYTES, kept.size());
+            }
+            long[] cut = new long[2];  // 汇总只算实际发出的部分，否则排障时数字与现场对不上
+            for (int i = from; i < stats.size(); i++) {
+                cut[0] += stats.get(i)[0];
+                if (stats.get(i)[1] > cut[1]) cut[1] = stats.get(i)[1];
+            }
+            StringBuilder sb = new StringBuilder("{\"session\":").append(jsonStr(sid)).append(",\"items\":[");
+            for (int i = from; i < jsons.size(); i++) {
+                if (i > from) sb.append(',');
+                sb.append(jsons.get(i));
+            }
+            sb.append("],\"newest\":").append(newest)
+                    .append(",\"oldest\":").append(oldest)
+                    .append(",\"hasMore\":").append(hasMore)
+                    .append(",\"turns\":").append(pageTurns)
+                    .append(",\"totalMsgs\":").append(app.store().messageCount(sid))
+                    .append(",\"totalTurns\":").append(app.store().turnCount(sid))
+                    // maxChars 回传：页面显示的"共 N 字符"以此为准，杜绝前后端两套阈值漂移
+                    .append(",\"maxChars\":").append(WebDefaults.DEF_HISTORY_MAX_CHARS)
+                    .append('}');
+            String body = sb.toString();
+            // bytes 报真实 UTF-8 字节数（响应体就是这个）：早先用 body.length() 是 UTF-16 字符数，
+            // 中文会话下比实际小近 4 成，会让人误判"闸门生效了"而其实没生效。
+            log.info("/api/history sid={} before={} turns={} → msgs={} turns={} bytes={} hasMore={} trimmed={} ms={}",
+                    sid, before, turns, jsons.size() - from, pageTurns, utf8Len(body), hasMore, from,
+                    System.currentTimeMillis() - t0);
+            // 每页汇总一条，别逐字段刷屏：这是"视图是否失真/页体积为何这么大"的唯一现场
+            if (cut[0] > 0) {
+                log.debug("/api/history 截断生效 sid={} fields={} maxRawLen={} 阈值={}",
+                        sid, cut[0], cut[1], WebDefaults.DEF_HISTORY_MAX_CHARS);
+            }
+            json(ex, 200, body);
+        });
+
+        // 单条原文：截断视图点「展开全文/完整 diff」时按 seq 回源。整条消息返回（实现简单、
+        // 单条上限由 ToolDefaults.DEF_TRUNCATE_MAX_BYTES=50KB 兜住），过大直接拒绝而不是吐巨型响应。
+        server.createContext("/api/raw", ex -> {
+            String sid = query(ex, "session");
+            if (sid == null || sid.isBlank() || app.store().session(sid).isEmpty()) {
+                json(ex, 404, "{\"ok\":false,\"error\":\"会话不存在\"}");
+                return;
+            }
+            long seq = clampCursor(query(ex, "seq"));
+            if (seq < 1) {
+                json(ex, 400, "{\"ok\":false,\"error\":\"需要 seq（会话内游标，>=1）\"}");
+                return;
+            }
+            // 借 msg_sid(session_id,seq) 索引点查：seq 严格小于 seq+1 的最近一条即为目标行
+            List<dev.harnessj.schema.Seq> hit = app.store().pageMessages(sid, seq + 1, 1);
+            if (hit.isEmpty() || hit.get(0).value() != seq) {
+                log.warn("/api/raw 未命中 sid={} seq={}（消息可能已被删除或游标来自旧会话）", sid, seq);
+                json(ex, 404, "{\"ok\":false,\"error\":\"消息不存在\"}");
+                return;
+            }
+            String data = MessageJson.toJson(hit.get(0).message());
+            int bytes = data.getBytes(StandardCharsets.UTF_8).length;
+            if (bytes > WebDefaults.DEF_RAW_MAX_BYTES) {
+                log.warn("/api/raw 过大拒绝 sid={} seq={} bytes={} 上限={}", sid, seq, bytes,
+                        WebDefaults.DEF_RAW_MAX_BYTES);
+                // 200 + error：让前端能在卡片位置显示提示，而不是抛异常打断展开动作
+                json(ex, 200, "{\"seq\":" + seq + ",\"error\":"
+                        + jsonStr("该条过大（" + fmtBytes(bytes) + "），已拒绝返回原文") + "}");
+                return;
+            }
+            // data 是"JSON 文本"而非嵌套对象：前端 JSON.parse 一次即得消息，服务端不必二次建树
+            json(ex, 200, "{\"seq\":" + seq + ",\"bytes\":" + bytes + ",\"data\":" + jsonStr(data) + "}");
         });
 
         server.createContext("/api/run", ex -> {

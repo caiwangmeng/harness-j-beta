@@ -2,6 +2,7 @@ package dev.harnessj.store;
 
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
+import dev.harnessj.schema.Seq;
 
 import java.util.List;
 import java.util.Optional;
@@ -51,8 +52,45 @@ public interface SessionStore {
 
     /**
      * 全量历史（审计/回放用，未压缩视图）。
+     *
+     * <p>引擎每轮重载历史走这条（配合 {@link #workingMemory}），<b>不要</b>为分页改它——
+     * Web 端的分页历史另有 {@link #pageMessages}，两条路径互不影响。
      */
     List<Message> messages(String sessionId);
+
+    /**
+     * 分页历史（审计/回放视图，未压缩）。返回 seq 严格小于 {@code beforeSeq} 的最近 {@code limit} 条，
+     * 按 seq <b>升序</b>返回，便于调用方直接顺序渲染。[历史分页方案 §3.2]
+     *
+     * <p>刻意返回 {@link Seq}（游标 + 消息）而不是裸 {@code List<Message>}：seq 不在
+     * {@code MessageJson.toJson} 的输出里，前端要靠它做「展开全文」的回源游标与向上翻页的锚点。
+     *
+     * @param beforeSeq {@code <=0} 表示从最新一条开始往前取
+     */
+    List<Seq> pageMessages(String sessionId, long beforeSeq, int limit);
+
+    /**
+     * 会话内最大 seq（最新游标）；空会话返回 0。
+     *
+     * <p>与 store 内部的"下一个 seq"不是同一个值：这里返回<b>最后已存在</b>的一个。
+     * 拿它当游标传给 {@link #pageMessages} 的 before 会正好跳过最新那条消息（差 1 的坑）。
+     */
+    long lastSeq(String sessionId);
+
+    /**
+     * 会话消息总数（给前端显示"已加载 X / Y"）。负数会话/不存在的会话返回 0。
+     */
+    int messageCount(String sessionId);
+
+    /**
+     * 会话内的「轮数」= 轮边界条数，口径与 {@code Seq.turnStart()} 严格一致
+     * （Role=USER 且非 observation）。分页响应里的 totalTurns 用它。
+     *
+     * <p>别拿 {@code Session#turns()} 替代：那是引擎每<b>模型步</b> +1 的累计值（含子智能体回计），
+     * 一次用户提问可能烧掉几十步。页面若把两套"轮"混着显示，就会出现
+     * 「已加载 8 / 27 轮」与顶栏「轮次 213」互相打脸。
+     */
+    int turnCount(String sessionId);
 
     /**
      * 发给模型的投影视图：filterCompacted —— 只取最近一次已完成压缩之后的窗口，

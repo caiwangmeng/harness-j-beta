@@ -448,7 +448,10 @@ public final class AgentEngine implements AgentRunner {
         AtomicReference<Message.Usage> usageRef = new AtomicReference<>();
 
         // 快照预捕获：流开始前 track（防工具先于捕获改动被漏）。[OC processor.ts:99-102]
-        String snapHash = !thinking ? snapshots.track() : null;
+        // forSession：会话可能已通过页面切过工作目录，快照必须打在「工具真正写文件的目录」上，
+        // 否则 revert 还原的是装配级目录，跟本轮改动毫无关系。
+        SnapshotHook snap = thinking ? null : snapshots.forSession(sessionId, workDirOf(sessionId));
+        String snapHash = snap == null ? null : snap.track(sessionId);
 
         LlmClient.Request req = new LlmClient.Request(config.model(), body, tools, config.limit(),
                 new LlmClient.Request.Options(null, null, null, sessionId));

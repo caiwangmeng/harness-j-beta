@@ -244,9 +244,13 @@ public class IntegrationCheck {
             String h0 = st10.messages("s10").stream().flatMap(m -> m.parts().stream())
                     .filter(p -> p instanceof Part.StepFinish).map(p -> ((Part.StepFinish) p).snapshotHash())
                     .filter(java.util.Objects::nonNull).findFirst().orElse(null);
-            git.revert(h0);
-            ok(existed && h0 != null && !Files.exists(repo.resolve("f.txt")),
-                    "影子 git 快照 + revert 撤销文件（existed=" + existed + "）");
+            // 白名单传 null = 整仓撤销（等价 CLI 显式 revert 全部差异）。
+            // 这里必须 null：f.txt 是 bash 重定向建的，TouchedFiles 只认 edit/write 的 path，
+            // 按设计 bash 产物不进白名单（宁少动不误删），用空集会被判为"无可撤销内容"。
+            dev.harnessj.snapshot.SnapshotHook.RevertResult rr = git.revert("s10", h0, null);
+            ok(existed && h0 != null && rr.done() && !Files.exists(repo.resolve("f.txt")),
+                    "影子 git 快照 + revert 撤销文件（existed=" + existed + " done=" + rr.done()
+                            + " deleted=" + rr.deleted() + "）");
         } else {
             ok(false, "snapshot：git 不可用");
         }

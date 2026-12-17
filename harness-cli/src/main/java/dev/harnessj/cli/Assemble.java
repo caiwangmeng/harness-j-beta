@@ -108,7 +108,9 @@ public final class Assemble {
         // 快照钩子：家目录工作区自动关闭（防 git add -A 全盘扫描）。
         boolean homeDir = workDir.toAbsolutePath().equals(Path.of(System.getProperty("user.home")).toAbsolutePath());
         if (homeDir && !o.noSnapshot) log.warn("工作区=家目录，快照已自动关闭（请在项目目录启动，避免 git add -A 全盘扫描）");
-        SnapshotHook snapshots = (o.noSnapshot || homeDir) ? SnapshotHook.noop() : new ShadowGit(workDir, dataDir);
+        // of() 而非 new：同一工作区复用同一实例（共享 init/index/熔断状态），不同工作区各自独立
+        // —— 会话切目录后 forSession() 会取到对应目录的实例，快照范围与工具写入范围这才对得上。
+        SnapshotHook snapshots = (o.noSnapshot || homeDir) ? SnapshotHook.noop() : ShadowGit.of(workDir, dataDir);
 
         ModelLimit limit = r.limit != null ? r.limit : ModelLimits.of(o.model);
         // 审批等待上限与「拒绝后是否继续跑」必须可配：
