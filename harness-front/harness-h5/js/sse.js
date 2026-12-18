@@ -5,6 +5,8 @@ import { ctxChip, renderCtx } from './ctx.js';
 import { refreshTail } from './cull.js';
 import { send } from './input.js';
 import { esc } from './md.js';
+import { collapseProcess } from './fold.js';
+import { queueRail } from './rail.js';
 import { autoScroll, el, startPump, stopPump, syncJumpBtn } from './scroll.js';
 import { loadSessions, pollWaiting } from './session.js';
 import { $, api, state, streamEl } from './state.js';
@@ -62,6 +64,9 @@ function connect() {
       }
       case 'ToolCallStarted':
         finalizeBubble();
+        // 需求 a：这一步之前的那段推理已经"用完了"（模型已经决定动手），立刻收起它。
+        // 卡片随后 append 在同一轮里，画面就稳定在「一行推理标题 + 当前工具卡」。
+        finalizeThinking();
         spinStart();
         toolCard(d.callId, d.name, d.argsPreview, 'running', null);
         break;
@@ -105,6 +110,11 @@ function connect() {
       case 'RunDone':
         finalizeBubble();
         finalizeThinking();
+        // 需求 b：整轮收尾 = 最终答案已给出 → 本轮所有过程内容（推理块 + 工具卡）默认收起，
+        // 画面只剩「你的指令 + 模型回答」。只收刚结束的这一轮，别动更早的轮次：
+        // 用户可能正手动展开着上面某一轮看细节，全屏收起会把他的阅读现场抹掉。
+        collapseProcess(state.turnEl);
+        queueRail();
         spinStop();
         state.running = false;
         setRunning(false);
@@ -120,6 +130,9 @@ function connect() {
           // 尾轮刷新（§4.4 必做）：落库真值带完整 output/usage/diff，SSE 预览只有 150 字符。
           // 只重建最后一轮，不再全树 innerHTML='' 重建 —— 那正是旧版每轮跑完都卡一下的成因。
           await refreshTail();
+          // refreshTail 用落库真值重建了尾轮节点：折叠态由 history 侧默认收起，
+          // 但节点身份换了，rail 的摘要缓存靠指纹失配重算，这里显式催一次。
+          queueRail();
           // chip 放在尾轮之后（不在 .wrap.turn 内）：refreshTail() 替换尾轮节点时不会被连带清掉，
           // 也就不需要旧版"append → 重建 → 再 append 一次"的补丁写法。
           const old = $('#done-chip');

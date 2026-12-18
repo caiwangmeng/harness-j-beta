@@ -2,6 +2,7 @@
 
 import { buildTurns, loadHistory } from './history.js';
 import { MAX_TURNS_DOM } from './pager.js';
+import { queueRail } from './rail.js';
 import { el, settleBottom } from './scroll.js';
 import { $, api, state, streamEl } from './state.js';
 import { toolCard } from './tool.js';
@@ -45,6 +46,7 @@ function cullTurns() {
       state.lastSetTop = streamEl.scrollTop;
       ph.dataset.ci = '';
       rec.ph.remove();
+      queueRail();   // 该轮重新回到文档里 → 速览栏要把它补回来（胶囊态刻意不列，见 rail.js）
     };
     w.replaceWith(ph);
     excess--;

@@ -1,11 +1,13 @@
 /* harness-j H5 · 由 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价 */
 
+import { foldStat, setFold } from './fold.js';
 import { esc, fmtMs, md } from './md.js';
 import { MAX_PAGES, PAGE_TURNS, SUM, TAIL_GUARD_MS, ensureChrome, paintPager, putLong } from './pager.js';
+import { resetRail } from './rail.js';
 import { el, settleBottom, stopSettle } from './scroll.js';
 import { $, api, state, streamEl } from './state.js';
 import { toolCard } from './tool.js';
-import { addNote, ensureTurn, metaHtml, msgNode, turnNode } from './turn.js';
+import { addNote, ensureTurn, metaHtml, msgNode, thinkNode, turnNode } from './turn.js';
 
 /* ---- 一条落库消息 → DOM（全部塞进给定轮宿主，绝不直接碰 streamEl） ---- */
 function renderMessage(m, host) {
@@ -28,11 +30,17 @@ function renderMessage(m, host) {
   let last = null;
   (m.parts || []).forEach((p, i) => {
     if (p.k === 'reasoning' && p.text) {
-      const mm = msgNode('assistant', '推理' + (p.endMs && p.startMs ? ' · ' + fmtMs(p.endMs - p.startMs) : ''), host);
-      const t = el('thinking model', '<b>◌ 模型推理</b>');
-      mm.appendChild(t);
-      putLong(t, p, 'text', seq, i, { lines: SUM.reasoning });
-      last = mm;
+      // 需求 a/b 的回放口径：历史里的推理早已定稿，没有"正在思考"可看，直接以收起态建出来，
+      // 与 SSE 跑完一轮后的画面一致（否则刷新前后同一会话的观感完全不同）。
+      const ms = p.endMs && p.startMs ? fmtMs(p.endMs - p.startMs) : '';
+      const n = thinkNode(host, {
+        plan: false, folded: true,
+        label: '推理' + (ms ? ' · ' + ms : ''),
+        title: '◌ 模型推理' + (ms ? ' · ' + ms : ''),
+      });
+      putLong(n.fb, p, 'text', seq, i, { lines: SUM.reasoning });
+      setFold(n.box, true, { summary: foldStat(n.box) });
+      last = n.msg;
     } else if (p.k === 'tool') {
       last = renderHistoryTool(p, i, seq, host);
     } else if (p.k === 'text' && p.text) {
@@ -139,6 +147,7 @@ async function loadPage(mode) {
     const next = streamEl.scrollHeight - prevH + prevT;
     streamEl.scrollTop = next;
     state.lastSetTop = next;                    // 复用回声机制，别被 scroll 监听误判成"用户上翻"
+    resetRail();                                // 首部插了一整页新轮 → 速览条目要重排
     // 用户在往上翻，贴底沉降到此为止：否则下一帧的 goBottom 会把刚锚好的位置甩回底部
     stopSettle();
     // 页边界接缝的说明在 buildTurns 里已随 .turn.cont 一起给出，这里不再补标记
@@ -179,6 +188,7 @@ async function loadPage(mode) {
     // 必须走 settleBottom 而不是裸 goBottom：见上方「布局沉降期」注释——
     // content-visibility 下刚插入的轮次高度还没铺开，一次 scrollTop 会被夹回 0。
     settleBottom();
+    resetRail();   // 整屏重画（切会话/首屏）→ 速览按新节点重建，旧缓存随节点被 GC
   }
   paintPager();
   observeTop();
@@ -217,6 +227,7 @@ function legacyRenderAll(msgs) {
   state.pagerTotalMsgs = msgs.length;
   state.pinned = pinned;
   settleBottom();
+  resetRail();   // 同样整屏重画，速览条目全换了
 }
 function addDivider(label) {
   ensureTurn().appendChild(el('divider', esc(label)));

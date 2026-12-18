@@ -175,7 +175,7 @@ function toolCard(callId, name, args, status, output, opt) {
     if (o.seq) card.dataset.seq = o.seq;         // 回源原文靠它
     card.innerHTML = `<div class="head"><span class="st"></span>`
       + `<span class="ic">${TOOL_ICON[name] || '⚙'}</span><span class="title"></span><span class="bg"></span>`
-      + `<span class="hint"></span></div><div class="body"></div>`;
+      + `<span class="peek"></span><span class="hint"></span></div><div class="body"></div>`;
     host.appendChild(card);
     card.querySelector('.head').onclick = () => toggleTool(card);
   }
@@ -208,10 +208,34 @@ function toolCard(callId, name, args, status, output, opt) {
   const html = toolBodyHtml(name, Object.keys(a).length ? a : {}, output, status === 'err', o);
   // body.innerHTML 每次状态刷新都会重写一遍，所以折叠入口的点击必须在赋值后重新绑定
   if (html) { body.innerHTML = html; bindFold(card, body, name, o, status === 'err'); }
+  // 需求 b：工具卡收起时也要说清"这一步得到了什么"，否则一行标题等于把信息藏起来。
+  // 只取首行、只截 90 字符 —— 展开态由 CSS 隐藏 .peek，两份内容不会同时占版面。
+  const peek = card.querySelector('.peek');
+  if (peek) {
+    if (status === 'err') {
+      peek.textContent = '✗ ' + trunc(firstLine(output) || name || '', 90);
+      peek.className = 'peek err';
+    } else if (status === 'ok' || status === 'stale') {
+      peek.textContent = trunc(firstLine(output) || '（无输出）', 90);
+      peek.className = 'peek';
+    } else {
+      peek.textContent = '';
+    }
+  }
+  // 出错仍然自动摊开：失败原因属于"必须看见"的信息，收起只会逼用户每张都点一遍。
   if (status === 'err') card.classList.add('open');
   autoScroll();
   scheduleCull();   // 运行期节点封顶：SSE 每来一张工具卡都可能越界（§4.5）
   return card;
+}
+/** 输出的第一行非空文本（先剥 ANSI，再切超长行）——给收起态的一行预览用。 */
+function firstLine(s) {
+  const raw = stripAnsi(String(s == null ? '' : s));
+  for (const l of raw.split('\n')) {
+    const t = l.trim();
+    if (t) return t.length > 200 ? t.slice(0, 200) + '…' : t;
+  }
+  return '';
 }
 /**
  * 「展开完整 diff / 完整输出」：首屏只建摘要节点，原文按 seq 回源 /api/raw 后**只在该节点**
@@ -279,4 +303,4 @@ function ensureBubbleHost() {
 }
 
 
-export { DOTS, TOOL_ICON, bindFold, codePanel, diffBlock, diffOf, ensureBubbleHost, extLang, kv, parseArgs, spinMaybeStop, spinPaint, spinStart, spinStop, spinTimer, spinners, todoList, toggleTool, toolBodyHtml, toolCard, toolTitle, trunc };
+export { DOTS, TOOL_ICON, bindFold, codePanel, diffBlock, diffOf, ensureBubbleHost, extLang, firstLine, kv, parseArgs, spinMaybeStop, spinPaint, spinStart, spinStop, spinTimer, spinners, todoList, toggleTool, toolBodyHtml, toolCard, toolTitle, trunc };

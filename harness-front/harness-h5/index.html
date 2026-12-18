@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>harness-j · Agent Console</title>
-<link rel="stylesheet" href="style.css?v=24">
+<link rel="stylesheet" href="style.css?v=26">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⌁</text></svg>">
 </head>
 <body>
@@ -54,6 +54,22 @@
 
     <button id="bottom" class="jump hidden" title="回到最新回复">↓ 最新</button>
 
+    <!-- 右缘速览栏（需求 c）：默认不可见，鼠标移到屏幕右缘才滑出。
+         写进 HTML 而不是纯 JS 造，是为了首屏不出现"面板先没有、boot 后闪出来"；
+         js/rail.js 的 initRail() 检测到已有节点就只绑事件。 -->
+    <div id="rail">
+      <div class="rail-hot" title="鼠标移到这里展开对话速览"></div>
+      <button class="rail-tab" type="button"
+              title="对话速览：鼠标移到屏幕右缘展开，点一条直接跳到该处">☰</button>
+      <div class="rail-panel">
+        <div class="rail-hd">速览<span class="rail-sub">你 / AI 各一句 · 点击定位</span>
+          <button class="rail-all" type="button" data-foldall="1"
+                  title="把本页所有模型推理与工具调用一次性收起 / 展开（不影响问答正文）"></button>
+        </div>
+        <div class="rail-list"></div>
+      </div>
+    </div>
+
     <footer id="composer">
       <div class="inputwrap">
         <textarea id="input" rows="1" placeholder="输入指令，Enter 发送 · Shift+Enter 换行 · 运行中输入=注入转向"></textarea>
@@ -69,6 +85,6 @@
 <!-- 单文件 app.js 已按分区拆成 ES Module（18 个，见 js/）。
      后端 ServeCommand.handleStatic 按 webDir 任意路径取文件、.js→text/javascript 且 no-cache，
      所以无需构建、无需 bundle；入口 js/main.js 负责 boot。 -->
-<script type="module" src="js/main.js?v=27"></script>
+<script type="module" src="js/main.js?v=28"></script>
 </body>
 </html>

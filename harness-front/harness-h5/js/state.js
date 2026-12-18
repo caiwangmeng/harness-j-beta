@@ -14,6 +14,7 @@ const state = {
   curBubble: null,     // 流式中的 assistant 文本节点
   curBuf: '',
   curThinking: null,
+  curThinkBox: null,   // 正在生成的那段推理的折叠外壳（.foldable.think）：收尾时靠它就地收起
   pendingText: '',   // TextDelta 到下一帧之间的增量缓冲（配合 insertAdjacentText 单次落地）
   raf: 0,
   stats: { turns: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, prompt: 0, hit: -1 },

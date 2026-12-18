@@ -1,8 +1,15 @@
-/* harness-j H5 · 由 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价 */
+/* harness-j H5 · 轮（turn）宿主 + 推理块
+ *
+ * 由原单文件 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价。
+ * 本次新增（需求 a/b）：模型推理输出结束后**就地收起**，压成一行标题，点击再看。
+ * 折叠原语（.folded / setFold / foldShell / collapseProcess）统一在 fold.js，
+ * 这里只负责"什么时候建块、什么时候收"。 */
 
 import { scheduleCull } from './cull.js';
+import { foldShell, foldStat, setFold } from './fold.js';
 import { esc, fmtMs, fmtNum, md } from './md.js';
 import { SUM } from './pager.js';
+import { queueRail } from './rail.js';
 import { autoScroll, el } from './scroll.js';
 import { $, state, streamEl } from './state.js';
 
@@ -41,6 +48,7 @@ function addUser(text, host) {
   const b = el('bubble');
   b.textContent = text;
   m.appendChild(b);
+  queueRail();   // 多了一条「你」的索引
   autoScroll();
 }
 function addNote(text, isErr, host) {
@@ -61,15 +69,29 @@ function ensureBubble() {
   state.pendingText = '';
   return b;
 }
+/**
+ * 一个推理块的骨架：.msg.assistant > .foldable.think.thinking.(plan|model) > .fh + .fb。
+ * SSE 实时与历史回放（history.renderMessage）共用它，两边结构一致，
+ * 折叠态才由同一个 .folded 表达，不必为两种渲染各写一套收起逻辑。
+ * opt.folded=true 直接以收起态建出来 —— 历史回放要的是这个（内容早就定稿了）。
+ * 返回 { msg, box, fb }：fb = 正文宿主（流式文本 / putLong 的 .lt 往里塞）。
+ */
+function thinkNode(host, opt) {
+  const o = opt || {};
+  const plan = !!o.plan;
+  const m = msgNode('assistant', o.label || (plan ? '慢思考 · 规划轮' : '模型推理'), host);
+  const box = foldShell(m, 'think thinking ' + (plan ? 'plan' : 'model'),
+    o.title || (plan ? '⚐ 无工具规划轮（开关启用）' : '◌ 模型自带 thinking（开关管不到）'));
+  if (o.folded) setFold(box, true, { summary: o.summary || '' });
+  return { msg: m, box, fb: box.querySelector('.fb') };
+}
 function ensureThinking(phase) {
   if (state.curThinking && state.curThinking.isConnected) return state.curThinking;
-  const plan = phase === 'plan';
-  const m = msgNode('assistant', plan ? '慢思考 · 规划轮' : '模型推理');
-  const t = el('thinking ' + (plan ? 'plan' : 'model'),
-    '<b>' + (plan ? '⚐ 无工具规划轮（开关启用）' : '◌ 模型自带 thinking（开关管不到）') + '</b>');
-  m.appendChild(t);
-  state.curThinking = t;
-  return t;
+  // 新建时保持展开：正在生成的这段推理必须看得见，否则用户以为页面卡住没在思考
+  const n = thinkNode(null, { plan: phase === 'plan' });
+  state.curThinking = n.fb;
+  state.curThinkBox = n.box;
+  return n.fb;
 }
 /**
  * 流式收尾：整篇 md() 只在这里跑一次（§1-7），并按 §4.4 的摘要态给行数上限。
@@ -88,14 +110,24 @@ function finalizeBubble() {
     } else {
       b.innerHTML = md(buf) || '<span style="color:#6a6a74">…</span>';
     }
+    queueRail();   // 这段回答定稿 → 刷新「AI」一句话索引
   }
   state.curBubble = null;
   state.curBuf = '';
   state.pendingText = '';
   autoScroll();
 }
-function finalizeThinking() {
+/**
+ * 一段推理结束（需求 a 的落点）：assistant 开始输出正文、发起工具调用、整轮收尾
+ * 这三条路径都会先调到这里 → 就地收起这一段，"这次模型推理"压成一行标题。
+ * 刻意保留 DOM 节点而不是 remove：点开是零成本、零回源、且不丢流式期间已渲染的内容。
+ * collapsed=false 只收指针不收起（回放路径按需保留展开态）。
+ */
+function finalizeThinking(collapsed) {
+  const box = state.curThinkBox;
+  if (box && box.isConnected && collapsed !== false) setFold(box, true, { summary: foldStat(box) });
   state.curThinking = null;
+  state.curThinkBox = null;
 }
 
 /* 消息尾行：▣ model · in/out/think/cache · 思考耗时（数据全来自落库的 usage） */
@@ -116,4 +148,4 @@ function metaHtml(m) {
 }
 
 
-export { addNote, addUser, beginTurn, ensureBubble, ensureThinking, ensureTurn, finalizeBubble, finalizeThinking, metaHtml, msgNode, thinkMs, turnNode };
+export { addNote, addUser, beginTurn, ensureBubble, ensureThinking, ensureTurn, finalizeBubble, finalizeThinking, metaHtml, msgNode, thinkMs, thinkNode, turnNode };

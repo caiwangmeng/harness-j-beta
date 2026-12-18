@@ -5,6 +5,7 @@ import { renderCtx } from './ctx.js';
 import { loadHistory } from './history.js';
 import { growInput } from './input.js';
 import { resetPager } from './pager.js';
+import { resetRail } from './rail.js';
 import { loadSessions, pollWaiting, waiting } from './session.js';
 import { connect, setRunning } from './sse.js';
 import { $, api, state, streamEl } from './state.js';
@@ -52,6 +53,7 @@ async function delSession(id) {
     // 删掉的会话不能把游标/原文缓存/折叠节点留在内存里：残留的 rawCache 会把已删消息
     // 继续显示在页面上，collapsed 里的游离节点更是永远点不回来。
     resetPager();
+    resetRail();   // 速览条目同理：不清就会指着已删会话的游离气泡，点了没反应
     if (state.topIO) { state.topIO.disconnect(); state.topIO = 0; }
     $('#crumb').textContent = '选择或新建会话';
     $('#stats').textContent = '';

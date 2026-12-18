@@ -35,6 +35,8 @@ import { renderCtx } from './ctx.js';
 import { growInput, send } from './input.js';
 import { asrStatus, mic, micToggle, paintMic } from './mic.js';
 import { revertChanges, selectSession } from './revert.js';
+import { collapseProcess } from './fold.js';
+import { initRail, queueRail } from './rail.js';
 import { stick } from './scroll.js';
 import { baseTitle, loadSessions, paintTitle, pollWaiting, startWaitPoll } from './session.js';
 import { connect, setRunning } from './sse.js';
@@ -63,6 +65,10 @@ $('#send').onclick = send;
 $('#stop').onclick = async () => {
   await api('/api/stop', { session: state.session });
   finalizeBubble(); finalizeThinking();
+  // 需求 b 的中断路径：手动停止也算"这一轮到此为止"，把过程收起来，
+  // 画面只剩最后的回答 + 停止提示，不必让用户自己一条条点收。
+  collapseProcess(state.turnEl);
+  queueRail();
   state.running = false;
   setRunning(false);
   addNote('已停止当前任务（历史与注入消息保留，可继续对话）', false);
@@ -91,6 +97,7 @@ document.addEventListener('click', (e) => {
   try { state.thinking = localStorage.getItem(THINK_KEY) === '1'; } catch (e) {}
   renderThink();
   renderCtx();            // 先占位（"—"），loadStats/loadSessions 再填真值
+  initRail();             // 右缘速览栏：绑事件 + 首帧建条目（loadSessions 之后会自动补）
   asrStatus().then(paintMic);
   connect();
   await loadSessions();
