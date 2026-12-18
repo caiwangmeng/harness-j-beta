@@ -1,6 +1,4 @@
-.idea/
-config/harness.conf
-target/
-/.harness/
 .DS_Store
-dependency-reduced-pom.xml
+.idea/
+.harness/
+*.log

@@ -1,0 +1,108 @@
+/* harness-j H5 · 入口（唯一 <script type="module">，boot 在此）
+ *
+ * 由原单文件 app.js（2254 行）按分区注释拆成 18 个 ES Module，零框架零构建：
+ * 后端 ServeCommand.handleStatic 按 webDir 取任意路径、.js→text/javascript 且 no-cache，
+ * 所以 import 直接生效，java -jar 起静态目录仍是完整前端。
+ *
+ * 模块地图（改哪类东西去哪个文件）：
+ *   state.js    $ / streamEl / state 全局态 / api()          —— 无依赖叶子，加全局状态先改这里
+ *   stats.js    计量条 renderStats / loadStats / 慢思考开关 / 待办面板
+ *   ctx.js      上下文窗口仪表（fmtK / ctxChip / renderCtx）
+ *   md.js       markdown + 语法高亮（md / inline / hl / codeBlock / esc / fmtNum / fmtMs）
+ *   scroll.js   dom helper el() + 贴底与「布局沉降期」（stick / goBottom / settleBottom）
+ *   turn.js     一轮的宿主与气泡（beginTurn / msgNode / addUser / addNote / finalize*）
+ *   tool.js     工具卡（toolCard / toolBodyHtml / diffOf / codePanel / spinner）
+ *   card.js     审批卡与提问卡（approvalCard / questionCard / loadPending / drafts / notify）
+ *   sse.js      EventSource 事件分派 + connect / setRunning
+ *   pager.js    分页游标与阈值（resetPager / ensureChrome / paintPager / fetchRaw / putLong 前置）
+ *   history.js  落库消息→DOM + loadPage + 上滑按需加载（renderMessage / buildTurns / observeTop）
+ *   cull.js     运行期淘汰与尾轮刷新（cullTurns / scheduleCull / refreshTail）
+ *   workdir.js  工作目录指定与会话改名
+ *   session.js  会话列表 + 跨会话「在等你」角标 + 标题闪烁
+ *   revert.js   撤销改动 / 删除会话 / 切换会话
+ *   mic.js      语音输入采集与回填
+ *   input.js    输入框自增高 + send()
+ *   main.js     事件绑定 + boot（本文件）
+ *
+ * 循环依赖是刻意允许的：跨模块引用全部发生在函数调用期，没有任何模块在顶层求值时
+ * 读别的模块的活值（tools/h5-check.js 会守住这条）。三个原本跨区改写的顶层 let
+ * （lastSetTop / topIO / titleTimer）已并入 state.js 的 state 对象——ESM 的 import
+ * 绑定只读，直接跨模块赋值会 SyntaxError。
+ */
+
+import { loadPending } from './card.js';
+import { renderCtx } from './ctx.js';
+import { growInput, send } from './input.js';
+import { asrStatus, mic, micToggle, paintMic } from './mic.js';
+import { revertChanges, selectSession } from './revert.js';
+import { stick } from './scroll.js';
+import { baseTitle, loadSessions, paintTitle, pollWaiting, startWaitPoll } from './session.js';
+import { connect, setRunning } from './sse.js';
+import { $, api, state, streamEl } from './state.js';
+import { THINK_KEY, renderThink, setThinking } from './stats.js';
+import { addNote, finalizeBubble, finalizeThinking } from './turn.js';
+import { setWorkdir } from './workdir.js';
+
+/* ---------------- 绑定 ---------------- */
+$('#think').onclick = () => setThinking(!state.thinking);
+$('#wdset').onclick = () => setWorkdir();
+// Shift+点击 = 整仓回滚（含 bash 产物，范围更大）。刻意不做成第二个按钮：
+// 页面顶栏已经很挤，而这是少数场景，鼠标悬停 title 里有说明。
+$('#revert').onclick = (e) => revertChanges(e.shiftKey);
+$('#mic').onclick = () => micToggle();
+$('#bottom').onclick = () => { stick(); streamEl.focus?.(); };
+$('#input').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.shiftKey) return;
+  // 中文/日文等 IME 组合态下，Enter 是"上屏候选词"而非"发送"：此时不拦，否则半截输入被发出
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  send();
+});
+$('#input').addEventListener('input', () => growInput());
+$('#send').onclick = send;
+$('#stop').onclick = async () => {
+  await api('/api/stop', { session: state.session });
+  finalizeBubble(); finalizeThinking();
+  state.running = false;
+  setRunning(false);
+  addNote('已停止当前任务（历史与注入消息保留，可继续对话）', false);
+};
+$('#newSession').onclick = async () => {
+  const r = await api('/api/sessions', {});
+  selectSession(r.id);
+};
+document.addEventListener('click', (e) => {
+  if (e.target.classList.contains('copy')) {
+    const pre = e.target.closest('pre');
+    const src = pre.querySelector('code') || pre;
+    navigator.clipboard.writeText(src.innerText);
+    e.target.textContent = '✓';
+    setTimeout(() => (e.target.textContent = '⧉'), 1200);
+  }
+  if (e.target.closest('.empty code')) {
+    $('#input').value = e.target.closest('code').textContent;
+    growInput();           // 程序性赋值不触发 input 事件，需手动同步高度
+    $('#input').focus();
+  }
+});
+
+/* ---------------- 启动 ---------------- */
+(async function boot() {
+  try { state.thinking = localStorage.getItem(THINK_KEY) === '1'; } catch (e) {}
+  renderThink();
+  renderCtx();            // 先占位（"—"），loadStats/loadSessions 再填真值
+  asrStatus().then(paintMic);
+  connect();
+  await loadSessions();
+  startWaitPoll();        // 跨会话"在等你"角标：SSE 按会话过滤，别的会话只能靠拉
+})();
+
+/* 切回标签页：停掉标题闪烁、恢复静态标题并按服务端态刷新；
+   切走：让标题开始闪烁（后台标签页看不到侧栏角标，只能靠标题把人拉回来） */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { paintTitle(); return; }
+  if (state.titleTimer) { clearInterval(state.titleTimer); state.titleTimer = 0; }
+  document.title = baseTitle;
+  pollWaiting();
+  loadPending();          // 离开期间可能有人替我批了/答了，回来按服务端态重建
+});
