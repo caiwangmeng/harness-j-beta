@@ -204,9 +204,9 @@ if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_ALL" ]; then
       echo "  注意：端口 $PORT 仍被 $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t | tr '\n' ' ')占用（非本次停掉的 serve）" >&2
     fi
   fi
-  rm -f "$PID_FILE"
+  [ "$DRY" = 1 ] || rm -f "$PID_FILE"
 elif [ "$PROBE_ONLY" = 0 ]; then
-  rm -f "$PID_FILE"
+  [ "$DRY" = 1 ] || rm -f "$PID_FILE"
   if [ -n "$ANC_SERVE" ]; then
     echo "harness-j serve 未停止：pid$ANC_SERVE 是本脚本的祖先（你就跑在这个服务里，杀掉会带走当前这轮对话）"
     echo "  确认要停就显式执行：kill$ANC_SERVE   然后 cd <项目目录> && harness-j"

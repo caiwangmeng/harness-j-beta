@@ -13,6 +13,10 @@ set -u
 HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j-beta/harness-j}"
 # 脚本自身所在目录：调用 harness-j-stop 之类兄弟脚本时用它，不依赖 HARNESS_J_HOME 是否被改错
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 把本目录自注册进 PATH 并 export：serve 是常驻进程，它的 PATH 冻结在"谁把它启动"那一刻；
+# Agent 派生的 bash 是非登录 shell 不读 rc 文件，PATH 里若只有失效的旧工程路径，
+# 会话里 harness-j / harness-j-stop 就找不到（2026-12-18 目录迁移后实测踩到）。
+case ":$PATH:" in *":$BIN_DIR:"*) ;; *) export PATH="$BIN_DIR:$PATH" ;; esac
 JAR="$HARNESS_J_HOME/harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar"
 # 从「每进程独立副本」启动，而不是直接跑 target 里的 jar：
 # serve 常驻期间若有人 mvn package 覆盖同一个 jar，JVM 之后首次加载某个还没读过的类
