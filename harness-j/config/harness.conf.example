@@ -9,7 +9,7 @@ JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
 # 不写就用敲 harness-j 时的当前目录——serve 是常驻的，"在家目录误启动一次"会让之后
 # 每个新会话都落在 ~（实测踩过），所以固定一个项目目录更稳。
 # 优先级：命令行 env > 本文件 > $PWD；改这里必须 harness-j-stop 后重启才生效。
-# HARNESS_WORK_DIR=/Users/apple/soft/ai/harness-j
+# HARNESS_WORK_DIR=/Users/apple/soft/ai/harness-j-beta
 
 # ---------- JVM 参数（默认档位与逐项说明见 bin/jvm-opts.sh，本机按 2核4线程/8GB 定档）----------
 # 不设就用脚本内置档位：serve 常驻 -Xmx768m + G1 + 周期归还内存；一次性命令 -Xmx256m + SerialGC。

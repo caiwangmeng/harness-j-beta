@@ -98,7 +98,7 @@ run(Signal→Ctx.cancel，Provider SSE 循环同步退出，状态安全落库�
 **撤销最后一轮：按 StepFinish hash 逐文件回滚**) · `sessions` · trace JSON 自动导出 · TerminalReporter
 着色。[F-18/22/34 基座/36]
 
-### harness-h5（Web 控制台，独立目录 `/Users/apple/soft/ai/harness-front/harness-h5`）
+### harness-h5（Web 控制台，独立目录 `/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5`）
 
 opencode 风格深色 UI，零构建零依赖 vanilla JS：`index.html` + `style.css` + `js/`（18 个 ES Module）。
 入口 `js/main.js` 以 `<script type="module">` 加载，**无需 bundler/npm/dev-server**——后端 `handleStatic`

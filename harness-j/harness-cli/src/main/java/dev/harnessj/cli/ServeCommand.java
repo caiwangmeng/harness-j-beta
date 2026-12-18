@@ -36,7 +36,7 @@ import java.util.concurrent.TimeUnit;
  * 对应前端 harness-front/harness-h5（opencode 风格聊天 UI）。
  *
  * <pre>
- * GET  /                    前端页面（webDir 默认 ../harness-h5 或 $HARNESS_WEB_DIR）
+ * GET  /                    前端页面（webDir 默认 ../harness-front/harness-h5 或 $HARNESS_WEB_DIR）
  * GET  /sessions            会话列表（含 turns/input/cacheRead/cacheWrite/output/hit/ctx）
  * GET  /stats?session=      会话累计计量（轮次 + 四档 token + 缓存命中率，服务端持久化）+ 上下文窗口快照 ctx
  * POST /delete {session}    删除会话（连消息/事件/任务/待办一起清；运行中的会话拒绝删）

@@ -229,10 +229,10 @@ harness-j/
 
 ## Web 控制台
 
-前端目录：`/Users/apple/soft/ai/harness-front/harness-h5`（零构建 vanilla JS）。
+前端目录：`/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5`（零构建 vanilla JS）。
 
 ```bash
-HARNESS_WEB_DIR=/Users/apple/soft/ai/harness-front/harness-h5 \
+HARNESS_WEB_DIR=/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5 \
   $JAVA_HOME/bin/java -jar harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar serve 48080
 # 打开 http://localhost:48080
 ```

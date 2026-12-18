@@ -10,7 +10,7 @@
 # 决定工作区太脆弱：实测在家目录误启动一次，之后所有新会话都落在 /Users/apple。
 set -u
 
-HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j}"
+HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j-beta/harness-j}"
 # 脚本自身所在目录：调用 harness-j-stop 之类兄弟脚本时用它，不依赖 HARNESS_J_HOME 是否被改错
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JAR="$HARNESS_J_HOME/harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar"
@@ -51,7 +51,7 @@ fi
 # 当前目录为准，否则 run 的"每目录一个会话"（Assemble.deriveId）会被 conf 固定死。
 _CONF_WORK="${HARNESS_WORK_DIR:-}"     # 此时只可能来自 conf（env 原值已在上面回填）
 _WORK_FROM_ENV="${_E_WORK:-$_E_WSP}"
-WEB_DIR="${HARNESS_WEB_DIR:-/Users/apple/soft/ai/harness-front/harness-h5}"
+WEB_DIR="${HARNESS_WEB_DIR:-/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5}"
 PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
 LOG_FILE="${HARNESS_LOG_FILE:-$HOME/.harness-j.log}"
 PORT="${HARNESS_PORT:-48080}"

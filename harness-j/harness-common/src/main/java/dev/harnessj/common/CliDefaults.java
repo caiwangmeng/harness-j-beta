@@ -83,7 +83,7 @@ public final class CliDefaults {
     /** web 目录推断的兄弟路径。 */
     public static final String DEF_WEB_DIR_SIBLING = "harness-front/harness-h5";
     /** web 目录绝对兜底路径。 */
-    public static final String DEF_FALLBACK_WEB_DIR = "/Users/apple/soft/ai/harness-front/harness-h5";
+    public static final String DEF_FALLBACK_WEB_DIR = "/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5";
     /** SSE 握手事件。 */
     public static final String DEF_SSE_HELLO = "data: {\"type\":\"Hello\"}\n\n";
     /** SSE 心跳注释。 */
