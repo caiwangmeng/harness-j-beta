@@ -7,6 +7,7 @@ import { resetRail } from './rail.js';
 import { el, settleBottom, stopSettle } from './scroll.js';
 import { $, api, state, streamEl } from './state.js';
 import { toolCard } from './tool.js';
+import { reattach } from './timing.js';
 import { addNote, ensureTurn, metaHtml, msgNode, thinkNode, turnNode } from './turn.js';
 
 /* ---- 一条落库消息 → DOM（全部塞进给定轮宿主，绝不直接碰 streamEl） ---- */
@@ -20,6 +21,9 @@ function renderMessage(m, host) {
       if (p.k !== 'text' || !p.text) return;
       if (p.synthetic) return void addNote(p.text, false, host);
       const mm = msgNode('user', null, host);
+      // createdAt 落在 DOM 上：timing.js 靠它把「本轮耗时」对到落库的 run_timing 区间
+      // （run 的起点就在 USER 消息落库之后几百毫秒内，见 AgentEngine.run）。
+      if (m.createdAt) mm.dataset.created = String(m.createdAt);
       const b = el('bubble');
       mm.appendChild(b);
       putLong(b, p, 'text', seq, i, { lines: SUM.user, raw: true });
@@ -149,6 +153,7 @@ async function loadPage(mode) {
     // 代码块/表格撑高会让偏移算不准；配合"一次性 insert"，高度差才是稳定的。
     const next = streamEl.scrollHeight - prevH + prevT;
     streamEl.scrollTop = next;
+    reattach();   // 新插入的这一页是刚建出来的节点：卡头耗时与轮次角标要补贴（否则翻上去就没数）
     state.lastSetTop = next;                    // 复用回声机制，别被 scroll 监听误判成"用户上翻"
     resetRail();                                // 首部插了一整页新轮 → 速览条目要重排
     // 用户在往上翻，贴底沉降到此为止：否则下一帧的 goBottom 会把刚锚好的位置甩回底部
@@ -198,6 +203,7 @@ async function loadPage(mode) {
     // 必须走 settleBottom 而不是裸 goBottom：见上方「布局沉降期」注释——
     // content-visibility 下刚插入的轮次高度还没铺开，一次 scrollTop 会被夹回 0。
     settleBottom();
+    reattach();    // 整屏重画后旧节点全作废：按回查表重贴耗时读数与轮次角标
     resetRail();   // 整屏重画（切会话/首屏）→ 速览按新节点重建，旧缓存随节点被 GC
   }
   paintPager();

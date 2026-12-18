@@ -35,6 +35,13 @@ public final class ImDefaults {
     public static final String KEY_STREAM_THROTTLE_CHARS = "stream_throttle_chars";
     public static final String KEY_STREAM_INITIAL_TEXT = "stream_initial_text";
     public static final String KEY_SHARE_WEB_SESSIONS = "share_web_sessions";
+    // 机器人自定义菜单（application.bot.menu_v6）。菜单本身在开发者后台配置，这里只管服务端如何响应。
+    public static final String KEY_MENU_ENABLED = "menu_enabled";
+    public static final String KEY_MENU_NEW_SESSION_KEYS = "menu_new_session_keys";
+    public static final String KEY_MENU_LIST_SESSION_KEYS = "menu_list_session_keys";
+    public static final String KEY_MENU_HELP_KEYS = "menu_help_keys";
+    /** 会话列表卡片上「打开网页管理台」的基址；留空则由 serve 用本机端口拼。 */
+    public static final String KEY_WEB_BASE_URL = "web_base_url";
 
     // ---------- 环境变量兜底（排障时不想改配置文件也能临时接上） ----------
 
@@ -79,4 +86,16 @@ public final class ImDefaults {
     public static final String SESSION_PREFIX = "fs-";
     /** chat→session 映射文件名（落在 .harness 数据目录，跨重启复用同一会话）。 */
     public static final String BINDING_FILE = "im-bindings.properties";
+
+    // ---------- 机器人自定义菜单的事件标识（开发者后台里填的就是它） ----------
+
+    /** 后台菜单项「响应动作=推送事件」的事件标识：新建会话。 */
+    public static final String MENU_EVENT_NEW_SESSION = "new_session";
+    /** 列出会话。 */
+    public static final String MENU_EVENT_LIST_SESSIONS = "list_sessions";
+    /** 帮助。 */
+    public static final String MENU_EVENT_HELP = "help";
+    /** 飞书事件名（订阅用）。 */
+    public static final String EVENT_BOT_MENU = "application.bot.menu_v6";
 }
+

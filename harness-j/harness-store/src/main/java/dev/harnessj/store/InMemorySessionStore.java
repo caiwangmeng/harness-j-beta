@@ -272,6 +272,25 @@ public final class InMemorySessionStore implements SessionStore {
     }
 
     @Override
+    public List<String> recentEventPayloads(String sessionId, String type, int limit) {
+        if (sessionId == null || type == null || limit <= 0) return List.of();
+        List<String> list = events.get(sessionId);
+        if (list == null) return List.of();
+        int n = Math.min(limit, StoreDefaults.DEF_EVENT_SCAN_MAX);
+        String prefix = type + "\t";
+        List<String> out = new ArrayList<>(n);
+        synchronized (list) {
+            // 倒着收够 n 条就停，再翻成升序 —— 与 SqliteSessionStore 的 ORDER BY seq DESC + LIMIT 同语义
+            for (int i = list.size() - 1; i >= 0 && out.size() < n; i--) {
+                String row = list.get(i);
+                if (row.startsWith(prefix)) out.add(row.substring(prefix.length()));
+            }
+        }
+        Collections.reverse(out);
+        return out;
+    }
+
+    @Override
     public void addUsage(String sessionId, double cost, long in, long cacheRd, long cacheWr, long out) {
         Session s = sessions.get(sessionId);
         if (s != null) sessions.put(sessionId, s.addUsage(cost, in, cacheRd, cacheWr, out));

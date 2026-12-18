@@ -76,6 +76,8 @@ public final class ServeCommand {
     private volatile AsrEngine asr;   // 懒建：首个语音请求到达时才决定后端
     /** IM 通道挂载结果（未启用时为"空挂载"，字段非 null 但 mounted()=false）。 */
     private volatile dev.harnessj.cli.im.ImMount im;
+    /** 实际监听端口（{@code port=0} 时由系统分配）；未 start 时为 0。IM 卡片的网页链接用它拼。 */
+    private volatile int boundPort;
 
     public ServeCommand(int port, String webDirArg) {
         this(port, webDirArg, null);
@@ -509,6 +511,18 @@ public final class ServeCommand {
         return Math.min(v, WebDefaults.DEF_HISTORY_TURNS_MAX);
     }
 
+    /**
+     * 计时事件的读取条数：非法/缺省回 0，由 {@code TimingCollector.summary} 收敛到硬上限。
+     * 刻意不在这里给默认值 —— 上限的真源在 store 侧（DEF_EVENT_SCAN_MAX），两处各设一份必然漂移。
+     */
+    static int clampLimit(String raw) {
+        try {
+            return raw == null || raw.isBlank() ? 0 : Math.max(0, Integer.parseInt(raw.strip()));
+        } catch (NumberFormatException bad) {
+            return 0;
+        }
+    }
+
     /** 游标 seq：非法/负数一律当 0（= 从最新一条开始），不做"猜意图"。 */
     static long clampCursor(String raw) {
         try {
@@ -655,6 +669,29 @@ public final class ServeCommand {
             json(ex, 200, "{\"session\":\"" + esc(sid) + "\",\"workdir\":\""
                     + esc(wd) + "\"," + usageJson(s)
                     + "," + ctxJson(sid) + "}");
+        });
+
+        // 计时读数：正在跑的这一轮（现场 totalMs/分解/在飞工具）+ 本会话历史累计（跨 run）。
+        // 页面刷新后靠 currentRun 接上「这句话已经等了多久」，靠 live 接上「哪个 bash 还在跑」——
+        // 这两件事前端自己算不出来（RunStarted 时刻不落库、且刷新会丢掉本地秒表）。
+        // app.timings() 为 null 时（未装配观测件）退回 {"ok":false}，让前端降级为本地 tick 而不是白屏。
+        server.createContext("/api/timing", ex -> {
+            String sid = query(ex, "session");
+            dev.harnessj.observability.TimingCollector tc = app.timings();
+            if (tc == null) {
+                json(ex, 200, "{\"ok\":false,\"error\":\"timing 未装配（页面改用本地计时）\"}");
+                return;
+            }
+            if (sid == null || sid.isBlank()) {
+                json(ex, 200, "{\"ok\":true,\"session\":null,\"currentRun\":null,\"live\":[],\"summary\":null}");
+                return;
+            }
+            int limit = clampLimit(query(ex, "limit"));
+            json(ex, 200, "{\"ok\":true,\"session\":\"" + esc(sid) + "\""
+                    + ",\"currentRun\":" + tc.currentRunJson(sid)
+                    + ",\"live\":" + tc.inFlightJson(sid)
+                    + ",\"serverNow\":" + System.currentTimeMillis()
+                    + ",\"summary\":" + tc.summary(sid, limit) + "}");
         });
 
         // 工作目录：页面显示当前会话工作目录，并支持用户反复指定（对后续运行生效，运行中拒绝改）。
@@ -1149,6 +1186,8 @@ public final class ServeCommand {
         });
 
         server.start();
+        // 实际监听端口（port=0 时由系统分配）：IM 卡片上的「打开会话管理台」链接要用它。
+        boundPort = server.getAddress().getPort();
         // 横幅是排查「会话目录为什么不是预期值」的第一现场，两个值必须分开打：
         //   work    = 新建会话的默认工作区（HARNESS_WORK_DIR / serve --dir）
         //   cwd     = 进程真实 pwd，决定 .harness 数据目录落哪（Assemble 用 user.dir 之外还派生 dataDir）
@@ -1227,6 +1266,9 @@ public final class ServeCommand {
         };
         im = dev.harnessj.cli.im.ImMount.mount(runner, app.store(), app.bus(), app.approvals(),
                 app.questions(), defaultWorkDir, app.dataDir());
+        // 把真实监听地址交给 IM：会话列表卡片上的「打开会话管理台」按钮要用它拼链接。
+        // 只能在 server 起来之后拿得到端口（port=0 时由系统分配），故放这里而不是构造期。
+        im.setWebBase("http://127.0.0.1:" + boundPort);
         if (im.mounted()) System.out.println("  im:   " + im.describe());
     }
 

@@ -41,11 +41,24 @@ public record ImCard(String title, String template, List<Block> blocks, List<But
     /**
      * 交互按钮。
      *
-     * @param text  按钮文案
-     * @param style primary | danger | default
-     * @param value 回调载荷（宿主塞进 {@code action} 字段，点回来时原样交给 {@code ImHost.onCardAction}）
+     * @param text    按钮文案
+     * @param style   primary | danger | default
+     * @param value   回调载荷（宿主塞进 {@code action} 字段，点回来时原样交给 {@code ImHost.onCardAction}）
+     * @param url     跳转链接；<b>非空时该按钮不再回调服务端</b>，而是直接打开链接
+     *                （用于把会话列表卡片引到网页管理台）
+     * @param fullRow 独占一整行。列表类卡片必须开：多个按钮挤在一行时标题被压成三五个字，
+     *                等于没有列表；一张"会话列表"应当是一行一个可点的会话。
      */
-    public record Button(String text, String style, Map<String, String> value) {
+    public record Button(String text, String style, Map<String, String> value, String url, boolean fullRow) {
+
+        /** 回调型按钮（老调用点保持可用）。 */
+        public Button(String text, String style, Map<String, String> value) {
+            this(text, style, value, null, false);
+        }
+
+        public boolean isLink() {
+            return url != null && !url.isBlank();
+        }
     }
 
     public static Builder of(String title) {
@@ -98,7 +111,34 @@ public record ImCard(String title, String template, List<Block> blocks, List<But
             Map<String, String> v = new LinkedHashMap<>();
             v.put("action", action);
             for (int i = 0; i + 1 < kv.length; i += 2) v.put(kv[i], kv[i + 1]);
-            buttons.add(new Button(text, styleOf(action), Map.copyOf(v)));
+            buttons.add(new Button(text, styleOf(action), Map.copyOf(v), null, false));
+            return this;
+        }
+
+        /**
+         * 独占一行的回调按钮（会话列表用）。
+         *
+         * <p>与 {@link #button} 的区别只在渲染：飞书把同一 action 容器里的按钮横排，
+         * 一行五六个按钮会把标题压成三五个字 —— "会话列表"必须是一行一个会话才成立。
+         */
+        public Builder rowButton(String text, String action, String... kv) {
+            Map<String, String> v = new LinkedHashMap<>();
+            v.put("action", action);
+            for (int i = 0; i + 1 < kv.length; i += 2) v.put(kv[i], kv[i + 1]);
+            buttons.add(new Button(text, styleOf(action), Map.copyOf(v), null, true));
+            return this;
+        }
+
+        /**
+         * 链接按钮：点击打开 {@code url}，不走 {@code card.action.trigger} 回调。
+         *
+         * <p>用于会话列表卡片的「打开网页管理台」入口 —— 卡片按钮只能回调或跳链二选一，
+         * 而自建机器人的菜单又只在单聊常驻，网页这条口子是目前唯一能做"真正的列表 + 搜索"的位置。
+         */
+        public Builder linkButton(String text, String url) {
+            if (url != null && !url.isBlank()) {
+                buttons.add(new Button(text, "primary", Map.of("url", url), url, true));
+            }
             return this;
         }
 
@@ -135,6 +175,10 @@ public record ImCard(String title, String template, List<Block> blocks, List<But
             else if (b instanceof Code c) sb.append("```\n").append(c.content()).append("\n```\n");
         }
         if (footer != null && !footer.isBlank()) sb.append('\n').append(footer);
+        // 卡片发不出去退回纯文本时，链接按钮的入口不能一起丢：把 url 附在末尾供手抄。
+        for (Button b : buttons) {
+            if (b.isLink()) sb.append("\n🔗 ").append(b.text()).append(" ").append(b.url());
+        }
         return sb.toString();
     }
 }

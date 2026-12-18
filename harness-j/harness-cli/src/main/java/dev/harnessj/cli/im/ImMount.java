@@ -10,6 +10,8 @@ import dev.harnessj.permission.QuestionManager;
 import dev.harnessj.store.SessionStore;
 
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 
 /**
  * IM 通道的装配入口：serve 只需在 {@code start()} 末尾调一次 {@link #mount}，其余都在本类内。
@@ -32,6 +34,81 @@ public final class ImMount {
 
     private ImBridge bridge;
     private ImReporter reporter;
+    /** chat→session 映射：即使通道没起来也要留着给网页管理台读（它不依赖飞书连接）。 */
+    private ImBindings bindings = ImBindings.load(null);
+    /** serve 报来的访问地址；mount 之前先存着，bridge 建好后立刻补发（否则卡片永远没有网页按钮）。 */
+    private volatile String webBase = "";
+
+    // ---------- 网页会话管理台用的转发（IM 未接入时全部安全空转） ----------
+
+    /**
+     * 为什么走 ImMount 转发而不让 ServeCommand 直接拿 ImBridge：
+     * {@code ImBridge} 的多数方法是包私有的（它只对通道层公开 ImHost 契约），
+     * ServeCommand 在 {@code dev.harnessj.cli} 包，跨包拿不到。本类是装配层的门面，
+     * 由它做 null 判断比让 HTTP 处理器到处判空更省心 —— 未启用飞书时 bridge 就是 null。
+     */
+
+    /** 当前 chat↔session 绑定快照（网页左栏）。未接入时返回空表。 */
+    public java.util.Map<String, String> boundChats() {
+        return bindings.snapshot();
+    }
+
+    /** open_id→chat 映射快照：菜单事件只有 open_id，网页上看得懂"这条 chat 是谁"。 */
+    public java.util.Map<String, String> openChats() {
+        return bindings.openSnapshot();
+    }
+
+    /** 某条 chat 用过的会话（最近在前）。 */
+    public List<String> chatHistory(String chatId) {
+        return bindings.history(chatId);
+    }
+
+    /** 会话的用户命名（没有则空串，网页退回引擎标题）。 */
+    public String nameOf(String sessionId) {
+        String n = bindings.nameOf(sessionId);
+        return n == null ? "" : n;
+    }
+
+    /** 该会话是否被别的 chat 占着（网页上要标出来，避免用户以为能随便接管）。 */
+    public String chatOf(String sessionId) {
+        return bindings.chatOf(sessionId);
+    }
+
+    /** 把会话列表卡片推到这条 chat（网页上的「发到飞书」）。返回 false=通道未接入。 */
+    public boolean pushSessions(String chatId) {
+        ImBridge b = bridge;
+        if (b == null) return false;
+        b.pushSessions(chatId);
+        return true;
+    }
+
+    /** 网页新建会话并绑定；未接入时返回 null（调用方据此报错，不静默）。 */
+    public String newSession(String chatId, String workDir) {
+        ImBridge b = bridge;
+        return b == null ? null : b.newSessionFromWeb(chatId, workDir);
+    }
+
+    /**
+     * 网页改名（与 /rename 同一实现）。
+     *
+     * <p>刻意只在通道接入时才写：命名存在 IM 私有文件里，未启用飞书时不该凭空多出这个文件
+     * （"不启用不影响其他功能"这条约束也包括不多写状态）。
+     */
+    public void renameIfMounted(String sessionId, String name) {
+        ImBridge b = bridge;
+        if (b != null) b.renameFromWeb(sessionId, name);
+    }
+
+    /** 网页切换：返回错误信息，null=成功。未接入直接报不可用，而不是假装切好了。 */
+    public String switchSession(String chatId, String sessionId) {
+        ImBridge b = bridge;
+        return b == null ? "IM 通道未接入，无法切换" : b.switchFromWeb(chatId, sessionId);
+    }
+
+    /** 会话被删除后清理绑定（返回受影响 chat 数）。 */
+    public int forgetSession(String sessionId) {
+        return bindings.forget(sessionId);
+    }
     private Thread poller;
     private volatile boolean stopped;
 
@@ -77,8 +154,12 @@ public final class ImMount {
             return;
         }
 
-        ImBindings bindings = ImBindings.load(dataDir);
-        ImBridge br = new ImBridge(runner, store, approvals, questions, cfg, bindings);
+        ImBindings bs = ImBindings.load(dataDir);
+        this.bindings = bs;
+        ImBridge br = new ImBridge(runner, store, approvals, questions, cfg, bs);
+        // 基址可能在 mount 之前就由 serve 设好（start 顺序变化时），这里补发一次，
+        // 否则卡片上的「打开会话管理台」按钮会因为时序而静默消失。
+        br.setWebBase(webBase);
         ImChannel channel;
         try {
             channel = provider.create(cfg);
@@ -163,6 +244,34 @@ public final class ImMount {
     /** 是否真的接上了（供横幅/状态展示；false 表示本次只有 Web/CLI）。 */
     public boolean mounted() {
         return bridge != null;
+    }
+
+    /** 桥接器（未接入时为 null）：网页会话管理台的切换/新建/推卡片要走它，避免第二套绑定规则。 */
+    public ImBridge bridge() {
+        return bridge;
+    }
+
+    /** chat→session 映射（未接入时返回空表实例，调用方不必判 null）。 */
+    public ImBindings bindings() {
+        return bindings;
+    }
+
+    /**
+     * 注入 serve 的实际访问地址，供会话列表卡片拼「打开会话管理台」链接。
+     *
+     * <p>未挂载时也要记下（只是此刻没有 bridge 可用）：挂载在 serve 启动路径上只发生一次，
+     * 顺序若变成"先挂载后 start"，漏存会让卡片永远没有网页按钮。
+     */
+    public void setWebBase(String base) {
+        this.webBase = base == null ? "" : base.trim();
+        ImBridge b = bridge;
+        if (b != null) b.setWebBase(webBase);
+    }
+
+    /** 挂载完成后补发基址；参数是 {@link #mount} 的返回值本身，便于链式调用。 */
+    public ImMount withWebBase(String base) {
+        setWebBase(base);
+        return this;
     }
 
     /** 一行状态，serve 横幅里只在启用时打印。 */

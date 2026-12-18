@@ -242,6 +242,10 @@ public final class AgentEngine implements AgentRunner {
         // 全新上下文、物理隔离；只读工具沙箱 + 受限轮数 + 关闭慢思考。[JC F-09]
         String sid = EngineDefaults.DEF_SUB_SESSION_PREFIX + Ids.next();
         store.create(sid, workDir.toString(), sub.model() != null ? sub.model() : config.model());
+        // 父子绑定必须在子会话开跑之前广播：横切采集器靠它把子会话的工具耗时与人工挂起归并到
+        // 父会话的桶里。晚一步（比如等子会话里第一次工具调用）就会漏掉子会话内先发生的审批 ——
+        // 审批发生在 tool.execute 之前，那一刻映射还没建立，等待就被记成了工具耗时。
+        bus.publish(new Events.SubagentStarted(parentSessionId, sid, taskPrompt));
         EngineConfig subCfg = new EngineConfig(sub.model() != null ? sub.model() : config.model(), config.limit(),
                 workDir, sub.enableThinking(), sub.planMode(), sub.maxTurns(), config.approvalTimeoutMs(), false,
                 config.compaction());   // 压缩策略继承父会话
@@ -810,6 +814,9 @@ public final class AgentEngine implements AgentRunner {
         r.register(new dev.harnessj.tool.builtin.GrepTool());
         r.register(new dev.harnessj.tool.builtin.BashTool());
         r.register(new dev.harnessj.tool.builtin.WebFetchTool());   // 探路者最常需要抓文档
+        // 横切链必须接过来，否则子智能体里的 bash 完全不被计时/审计 —— 而"子智能体卡在一条
+        // find 上跑了 40 秒"恰是最难排查、也最该被看见的场景。采集器自己会把子会话归并到父会话。
+        r.inheritMiddlewares(registry);
         return r;
     }
 

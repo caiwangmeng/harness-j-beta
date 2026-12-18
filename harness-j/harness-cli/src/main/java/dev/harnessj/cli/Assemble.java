@@ -12,6 +12,7 @@ import dev.harnessj.llm.RetryingLlmClient;
 import dev.harnessj.llm.provider.AnthropicClient;
 import dev.harnessj.llm.provider.OpenAICompatClient;
 import dev.harnessj.observability.CostTracker;
+import dev.harnessj.observability.TimingCollector;
 import dev.harnessj.permission.*;
 import dev.harnessj.schema.ModelLimit;
 import dev.harnessj.snapshot.ShadowGit;
@@ -143,6 +144,15 @@ public final class Assemble {
                 snapshots, compaction);
         taskTool.bindRunner(engine); // 破 tools↔engine 环（AgentRunner 注入）。[JC 约束]
 
+        // 计时采集（横切，需求：页面要知道"这个 bash 跑了多久 / 这句话等了多久"）。
+        // 必须先 use 再 attach：use 让 registry 的 execute 两侧给出真实执行区间，attach 让它拿到
+        // run 边界与人工挂起。装配漏在这里之外（比如忘了 use）就是静默无计时，故下面打一条 INFO 自检。
+        TimingCollector timings = new TimingCollector(bus, store);
+        registry.use(timings);
+        timings.attach();
+        log.info("timing attached middleware={} tickAfterMs={}（页面耗时/心跳依赖此装配）",
+                registry.middlewares().contains(timings), TimingCollector.DEF_TICK_AFTER_MS);
+
         new TerminalReporter(bus).attach();
 
         String sid = o.session != null ? o.session : deriveId(workDir);
@@ -152,7 +162,8 @@ public final class Assemble {
         }
         dev.harnessj.context.PromptComposer.reloadSkills(sid, workDir);
         return new App(engine, store, bus, approvals, permission, registry, questions, snapshots,
-                dataDir, () -> {
+                dataDir, timings, () -> {
+            timings.close();   // 定时器线程是 daemon，不关也不会挂住 JVM；显式关是为了退出时不再空转
             if (store instanceof AutoCloseable ac) {
                 try {
                     ac.close();
@@ -481,9 +492,18 @@ public final class Assemble {
         }
     }
 
+    /**
+     * 装配产物。
+     *
+     * <p>{@code timings} 是计时采集器（页面读"这条命令跑了多久 / 这句话等了多久"靠它）。
+     * 刻意声明成可空而不是必填非 null：serve 之外还有 eval/bench 之类只跑引擎、不开 Web 的入口，
+     * 计时属可选观测，缺了页面退回本地走秒即可，绝不该因为观测件缺失而让引擎起不来。
+     * 但<b>不要在 App 上开一个不传 timings 的便捷构造</b>——实测那样会让装配点漏传参数时
+     * 静默编译通过、页面一直拿不到计时（正是这次踩的坑）。要空就显式传 null。
+     */
     public record App(AgentEngine engine, SessionStore store, EventBus bus, ApprovalManager approvals,
                       PermissionEngine permission, ToolRegistry registry, QuestionManager questions,
-                      SnapshotHook snapshots, Path dataDir, Runnable onClose) {
+                      SnapshotHook snapshots, Path dataDir, TimingCollector timings, Runnable onClose) {
     }
 
     public static class Options {

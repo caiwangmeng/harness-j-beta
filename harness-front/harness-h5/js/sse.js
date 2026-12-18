@@ -12,13 +12,16 @@ import { loadSessions, pollWaiting } from './session.js';
 import { $, api, state, streamEl } from './state.js';
 import { fmtTok, loadStats, promptOf, renderTodos } from './stats.js';
 import { spinStart, spinStop, toolCard } from './tool.js';
+import { onRunDone, onRunStarted, onRunTiming, onToolDone, onToolStart, onToolTick, onToolTiming, reattach, runChip, sync } from './timing.js';
 import { addNote, beginTurn, ensureBubble, ensureThinking, ensureTurn, finalizeBubble, finalizeThinking } from './turn.js';
 
 /* ---------------- SSE ---------------- */
 function connect() {
   if (state.es) state.es.close();
   state.es = new EventSource('/api/event?session=' + encodeURIComponent(state.session || ''));
-  state.es.onopen = () => { $('#conn').className = 'conn on'; loadPending(); pollWaiting(); };  // 重连即补拉：断开窗口内错过的事件服务端不会重送
+  // 重连即补拉：断开窗口内服务端不会重送事件，错过 RunStarted/ToolTiming 会让秒表与耗时全丢，
+  // 所以除了审批/问题卡片，计时现场也要按服务端真值重算一次。
+  state.es.onopen = () => { $('#conn').className = 'conn on'; loadPending(); pollWaiting(); sync(); };  // 重连即补拉：断开窗口内错过的事件服务端不会重送
   state.es.onerror = () => $('#conn').className = 'conn off';
   state.es.onmessage = (ev) => {
     let e;
@@ -31,6 +34,22 @@ function connect() {
         state.running = true;
         setRunning(true);
         loadStats(false);
+        break;
+      case 'RunStarted':
+        // 计时锚点：以服务端"这轮开始"为准（比本页发发送请求更早/更准，且刷新后仍一致）
+        onRunStarted();
+        break;
+      case 'ToolTick':
+        // 服务端心跳：工具已跑过 3s。用它校正本地起点，长命令的秒表不因网络往返而偏。
+        onToolTick(d.callId, d.elapsedMs);
+        break;
+      case 'RunTiming':
+        // 本轮耗时分解（模型/工具/等你），落库由后端做，页面只接事件显示
+        onRunTiming(d);
+        break;
+      case 'ToolTiming':
+        // 权威耗时（tool.execute 真实区间，不含审批等待）
+        onToolTiming(d.callId, d.name, d.ms);
         break;
       case 'ContextWindow':
         // 后台每步两帧（pre_request 预测 / measured 实测），实时刷新顶部仪表
@@ -68,10 +87,13 @@ function connect() {
         // 卡片随后 append 在同一轮里，画面就稳定在「一行推理标题 + 当前工具卡」。
         finalizeThinking();
         spinStart();
+        onToolStart(d.callId, d.name);
         toolCard(d.callId, d.name, d.argsPreview, 'running', null);
         break;
       case 'ToolCallDone':
         toolCard(d.callId, d.name, null, d.isError ? 'err' : 'ok', d.outputPreview);
+        // 兜底定格：ToolTiming 没到（未装配观测件/事件丢失）时也要让秒表停下来
+        onToolDone(d.callId);
         break;
       case 'PermissionAsked':
         approvalCard(d);
@@ -110,6 +132,7 @@ function connect() {
       case 'RunDone':
         finalizeBubble();
         finalizeThinking();
+        onRunDone();   // 收掉本轮计时与在飞秒表（权威 ms 由 ToolTiming 逐个给出）
         // 需求 b：整轮收尾 = 最终答案已给出 → 本轮所有过程内容（推理块 + 工具卡）默认收起，
         // 画面只剩「你的指令 + 模型回答」。只收刚结束的这一轮，别动更早的轮次：
         // 用户可能正手动展开着上面某一轮看细节，全屏收起会把他的阅读现场抹掉。
@@ -126,10 +149,12 @@ function connect() {
         addStopBanner(d.stopReason);
         loadStats(true).then(async (s) => {
           const txt = `■ ${s.turns} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}`
-            + (s.hit < 0 ? '' : ` · 命中 ${s.hit}%`) + ctxChip(state.ctx);
+            + (s.hit < 0 ? '' : ` · 命中 ${s.hit}%`) + ctxChip(state.ctx) + runChip();
           // 尾轮刷新（§4.4 必做）：落库真值带完整 output/usage/diff，SSE 预览只有 150 字符。
           // 只重建最后一轮，不再全树 innerHTML='' 重建 —— 那正是旧版每轮跑完都卡一下的成因。
           await refreshTail();
+          // 尾轮节点被整体换掉，卡头上的耗时读数随之丢失 —— 按 callId 回查重贴（见 timing.js 顶部注释）。
+          reattach();
           // refreshTail 用落库真值重建了尾轮节点：折叠态由 history 侧默认收起，
           // 但节点身份换了，rail 的摘要缓存靠指纹失配重算，这里显式催一次。
           queueRail();

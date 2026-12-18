@@ -9,6 +9,7 @@ import { loadRailIndex, resetIndex, resetRail } from './rail.js';
 import { loadSessions, pollWaiting, waiting } from './session.js';
 import { connect, setRunning } from './sse.js';
 import { $, api, state, streamEl } from './state.js';
+import { resetTiming, sync as syncTiming } from './timing.js';
 import { ZERO, loadStats, renderStats, renderThink } from './stats.js';
 import { addNote } from './turn.js';
 import { loadWorkdir, renderWorkdir } from './workdir.js';
@@ -78,6 +79,7 @@ async function selectSession(id) {
   state.statsAt = 0;
   state.ctx = null;         // 快照随会话走：先清空，loadStats(true) 立刻读回该会话的真值
   renderCtx();
+  resetTiming();            // 计时同样随会话走：不清就会在新会话那一行接着显示上一个会话的秒数
   // 分页游标与原文缓存必须随会话一起重置：留着旧会话的 oldest，新会话第一页就会从
   // 一个毫不相干的游标开始翻（表现为"历史少一截"或反复请求同一页）。
   resetPager();
@@ -97,6 +99,8 @@ async function selectSession(id) {
   loadWorkdir();
   loadRailIndex();   // 与历史渲染并发：速览列的是全部轮次，不该等首屏 DOM 建完
   await loadHistory();
+  // 历史建完再对齐计时：贴读数要往这些节点上找，早于渲染就是白跑
+  syncTiming();
   // 必须在历史渲染之后：loadPage('tail') 仍会 streamEl.innerHTML='' 整屏重画，
   // 先建卡片会被连带清掉（实测「服务端有 pending、页面却不弹」就是这个竞态）。
   // 新增的上滑加载只往首部 insert，不碰这条时序。

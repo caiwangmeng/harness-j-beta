@@ -173,4 +173,74 @@ public final class Events {
     public record RunDone(String sessionId, String stopReason, int turns, double totalCost,
                           long inputTokens, long outputTokens, String traceFile) implements EventBus.Event {
     }
+
+    // ---- 计时（横切采集，由 harness-observability/TimingCollector 发布；核心链路不感知）----
+
+    /**
+     * 一次工具调用的<b>权威耗时</b>：只覆盖 {@code tool.execute} 真实执行的区间，
+     * 不含审批等待、不含权限拦截、不含引擎回填 observation 的开销。
+     *
+     * <p>为什么不用 {@code ToolCallStarted→ToolCallDone} 的时间差：那两个事件跨在权限询问两侧，
+     * 差值会把「人没点批准、等了 90 秒」记成「bash 跑了 90 秒」——而这两个数恰恰是判断
+     * 「该不该手工终止」时最必须分开的。
+     *
+     * @param sessionId  <b>归并后</b>的会话：子智能体内的调用也记到父会话，页面才看得见
+     *                   （父子关系由 {@link SubagentStarted} 宣告）；顶层调用等于自身
+     * @param subSession 实际执行该工具的会话；非子智能体时为 null
+     * @param ms         执行耗时
+     * @param ok         是否成功（isError=false）
+     * @param interrupted 是否因用户点「停止」而中断（bash 会杀进程树，这段耗时属人为终止而非卡死）
+     */
+    public record ToolTiming(String sessionId, String subSession, String callId, String name,
+                             long ms, boolean ok, boolean interrupted) implements EventBus.Event {
+    }
+
+    /**
+     * 运行中工具的<b>心跳</b>：让页面在命令还没结束时就能读出「已经跑了 47s」，
+     * 这是"人工决定要不要停"唯一的实时依据（服务端只能在工具结束后给出 ms）。
+     *
+     * <p>刻意只在工具已跑过阈值（默认 3s）后才发，且每个工具每 tick 最多一条 —— 无筛选时
+     * 一次长任务的 SSE 会被心跳灌满。前端据此起表，本地继续走秒，收到本事件则以服务端值校正。
+     */
+    public record ToolTick(String sessionId, String subSession, String callId, String name,
+                           long elapsedMs) implements EventBus.Event {
+    }
+
+    /**
+     * 一次提问（run）结束时给出的<b>耗时分解</b>。四个数相加 ≈ {@code totalMs}，差额是引擎自身开销。
+     *
+     * <p>分解比总值更能回答「是不是死循环」：
+     * {@code modelMs} 高 = 模型在反复空想；{@code toolMs} 高 = 卡在命令上（看最长的工具）；
+     * {@code waitMs} 高 = 在等人（该去看审批/问题卡片，不是终止）。
+     *
+     * @param totalMs  用户发问到本轮收尾的墙钟时长
+     * @param modelMs  {@code totalMs - toolMs - waitMs} 的残差（= 模型推理 + 引擎自身开销）
+     * @param toolMs   工具执行累计（已扣除与人工挂起重叠的部分，三项互不重复）
+     * @param waitMs   人工挂起累计（审批 + 提问，取挂起区间的并集）
+     * @param turns    模型步数（注意与「用户提问数」不同口径，同 Session#turns）
+     * @param tools    本轮工具调用次数（次数异常高 = 反复重试同一动作）
+     * @param slowestName 最长那次工具的名字，直接指给「该去看哪张卡」
+     * @param slowestMs  最长一次工具的耗时
+     * @param interrupted 其中被用户「停止」打断的次数 —— 用来区分「命令卡死」与「我主动掐了」：
+     *                    同一个 bash 反复跑且反复被停，才是真死循环；只有总时长高说明不了这点
+     */
+    public record RunTiming(String sessionId, long totalMs, long modelMs, long toolMs, long waitMs,
+                            int turns, int tools, int interrupted, String slowestName, long slowestMs)
+            implements EventBus.Event {
+    }
+
+    /**
+     * 子智能体（{@code task} 工具）启动，宣告父子会话绑定。
+     *
+     * <p>为什么必须有这条事件而不是让采集器自己推：子会话 id 是 {@code runSubagent} 内部临时生成的，
+     * 而 {@code task} 工具的 {@code before} 切面跑在<b>它之前</b> —— 那一刻采集器根本无从得知将要出现
+     * 哪个子会话；等到子会话里的工具开始执行才学到映射，又晚于子会话内第一次审批（审批发生在
+     * {@code tool.execute} 之前），那段人工等待就会漏记。父子关系只有引擎知道，故由引擎显式广播。
+     *
+     * <p>采集器据此把子会话的计时与人工挂起<b>全部归并到父会话</b>，父页面才看得见
+     * 「子智能体卡在一条 find 上跑了 40 秒」。
+     */
+    public record SubagentStarted(String parentSessionId, String subSessionId, String description)
+            implements EventBus.Event {
+    }
 }

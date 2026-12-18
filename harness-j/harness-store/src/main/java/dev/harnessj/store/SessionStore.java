@@ -118,6 +118,19 @@ public interface SessionStore {
      */
     String latestEventPayload(String sessionId, String type);
 
+    /**
+     * 读某类事件的最近 {@code limit} 条 payload，按写入顺序<b>升序</b>返回（便于直接累加/求最大）。
+     *
+     * <p>存在的理由：一类"当前状态"用 {@link #latestEventPayload} 就够，但<b>累计与分布</b>
+     * （本会话工具总耗时、最慢的那次调用）必须看多条。刻意不做 SQL 聚合下推 —— 计时事件的
+     * 单条 payload 只有百来字节，limit 到千位量级时全读比让 store 理解业务字段更划算，
+     * 也不给存储层塞进"只服务一个报表"的专用查询。
+     *
+     * @param limit {@code <=0} 返回空表；实现侧有硬上限，超大值会被收敛（事件表可能几十万行）
+     * @return 永不 null；该会话从未发过此类事件返回空表
+     */
+    List<String> recentEventPayloads(String sessionId, String type, int limit);
+
     // ---- 扩展 ----
 
     /**

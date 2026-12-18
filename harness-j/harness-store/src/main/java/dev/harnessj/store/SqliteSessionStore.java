@@ -511,6 +511,28 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     }
 
     @Override
+    public List<String> recentEventPayloads(String sessionId, String type, int limit) {
+        if (sessionId == null || type == null || limit <= 0) return List.of();
+        int n = Math.min(limit, StoreDefaults.DEF_EVENT_SCAN_MAX);
+        List<String> out = new ArrayList<>(n);
+        // 倒序取最近 n 条再翻转成升序：ORDER BY seq DESC + LIMIT 能吃到 event_sid_type 索引
+        // （(session_id,type,seq)），而"正序全扫后截尾"对长会话是几十万行起步，那才是卡顿源。
+        try (PreparedStatement ps = db.prepareStatement("SELECT payload FROM event"
+                + " WHERE session_id=? AND type=? ORDER BY seq DESC LIMIT ?")) {
+            ps.setString(1, sessionId);
+            ps.setString(2, type);
+            ps.setInt(3, n);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(rs.getString(1));
+            }
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        Collections.reverse(out);
+        return out;
+    }
+
+    @Override
     public synchronized void addUsage(String sessionId, double cost, long in, long cacheRd, long cacheWr, long out) {
         try (PreparedStatement ps = db.prepareStatement(
                 "UPDATE session SET cost=cost+?, tin=tin+?, cache_r=cache_r+?, cache_w=cache_w+?, tout=tout+?, updated=? WHERE id=?")) {

@@ -6,6 +6,7 @@ import { loadSessions } from './session.js';
 import { setRunning } from './sse.js';
 import { $, api, state } from './state.js';
 import { renderThink } from './stats.js';
+import { markAskSent } from './timing.js';
 import { addNote, addUser, beginTurn } from './turn.js';
 
 /* ---------------- 多行输入辅助 ----------------
@@ -54,6 +55,7 @@ async function send() {
   growInput();             // 清值不会触发 input 事件，主动收回自动增高留下的高度与溢出角标
   $('#empty') && $('#empty').remove();
   beginTurn();           // 一条用户指令开启一轮：后续 assistant/工具/审批全进同一个 .wrap.turn
+  markAskSent();         // 计时起点 = 按下发送（比 RunStarted 回包更早，也更贴合"我等了多久"的体感）
   addUser(text);
   stick();
   const resp = await api('/api/run', { session: state.session, prompt: text, thinking: state.thinking });

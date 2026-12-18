@@ -53,16 +53,41 @@ final class FeishuCards {
             elements.add(note);
         }
         if (!c.buttons().isEmpty()) {
-            List<Object> actions = new ArrayList<>();
-            for (ImCard.Button btn : c.buttons()) actions.add(button(btn));
-            Map<String, Object> act = new LinkedHashMap<>();
-            act.put("tag", "action");
-            act.put("actions", actions);
-            elements.add(act);
+            // 两条渲染规则，都是实测出来的硬约束：
+            // 1) fullRow 的按钮独占一个 action 元素 —— 同一容器里飞书是横排布局，
+            //    十二个会话挤几行会把标题压成三五个字，"列表"就不成立了。
+            // 2) 其余按钮每 5 个切一个 action 容器：飞书单容器上限 5 个，超了整张卡片
+            //    会被服务端判非法（表现为"卡片一条也发不出去"）。
+            List<Object> batch = new ArrayList<>();
+            for (ImCard.Button btn : c.buttons()) {
+                if (btn.fullRow()) {
+                    if (!batch.isEmpty()) {
+                        elements.add(action(batch));
+                        batch = new ArrayList<>();
+                    }
+                    elements.add(action(new ArrayList<>(List.of(button(btn)))));
+                    continue;
+                }
+                batch.add(button(btn));
+                if (batch.size() == MAX_BUTTONS_PER_ACTION) {
+                    elements.add(action(batch));
+                    batch = new ArrayList<>();
+                }
+            }
+            if (!batch.isEmpty()) elements.add(action(batch));
         }
         if (elements.isEmpty()) elements.add(md(" "));
         card.put("elements", elements);
         return card;
+    }
+
+    private static final int MAX_BUTTONS_PER_ACTION = 5;
+
+    private static Map<String, Object> action(List<Object> buttons) {
+        Map<String, Object> act = new LinkedHashMap<>();
+        act.put("tag", "action");
+        act.put("actions", buttons);
+        return act;
     }
 
     private static Map<String, Object> block(ImCard.Block b) {
@@ -97,6 +122,12 @@ final class FeishuCards {
         b.put("tag", "button");
         b.put("text", plain(btn.text()));
         b.put("type", safeStyle(btn.style()));
+        if (btn.isLink()) {
+            // 链接按钮：只写 url、不带 value。两者都写时飞书把它当回调处理，
+            // 点了既不跳页也没有 card.action.trigger（我们这边收不到任何事件，最难排查）。
+            b.put("url", btn.url());
+            return b;
+        }
         // value 原样回传：宿主在 ImCard.Button 里放 action/id 等路由字段。
         b.put("value", new LinkedHashMap<String, Object>(btn.value()));
         return b;

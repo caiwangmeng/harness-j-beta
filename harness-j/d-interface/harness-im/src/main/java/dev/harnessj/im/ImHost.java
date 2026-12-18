@@ -34,6 +34,34 @@ public interface ImHost {
     void onCardAction(String chatId, String messageId, String action, Map<String, String> value);
 
     /**
+     * 一条入站消息里"谁在哪个 chat 说话"的旁路通知，供宿主维护 {@code open_id → chat} 映射。
+     *
+     * <p>为什么单独给一个回调而不塞进 {@link #onMessage}：{@code ImInbound} 是通道中立契约，
+     * 而「open_id 与 chat_id 是两套 id 体系」纯属飞书的事实，不该污染契约。
+     * 宿主没兴趣（如不支持菜单的通道）时默认什么都不做。
+     *
+     * @param openId 发送者开放平台 id（实现层能给 open_id 就给；给不到时传 senderId 原值）
+     * @param chatId 该消息所在会话
+     */
+    default void onSenderSeen(String openId, String chatId) {
+    }
+
+    /**
+     * 机器人自定义菜单被点击（飞书 {@code application.bot.menu_v6}）。
+     *
+     * <p>菜单事件体里<b>只有操作人的 open_id，没有 chat_id</b>，所以宿主必须自己维护
+     * {@code open_id → 最近活跃 chat} 的映射，否则这条事件连"给谁建会话"都定不下来
+     * （飞书单聊的 chat_id 恒定一条，不能拿它当 session key）。
+     *
+     * <p>默认实现忽略：未接菜单的通道（以及升级前的老宿主）行为不变。
+     *
+     * @param operatorId 操作人 open_id
+     * @param eventKey   菜单项的事件标识（如 {@code new_session}）
+     */
+    default void onMenuEvent(String operatorId, String eventKey) {
+    }
+
+    /**
      * 宿主主动请求通道刷新某张待办卡片（通常是超时提醒/已被别处处理）。
      * 通道实现若已断开应静默忽略。
      */

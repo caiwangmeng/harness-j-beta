@@ -13,6 +13,7 @@ import dev.harnessj.store.Session;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,6 +44,8 @@ public final class ImBridge implements ImHost {
     private volatile ImChannel channel;
     /** 是否连"无正文的收尾汇总"也推一条（默认否，避免刷屏）。 */
     private volatile boolean verbosePush;
+    /** serve 报来的网页基址（配置项 web_base_url 优先）；空串表示卡片不放网页按钮。 */
+    private volatile String webBase = "";
 
     /** 已推过审批/提问卡片的 requestId，避免兜底轮询重复推送。 */
     private final Map<String, String> pushedAsks = new ConcurrentHashMap<>();
@@ -78,7 +81,11 @@ public final class ImBridge implements ImHost {
             // 这里再兜一道：否则群里别人聊天我们也会去跑一轮，费用与误触发都很可怕）。
             if (in.isGroup() && cfg.requireMention() && !in.mentionedBot()) return;
 
-            String sid = sessionOf(in.chatId());
+            // 菜单事件里没有 chat_id，所以"点新建会话"时我们只能把会话暂挂在操作人 open_id 下。
+            // 第一条真实消息进来时把它归位到这条 chat —— 不迁就会表现为
+            // 「点了新建、发出去的话却还接在老对话后面」（豆包文档那条坑的实际落点）。
+            String adopted = bindings.adopt(in.senderId(), in.chatId());
+            String sid = adopted != null ? adopted : sessionOf(in.chatId());
             if (sid == null) return;
 
             String text = in.payload();
@@ -115,6 +122,7 @@ public final class ImBridge implements ImHost {
             case "history", "h" -> sendHistory(in.chatId(), sid, arg);
             case "switch" -> doSwitch(in.chatId(), arg);
             case "new" -> doNew(in.chatId());
+            case "rename" -> doRename(in.chatId(), sid, arg);
             case "stop" -> {
                 runner.stop(sid);
                 reply(in.chatId(), "已请求停止会话 " + sid + "（挂起的审批/提问同时作废）。");
@@ -192,11 +200,52 @@ public final class ImBridge implements ImHost {
         });
     }
 
-    private void doNew(String chatId) {
-        String id = ImBindings.sessionIdFor(chatId + "-" + (System.currentTimeMillis() % 100000));
+    /**
+     * 新建一条会话并切过去（{@code /new}、菜单「新建会话」、卡片按钮三条入口共用）。
+     *
+     * @param target 投递目标：chat_id（正常路径）或 open_id（菜单事件还没有 chat 映射时兜底）
+     */
+    private void doNew(String target) {
+        String sid = newSession(target);
+        // 只回一句"已新建"是不够的：人不清楚新会话与旧会话的差别，会以为机器人没反应。
+        // 带上会话标题与工作区，一眼就能确认"我现在站在哪儿"。
+        Session s = store.session(sid).orElse(null);
+        String wd = s == null || s.workDir() == null || s.workDir().isBlank()
+                ? runner.defaultWorkDir() : s.workDir();
+        reply(target, "✅ 已开启新会话 " + sid + "\n工作区：" + wd + "\n直接发文字即可开始；"
+                + "发 /sessions 或点菜单可回到旧会话。");
+    }
+
+    /** 建会话 + 落绑定 + 回一句确认，返回新会话 id。 */
+    private String newSession(String target) {
+        // id 里带时间戳：同一条 chat 可以开任意多条会话（飞书单聊 chat_id 恒定一条，
+        // 只靠 chat_id 做 key 就永远只有那一条会话——这正是"没有新建会话"的根因）。
+        String id = ImBindings.sessionIdFor(target + "-" + System.currentTimeMillis());
         String sid = runner.ensureSession(id, runner.defaultWorkDir());
-        bindings.rebind(chatId, sid);
-        reply(chatId, "已新建并切换到会话 " + sid + "。直接发文字即可开始。");
+        bindings.rebind(target, sid);
+        log.info("IM 新建会话 target={} → session={}", ImBindings.briefId(target), sid);
+        return sid;
+    }
+
+    /** 改当前会话的名字（{@code /rename}，与网页管理台同一份存储）。 */
+    private void doRename(String chatId, String sid, String arg) {
+        if (arg.isBlank()) {
+            reply(chatId, "用法：/rename <新名称>（当前会话 " + sid + "）");
+            return;
+        }
+        rename(sid, arg);
+        reply(chatId, "会话 " + sid + " 已改名为「" + ImView.cut(arg, 40) + "」。");
+    }
+
+    private void rename(String sid, String name) {
+        // 命名同时写两处：IM 侧自有表（立刻生效、且 Web/IM 共用），并把引擎标题一起改掉
+        // 让页面列表也一致。写引擎失败不影响 IM 显示 —— 名单是 IM 的私有状态。
+        bindings.setName(sid, name);
+        try {
+            store.setTitle(sid, ImView.cut(name, 120));
+        } catch (Exception bad) {
+            log.debug("IM 改引擎标题失败 sid={}: {}", sid, bad.getMessage());
+        }
     }
 
     private void doSwitch(String chatId, String arg) {
@@ -228,6 +277,45 @@ public final class ImBridge implements ImHost {
         reply(chatId, "已切到会话 " + target + "。");
     }
 
+    /**
+     * 卡片上点一行切换会话。
+     *
+     * <p>校验为什么必须有：卡片按钮的 {@code value} 是客户端可写的，且列表卡片可能被转发进群。
+     * 不加判据的话，任何拿到这张卡片的人都能把<b>他自己那条 chat</b> 指向别人的会话，
+     * 之后他发的每句话都进那个会话（跨会话越权）。判据取"可归属"而不是"在本 chat 历史里"，
+     * 是因为 {@code share_web_sessions=true} 时列表里本来就会列出网页建的其它会话
+     * —— 那些不在本 chat 历史中，但也没被别的 chat 占着，切过去正是用户要的"切回去"。
+     */
+    private void doSwitchCard(String chatId, String target) {
+        if (target == null || target.isBlank()) {
+            reply(chatId, "这一行没带上会话 id，切不了。发 /sessions 重新列一次。");
+            return;
+        }
+        if (store.session(target).isEmpty()) {
+            reply(chatId, "会话 " + target + " 已不存在（可能已被删除）。发 /sessions 重新列一次。");
+            return;
+        }
+        String cur = bindings.peek(chatId);
+        if (target.equals(cur)) {
+            reply(chatId, "已经在会话 " + label(target, 40) + " 上了。");
+            return;
+        }
+        boolean owned = cur == null || bindings.history(chatId).contains(target);
+        String bound = bindings.chatOf(target);
+        if (!owned && bound != null && !bound.equals(chatId)) {
+            log.warn("IM 拒绝切换到他人使用中的会话 chat={} target={} bound={}",
+                    ImBindings.briefId(chatId), target, ImBindings.briefId(bound));
+            reply(chatId, "该会话正在被另一个聊天使用，不能从这里切换。");
+            return;
+        }
+        bindings.rebind(chatId, target);
+        log.info("IM 卡片切换会话 chat={} → session={}", ImBindings.briefId(chatId), target);
+        reply(chatId, "已切到会话「" + label(target, 40) + "」（" + target + "）。直接发文字即可继续。");
+        // 重发一张新列表而不是原地改旧卡片：飞书只能整卡替换，改不动单个按钮的高亮；
+        // 旧卡片留在聊天记录里按钮仍可点，但每次都重新过上面这道校验，点错也无害。
+        sendSessions(chatId, target);
+    }
+
     private void doDir(String chatId, String sid, String arg) {
         if (arg.isBlank()) {
             reply(chatId, "当前工作区：" + store.session(sid).map(Session::workDir).orElse(runner.defaultWorkDir())
@@ -252,26 +340,94 @@ public final class ImBridge implements ImHost {
 
     // ==================== 只读视图 ====================
 
+    /**
+     * 会话列表卡片（点一行就切过去）。
+     *
+     * <p><b>排序刻意不是"全局最近更新"</b>：先列<b>本 chat 用过的会话</b>（最近在前），
+     * 再补其它会话。飞书单聊只有一条 chat，全局倒序会让人在 IM 里新建的会话
+     * 被网页上的活动挤到十几名开外 —— 表现就是"我刚建的会话找不到了"。
+     * {@code share_web_sessions=true} 时网页会话仍然可见，只是排在后面。
+     */
     private void sendSessions(String chatId, String currentSid) {
         try {
-            List<Session> user = ImView.userSessions(store, cfg.sessionListLimit());
-            String now = currentSid == null ? "" : currentSid;   // 入参已是 sessionId（各调用点保证）
-            ImCard.Builder b = ImCard.of("历史会话（共 " + user.size() + " 条）")
-                    .text("回复 `/switch <序号>` 切换。当前：" + (now == null ? "无" : now));
+            int limit = cfg.sessionListLimit();
+            List<Session> mine = orderedSessions(chatId, limit);
+            String now = currentSid == null ? "" : currentSid;
+            ImCard.Builder b = ImCard.of("会话列表（" + mine.size() + " 条）")
+                    .text("点一行即可切换。当前：" + label(now, 30));
             int i = 0;
-            for (Session s : user) {
+            for (Session s : mine) {
                 i++;
-                String mark = s.id().equals(now) ? "▶ " : "";
-                String t = s.title() == null || s.title().isBlank() ? "(无名)" : ImView.oneLine(s.title(), 24);
-                b.kv(mark + i + ". " + t, s.turns() + " 轮 · $" + String.format(java.util.Locale.ROOT, "%.4f", s.totalCost())
-                        + " · " + ImView.when(s.updatedAt()));
+                boolean cur = s.id().equals(now);
+                String mark = cur ? "▶ " : "";
+                String t = label(s.id(), 26);
+                String meta = s.turns() + " 轮 · $" + String.format(java.util.Locale.ROOT, "%.4f", s.totalCost())
+                        + " · " + ImView.when(s.updatedAt()) + (runner.busy(s.id()) ? " · 运行中" : "");
+                // 一行一个按钮（rowButton）：普通 button 在飞书里是横排，
+                // 十几条会话挤成三五行会把标题压成几个字，那就不叫列表了。
+                b.rowButton(mark + i + ". " + ImView.cut(t, 26), "switchSession",
+                        "session", s.id(), "meta", meta);
             }
-            if (user.isEmpty()) b.text("还没有会话。直接发一句指令即可开始。");
+            if (mine.isEmpty()) b.text("还没有会话。直接发一句指令即可开始。");
+            b.div();
+            b.button("➕ 新建会话", "newSession");
+            b.button("🔄 刷新列表", "sessions");
+            // 网页入口：卡片列表只能"看+切"，重命名/删除/搜索这种真正的列表操作得走网页
+            //（侧边栏网页应用）。base 拿不到时 linkButton 自动不建按钮，不会贴一条死链。
+            String base = webBase();
+            if (!base.isEmpty()) b.linkButton("🖥 打开会话管理台（重命名/删除/搜索）", base + "/im.html");
+            b.footer("手机上懒得点按钮就发文字：/new · /sessions · /switch <序号> · /rename <名称>");
             channelSend(chatId, b.build());
         } catch (Exception e) {
             log.warn("会话列表推送失败 chat={}: {}", chatId, brief(e));
             reply(chatId, "取会话列表失败：" + brief(e));
         }
+    }
+
+    /** 本 chat 用过的会话在前（最近在前），其余按更新时间补在后面。 */
+    private List<Session> orderedSessions(String chatId, int limit) {
+        List<Session> all = ImView.userSessions(store, Math.max(limit * 4, 40));
+        java.util.Map<String, Session> byId = new java.util.LinkedHashMap<>();
+        for (Session s : all) byId.put(s.id(), s);
+        List<Session> out = new ArrayList<>();
+        for (String sid : bindings.history(chatId)) {
+            Session s = byId.remove(sid);
+            if (s != null) out.add(s);
+        }
+        String cur = bindings.peek(chatId);   // 当前会话一定露出（可能没进 history，比如刚在网页里建的）
+        if (cur != null) {
+            Session s = byId.remove(cur);
+            if (s != null) out.add(0, s);
+        }
+        for (Session s : byId.values()) {
+            if (out.size() >= limit) break;
+            out.add(s);
+        }
+        return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
+    }
+
+    /** 会话显示名：用户命名 &gt; 引擎标题 &gt; 会话 id。 */
+    private String label(String sessionId, int max) {
+        if (sessionId == null || sessionId.isBlank()) return "无";
+        String n = bindings.nameOf(sessionId);
+        if (n == null || n.isBlank()) {
+            Session s = store.session(sessionId).orElse(null);
+            n = s == null || s.title() == null || s.title().isBlank() ? sessionId : s.title();
+        }
+        return ImView.oneLine(n, max);
+    }
+
+    /** 网页管理台基址：配置项优先，退回 serve 报来的实际监听地址；都没有就空串（卡片不贴死链）。 */
+    private String webBase() {
+        String c = cfg.webBaseUrl();
+        if (c != null && !c.isBlank()) return trimSlash(c);
+        return trimSlash(webBase);
+    }
+
+    private static String trimSlash(String s) {
+        String t = s.trim();
+        while (t.endsWith("/")) t = t.substring(0, t.length() - 1);
+        return t;
     }
 
     /** 历史：复用 Web 同一套「按轮切 + 截断」逻辑，只换渲染成 markdown。 */
@@ -316,6 +472,72 @@ public final class ImBridge implements ImHost {
         }
     }
 
+    // ==================== 机器人自定义菜单 ====================
+
+    /** 入站消息里学到的 open_id→chat：菜单事件没有 chat_id，全靠这条映射定位该发给谁。 */
+    @Override
+    public void onSenderSeen(String openId, String chatId) {
+        try {
+            bindings.bindOpenId(openId, chatId);
+        } catch (Throwable t) {
+            // 记不住映射最坏是"菜单点了没反应"，绝不能把异常抛回 SDK 的事件循环。
+            log.debug("IM 记录 open→chat 失败: {}", brief(t));
+        }
+    }
+
+    /**
+     * 菜单点击（{@code application.bot.menu_v6}）。
+     *
+     * <p>飞书只提供这一种按钮位置，且<b>事件体里只有操作人 open_id、没有 chat_id</b>
+     * （豆包文档强调的那条限制）。所以这里的目标解析顺序是：
+     * <ol>
+     *   <li>该 open_id 最近在用的<b>单聊</b> chat_id —— 正常路径；</li>
+     *   <li>没发过消息时退回 open_id 本身：飞书出站支持 {@code receive_id_type=open_id}
+     *       直发单聊，所以"第一次点菜单"也能收到回复，只是会话暂时挂在 open_id 下，
+     *       等第一条真实消息进来由 {@link ImBindings#adopt} 归位。</li>
+     * </ol>
+     *
+     * <p>群聊不渲染自定义菜单，因此这里收到的必然想回到单聊；解析不到目标就只记日志，
+     * 不猜一个群发出去（把私人会话列表贴到群里是泄露）。
+     */
+    @Override
+    public void onMenuEvent(String operatorId, String eventKey) {
+        try {
+            if (!cfg.menuEnabled()) {
+                log.debug("IM 菜单事件被配置关闭，忽略 event={}", eventKey);
+                return;
+            }
+            if (operatorId == null || operatorId.isBlank()) {
+                // 没有操作人就无法定位会话。此时任何回复都可能发错人，只记日志。
+                log.warn("IM 菜单事件缺少操作人 open_id，忽略 event={}", eventKey);
+                return;
+            }
+            String group = cfg.menuGroup(eventKey);
+            String target = bindings.menuTarget(operatorId);
+            if (target == null || target.isBlank()) {
+                // 这个人从没私聊过机器人（dm_allowlist 之外或首次使用）：没有可投的单聊，
+                // 也不能拿群 id 顶上 —— 群里的菜单事件根本不存在，出现这种组合说明数据可疑。
+                log.info("IM 菜单事件无可投递的单聊 operator={} event={}（请先在单聊里发一句话）",
+                        ImBindings.briefId(operatorId), eventKey);
+                return;
+            }
+            log.info("IM 菜单事件 operator={} event={} → 分组={} 目标={}",
+                    ImBindings.briefId(operatorId), eventKey, group == null ? "?" : group,
+                    ImBindings.briefId(target));
+            switch (group == null ? "" : group) {
+                case dev.harnessj.im.ImConfig.GROUP_NEW -> doNew(target);
+                case dev.harnessj.im.ImConfig.GROUP_LIST ->
+                        sendSessions(target, bindings.peek(target));
+                case dev.harnessj.im.ImConfig.GROUP_HELP -> replyMd(target, help());
+                default -> reply(target, "我还没实现菜单项「" + eventKey + "」的服务端逻辑。"
+                        + "可用 /help 看指令，或在 serve 侧的 config 里把它映射到已有动作"
+                        + "（menu_new_session_keys / menu_list_session_keys / menu_help_keys）。");
+            }
+        } catch (Throwable t) {
+            log.error(t, "IM 菜单事件处理失败 event={}", eventKey);
+        }
+    }
+
     // ==================== 审批 / 提问 ====================
 
     @Override
@@ -333,6 +555,12 @@ public final class ImBridge implements ImHost {
                 case "history" -> sendHistory(chatId, value.getOrDefault("session", sessionOf(chatId)), "");
                 case "sessions" -> sendSessions(chatId, sessionOf(chatId));
                 case "pending" -> sendPending(chatId);
+                // 列表卡片上的"➕ 新建会话"。与 /new 同一实现，保证两条入口的语义不分叉。
+                case "newSession" -> doNew(chatId);
+                // 列表卡片上的一行 = 切到那条会话。必须校验它确实是本 chat 用过的会话
+                //（或至少是当前已绑定的），否则一条被转发的卡片就能把这个人绑到别人的会话上，
+                // 之后他在单聊里发的每句话都会进那个会话 —— 这是跨会话越权。
+                case "switchSession" -> doSwitchCard(chatId, value.getOrDefault("session", ""));
                 // 提问按钮：先做与 /api/answer 同一道跨会话校验，否则飞书就成了绕过隔离的后门
                 // （Web 端传 callerSessionId 给 ApprovalManager，提问这条只能自己比 owner）。
                 case "answer" -> {
@@ -455,11 +683,75 @@ public final class ImBridge implements ImHost {
         }
     }
 
+    /** 配置里的"卡片发送者"入口：把当前会话列表推给某个 chat（网页管理台的「发到飞书」按钮用）。 */
+    void pushSessions(String chatId) {
+        sendSessions(chatId, bindings.peek(chatId));
+    }
+
+    /**
+     * 网页管理台新建会话并绑到这条 chat。
+     *
+     * @param workDir 空串表示用装配级工作区
+     * @return 新会话 id
+     */
+    String newSessionFromWeb(String chatId, String workDir) {
+        String id = ImBindings.sessionIdFor(chatId + "-" + System.currentTimeMillis());
+        String sid = runner.ensureSession(id, workDir == null || workDir.isBlank() ? runner.defaultWorkDir() : workDir);
+        bindings.rebind(chatId, sid);
+        log.info("IM 网页新建会话 chat={} → session={}", ImBindings.briefId(chatId), sid);
+        return sid;
+    }
+
+    /** 网页改名：与 {@code /rename} 同一实现（两处写口径必须一致，否则 IM 与页面显示不同名）。 */
+    void renameFromWeb(String sessionId, String name) {
+        rename(sessionId, name);
+    }
+
+    /**
+     * 网页切换当前会话。返回错误信息，null 表示成功。
+     *
+     * <p>校验与卡片路径同源：不能把一条 chat 指向<b>别的 chat 正在用</b>的会话，
+     * 否则两个人会在同一条会话里互相插话。{@code share_web_sessions} 只放开"读"，
+     * 不放开"抢"。
+     */
+    String switchFromWeb(String chatId, String sessionId) {
+        if (chatId == null || chatId.isBlank()) return "缺少 chat（这条 open_id 还没在单聊里发过消息）";
+        if (sessionId == null || sessionId.isBlank()) return "缺少会话 id";
+        if (store.session(sessionId).isEmpty()) return "会话不存在或已删除";
+        String bound = bindings.chatOf(sessionId);
+        if (bound != null && !bound.equals(chatId)) {
+            log.warn("IM 网页拒绝接管他人会话 chat={} target={} bound={}",
+                    ImBindings.briefId(chatId), sessionId, ImBindings.briefId(bound));
+            return "该会话正被另一个聊天使用";
+        }
+        bindings.rebind(chatId, sessionId);
+        log.info("IM 网页切换会话 chat={} → session={}", ImBindings.briefId(chatId), sessionId);
+        return null;
+    }
+
+    /** 会话被网页删除后的收尾：摘掉所有指向它的绑定（返回受影响 chat 数）。 */
+    int forgetSession(String sessionId) {
+        int n = bindings.forget(sessionId);
+        if (n > 0) log.info("IM 绑定已清理 session={} 摘掉 {} 条 chat", sessionId, n);
+        return n;
+    }
+
+    /** 供 ServeCommand 注入网页基址：配置没写时用真实监听端口拼，卡片上的链接才不会是死链。 */
+    void setWebBase(String base) {
+        this.webBase = base == null ? "" : base.trim();
+    }
+
     // ==================== 出站 ====================
 
     private void reply(String chatId, String markdown) {
         ImChannel c = channel;
         if (c == null) return;
+        // 菜单/cardAction 事件在极少数情况下给不出 chat_id（SDK 未解析到 chat 场景）。
+        // 空串会让 SDK 直接报参数错误并把一次正常操作变成一条 warn 日志，这里提前挡掉。
+        if (chatId == null || chatId.isBlank()) {
+            log.debug("IM 无投递目标，跳过发送：{}", ImView.cut(markdown, 40));
+            return;
+        }
         try {
             c.sendText(chatId, markdown);
         } catch (Exception e) {
@@ -537,6 +829,11 @@ public final class ImBridge implements ImHost {
 
     void setVerbose(boolean v) {
         this.verbosePush = v;
+    }
+
+    /** 本通道当前绑定的 chat 列表（网页管理台的左栏：谁在用哪条会话）。 */
+    java.util.Map<String, String> boundChats() {
+        return bindings.snapshot();
     }
 
     /** 开流式句柄；失败返回 null（Reporter 会退回"一轮一条"）。 */

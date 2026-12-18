@@ -1,12 +1,11 @@
 /* harness-j H5 · 由 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价 */
 
 import { approvals, notify, questions, shortSid } from './card.js';
-import { ctxChip } from './ctx.js';
 import { esc } from './md.js';
 import { delSession, selectSession } from './revert.js';
 import { el } from './scroll.js';
 import { $, api, state } from './state.js';
-import { fmtTok, promptOf } from './stats.js';
+import { renderTiming } from './timing.js';
 import { renameSession } from './workdir.js';
 
 /* ---------------- 会话列表 ---------------- */
@@ -100,12 +99,18 @@ async function loadSessions() {
   box.innerHTML = '';
   (list || []).forEach(s => {
     const shown = s.title === 'new session' ? s.id : s.title;
-    const d = el('sess' + (s.id === state.session ? ' active' : ''));
+    const active = s.id === state.session;
+    const d = el('sess' + (active ? ' active' : ''));
     d.dataset.sid = s.id;
-    d.innerHTML = `<div class="ttl"><span class="nm">${esc(shown)}</span></div>
-      <div class="stat">${s.turns || 0} 轮 · 输入 ${fmtTok(promptOf(s))} / 输出 ${fmtTok(s.output)}${s.hit < 0 ? '' : ` · 命中 ${s.hit}%`}${ctxChip(s.ctx)}</div>
-      <button class="ren" title="重命名会话（可反复修改）">✎</button>
-      <button class="del" title="删除会话（不可恢复）">✕</button>`;
+    // 标题下方这行原来是「N 轮 · 输入/输出 · 命中 · 上下文」——按需求撤掉，改为计时：
+    // 顶栏挤不下（撤销/上下文/计量/命中率都要占位），而"这句话等了多久"是贴在
+    // 当前会话上看的，放会话项里比放全局顶栏更贴语义（切会话即切读数，不会串台）。
+    // id=timing 只给当前会话：js/timing.js 的 render() 走全局 $('#timing')，
+    // 所以这里重建列表把节点换掉也不要紧 —— 下面 renderTiming() 会立刻重贴。
+    d.innerHTML = `<div class="ttl"><span class="nm">${esc(shown)}</span></div>`
+      + (active ? `<div class="stat timing idle" id="timing"></div>` : '')
+      + `<button class="ren" title="重命名会话（可反复修改）">✎</button>`
+      + `<button class="del" title="删除会话（不可恢复）">✕</button>`;
     d.onclick = () => selectSession(s.id);
     d.querySelector('.ren').onclick = (ev) => { ev.stopPropagation(); renameSession(s.id, shown); };
     d.querySelector('.del').onclick = (ev) => { ev.stopPropagation(); delSession(s.id); };
@@ -115,6 +120,9 @@ async function loadSessions() {
     if (w) { waiting.sessions[s.id] = w; }
   });
   paintWaiting();
+  // 列表是 innerHTML='' 整块重建的，计时节点随之换掉：把读数重贴到新节点上，
+  // 否则运行中每刷新一次会话列表，顶栏/侧栏的秒表就空白一秒。
+  renderTiming();
   if (!state.session && list && list.length) selectSession(list[0].id);
 }
 

@@ -40,6 +40,11 @@ public final class ImConfig {
     private final int streamThrottleChars;
     private final String streamInitialText;
     private final boolean shareWebSessions;
+    private final boolean menuEnabled;
+    private final List<String> menuNewSessionKeys;
+    private final List<String> menuListSessionKeys;
+    private final List<String> menuHelpKeys;
+    private final String webBaseUrl;
 
     private ImConfig(Map<String, Object> m) {
         this.enabled = bool(m, ImDefaults.KEY_ENABLED, false);
@@ -65,6 +70,25 @@ public final class ImConfig {
         this.streamThrottleChars = Math.max(10, integer(m, ImDefaults.KEY_STREAM_THROTTLE_CHARS, ImDefaults.DEF_STREAM_THROTTLE_CHARS));
         this.streamInitialText = str(m, ImDefaults.KEY_STREAM_INITIAL_TEXT, ImDefaults.DEF_STREAM_INITIAL_TEXT);
         this.shareWebSessions = bool(m, ImDefaults.KEY_SHARE_WEB_SESSIONS, true);
+        // 菜单默认开：菜单项在开发者后台配置，服务端不认 event_key 时也只是记一行 debug，
+        // 关掉它反而会让"已配好菜单但服务端不响应"这种最难排的情况静默发生。
+        this.menuEnabled = bool(m, ImDefaults.KEY_MENU_ENABLED, true);
+        this.menuNewSessionKeys = keys(m, ImDefaults.KEY_MENU_NEW_SESSION_KEYS, ImDefaults.MENU_EVENT_NEW_SESSION);
+        this.menuListSessionKeys = keys(m, ImDefaults.KEY_MENU_LIST_SESSION_KEYS, ImDefaults.MENU_EVENT_LIST_SESSIONS);
+        this.menuHelpKeys = keys(m, ImDefaults.KEY_MENU_HELP_KEYS, ImDefaults.MENU_EVENT_HELP);
+        // 空串要归一成 ""：str() 缺省会退回 def，这里 def 传 "" 拿不到"未配置"与"配了空串"的区别，
+        // 而 ImBridge 要靠空串决定自己拼本机地址，故直接取原始值。
+        Object w = m.get(ImDefaults.KEY_WEB_BASE_URL);
+        this.webBaseUrl = w == null ? "" : String.valueOf(w).trim();
+    }
+
+    /** 事件标识别名列表：用户后台里可能填成 /new、new 之类，允许多别名，缺省用内置名。 */
+    private static List<String> keys(Map<String, Object> m, String k, String def) {
+        List<String> v = list(m, k);
+        if (v.isEmpty()) return List.of(def);
+        List<String> out = new ArrayList<>(v);
+        if (!out.contains(def)) out.add(def);   // 内置名始终有效，别名只是加法不是替换
+        return List.copyOf(out);
     }
 
     public static ImConfig fromMap(Map<String, Object> m) {
@@ -174,6 +198,47 @@ public final class ImConfig {
 
     public boolean shareWebSessions() {
         return shareWebSessions;
+    }
+
+    /** 是否响应机器人自定义菜单事件。 */
+    public boolean menuEnabled() {
+        return menuEnabled;
+    }
+
+    public List<String> menuNewSessionKeys() {
+        return menuNewSessionKeys;
+    }
+
+    public List<String> menuListSessionKeys() {
+        return menuListSessionKeys;
+    }
+
+    public List<String> menuHelpKeys() {
+        return menuHelpKeys;
+    }
+
+    /** event_key 落在哪一组；都不属于返回 null。大小写与首尾空白不敏感。 */
+    public String menuGroup(String eventKey) {
+        String k = eventKey == null ? "" : eventKey.trim().toLowerCase();
+        if (k.isEmpty()) return null;
+        if (containsIgnoreCase(menuNewSessionKeys, k)) return GROUP_NEW;
+        if (containsIgnoreCase(menuListSessionKeys, k)) return GROUP_LIST;
+        if (containsIgnoreCase(menuHelpKeys, k)) return GROUP_HELP;
+        return null;
+    }
+
+    public static final String GROUP_NEW = "new";
+    public static final String GROUP_LIST = "list";
+    public static final String GROUP_HELP = "help";
+
+    private static boolean containsIgnoreCase(List<String> l, String k) {
+        for (String s : l) if (s != null && s.trim().equalsIgnoreCase(k)) return true;
+        return false;
+    }
+
+    /** 网页管理台基址；空串表示"由宿主按本机端口拼"。 */
+    public String webBaseUrl() {
+        return webBaseUrl;
     }
 
     /** 给日志用：绝不打 secret。 */

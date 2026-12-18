@@ -7,6 +7,7 @@
  * 模块地图（改哪类东西去哪个文件）：
  *   state.js    $ / streamEl / state 全局态 / api()          —— 无依赖叶子，加全局状态先改这里
  *   stats.js    计量条 renderStats / loadStats / 慢思考开关 / 待办面板
+ *   timing.js   计时：本轮已等多久（当前会话项标题下方）+ 卡头 ms 秒表 + 耗时分解
  *   ctx.js      上下文窗口仪表（fmtK / ctxChip / renderCtx）
  *   md.js       markdown + 语法高亮（md / inline / hl / codeBlock / esc / fmtNum / fmtMs）
  *   scroll.js   dom helper el() + 贴底与「布局沉降期」（stick / goBottom / settleBottom）
@@ -44,6 +45,7 @@ import { connect, setRunning } from './sse.js';
 import { $, api, state, streamEl } from './state.js';
 import { THINK_KEY, renderStats, renderThink, setThinking } from './stats.js';
 import { addNote, finalizeBubble, finalizeThinking } from './turn.js';
+import { initTiming, onRunDone } from './timing.js';
 import { initSidebar } from './ui.js';
 import { setWorkdir } from './workdir.js';
 
@@ -71,6 +73,7 @@ $('#stop').onclick = async () => {
   // 画面只剩最后的回答 + 停止提示，不必让用户自己一条条点收。
   collapseProcess(state.turnEl);
   queueRail();
+  onRunDone();           // 手动停止也要收掉计时，否则顶栏秒表一直走，看着像还在跑
   state.running = false;
   setRunning(false);
   addNote('已停止当前任务（历史与注入消息保留，可继续对话）', false);
@@ -104,6 +107,7 @@ document.addEventListener('click', (e) => {
   initRail();             // 右缘速览栏：绑事件 + 首帧建条目（loadSessions 之后会自动补）
   asrStatus().then(paintMic);
   connect();
+  initTiming();          // 计时：先拉一次 /api/timing，刷新后也能接上"这句话已经等了多久"
   await loadSessions();
   startWaitPoll();        // 跨会话"在等你"角标：SSE 按会话过滤，别的会话只能靠拉
 })();

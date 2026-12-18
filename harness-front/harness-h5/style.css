@@ -156,6 +156,9 @@ body {
 .sess .ttl { display: flex; align-items: center; gap: 6px; }
 .sess .ttl .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 0; }
 .sess .stat { font: 10px var(--mono); color: var(--muted); margin-top: 2px; }
+/* 当前会话项的计时行：双击改阈值，所以给 pointer 反馈（.sess 本身是单击切会话，不冲突） */
+.sess .stat.timing { margin-top: 3px; font: 11px var(--mono); }
+.sess .stat.timing:active { transform: translateY(1px); }
 /* "在等你"角标：提问蓝、审批橙；非当前会话才脉动（当前会话卡片已经在了，别闪） */
 .sess .wait {
   flex: none; font: 10px var(--mono); border-radius: 999px; padding: 0 7px; line-height: 16px;
@@ -211,6 +214,8 @@ body {
 .stats .hit.good { color: var(--accent2); }
 .stats .hit.bad { color: var(--err); }
 .stats .hit.na { color: var(--muted); font-weight: 400; }
+/* 结束行的耗时分解（■ 3 轮 … ┃ 本轮 1m42s（模型 58s · 工具 44s · 等你 0s）） */
+.done .tk { color: var(--muted); }
 
 /* ---------- 顶栏宽度分级：窄下去的顺序是「先砍路径 → 再砍长标签 → 再砍次要指标」，
  * 上下文百分比与缓存命中率任何一档都保留（它们是要一眼看到的健康度）。 ---------- */
@@ -248,6 +253,25 @@ body {
 .ctx.bad .ctx-fill { background: var(--err); }
 .ctx.na .ctx-pct { color: var(--muted); font-weight: 400; }
 .ctx.na .ctx-bar { visibility: hidden; }
+
+/* ---------- 计时（本轮已等多久 / 这条命令跑了多久） ----------
+ * 位置在会话列表当前项的标题下方（原先那行「N 轮 · 输入/输出 · 命中 · 上下文」按需求撤掉）：
+ * 顶栏放不下，而且"等了多久"本来就是贴在当前会话上看的读数，切会话即切读数、不会串台。
+ * 侧栏只有 250px，所以数字定宽 + 次要段可截断，任何情况下 .tm-r 都得完整可见。 */
+.timing { display: flex; align-items: baseline; gap: 6px; font: 11px var(--mono);
+  white-space: nowrap; cursor: default; color: var(--muted); min-width: 0; }
+/* 空态整段不占位（会话项不得凭空多一行空隙）。特异度 (0,2,0) 稳压上面的 .timing，
+ * 这也是不用 [hidden] 属性的原因：UA 样式优先级低于作者样式，hidden 会被 display:flex 顶掉。 */
+.timing.off { display: none; }
+.timing .tm-r { font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+/* tabular-nums 是必要的：等宽数字才不会让 9:59 → 10:00 的宽度跳变把右侧命中率推着走 */
+.timing .tm-s { color: var(--muted); font-weight: 400; flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; }
+.timing.idle .tm-r { color: var(--dim); font-weight: 400; }
+.timing.run.ok .tm-r { color: var(--accent2); }
+.timing.run.warn .tm-r { color: var(--warn); }
+.timing.run.crit .tm-r { color: var(--err); animation: pulse 1s infinite; }
+.timing.run.crit { font-weight: 600; }
 .sess .stat .cx.warn { color: var(--warn); }
 .sess .stat .cx.bad { color: var(--err); }
 
@@ -487,6 +511,20 @@ pre.code[data-ln] > code > span.pl:hover::before { color: var(--accent); }
 .tool.err .st, .tool.err .head .ic { color: var(--err); }
 .tool.rej .head .title { text-decoration: line-through; color: var(--dim); }
 .tool .hint { font: 10px var(--mono); color: var(--faint); }
+/* 卡头耗时：由 js/timing.js 插在 .peek 之前。flex:none —— 它很短且不得被标题挤掉。
+ * .live = 还在跑（橙色 + 每秒变），.slow = 超过警告阈值（转红），一眼指到"该停哪个"。 */
+.tool .head .dur { font: 11px var(--mono); color: var(--muted); flex: none;
+  font-variant-numeric: tabular-nums; }
+.tool .head .dur.live { color: var(--warn); }
+.tool .head .dur.slow { color: var(--err); font-weight: 600; }
+/* ~ 前缀 = 终态事件在断流/丢包中丢失，这是下限值而非权威值（见 js/timing.js 的静默哨兵） */
+.tool .head .dur.lost { color: var(--warn); font-style: italic; }
+.tool.slow { border-left: 2px solid var(--warn); }
+/* 轮次角标：贴在轮首（提问气泡右上），翻历史时用于定位"哪一轮异常慢" */
+.turn-ms { position: absolute; right: 24px; top: 2px; font: 10.5px var(--mono);
+  color: var(--faint); font-variant-numeric: tabular-nums; }
+.turn-ms.slow { color: var(--warn); }
+.msg.user { position: relative; }
 .tool .body.expanded { max-height: none; }
 .expand { text-align: center; font: 10.5px var(--mono); color: var(--faint); padding: 3px; cursor: pointer; border-top: 1px solid var(--border-subtle); }
 .expand:hover { color: var(--accent); }

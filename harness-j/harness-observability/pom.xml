@@ -32,6 +32,20 @@
             <groupId>dev.harnessj</groupId>
             <artifactId>harness-store</artifactId>
         </dependency>
+        <!-- 计时采集（TimingCollector）：实现 ToolMiddleware 的 after 切面、发计时事件。
+             方向是 observability → tool/event，tool 侧不反向依赖本模块（不成环）。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-tool</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-event</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-common</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>

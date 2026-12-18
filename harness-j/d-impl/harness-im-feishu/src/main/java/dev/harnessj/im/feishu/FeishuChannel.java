@@ -46,6 +46,22 @@ public final class FeishuChannel implements ImChannel {
     private volatile BotIdentity identity;
     /** 宿主回调：start 时记住，供 SDK 回调 lambda 使用。 */
     private volatile ImHost host;
+    /**
+     * 已确认为<b>单聊</b>的 chat_id（从入站消息的 chatType 学到，容量封顶防常驻进程长胖）。
+     *
+     * <p>卡片回调事件体里没有 chatType，实现层无法自己判断这条 chat 是群还是单聊。
+     * 菜单点击只应回到单聊，所以由 cardAction 补学的 open→chat 映射必须过这张表筛一道；
+     * 否则群里点一下卡片按钮，下一次菜单点击就会把本该私发的内容打进那个群。
+     */
+    private final Map<String, Boolean> dmChats = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> e) {
+                    return size() > DM_CHATS_MAX;
+                }
+            });
+
+    private static final int DM_CHATS_MAX = 200;
 
     FeishuChannel(ImConfig cfg) {
         this.cfg = cfg;
@@ -63,6 +79,7 @@ public final class FeishuChannel implements ImChannel {
                 .transport(cfg.websocket() ? "websocket" : "webhook")
                 .domain(cfg.domain())
                 .source("harness-j");
+
 
         LarkChannelOptions.PolicyConfig policy = new LarkChannelOptions.PolicyConfig();
         policy.setDmMode(cfg.dmMode());
@@ -92,6 +109,13 @@ public final class FeishuChannel implements ImChannel {
         }
 
         LarkChannel c = LarkChannelFactory.createLarkChannel(b.build());
+
+        // 菜单事件必须在 connect 之前挂上：dispatcher 建连后即开始投递，晚挂会丢掉首批点击
+        //（表现同"审批卡片有时收不到"——只有真机联调才复现的静默失效）。
+        if (cfg.menuEnabled()) {
+            boolean hooked = FeishuMenuHook.attach(c, this::onMenuEvent);
+            if (!hooked) log.warn("飞书自定义菜单未生效（详见 FeishuMenuHook）：菜单按钮点了不会有任何反应");
+        }
 
         c.<NormalizedMessage>on("message", ev -> onMessage(c, ev));
         c.<CardActionEvent>on("cardAction", this::onCardAction);
@@ -138,6 +162,16 @@ public final class FeishuChannel implements ImChannel {
                     text,
                     m.isMentionedBot(),
                     m.isMentionAll());
+            // 记住"这个 open_id 最近在哪条<b>单聊</b>里说话"：菜单事件里没有 chat_id，
+            // 只能靠这条映射把"点了新建会话"落到正确的会话入口上。少了它菜单永远找不到目标。
+            // 只记单聊是有意的：自定义菜单只在单聊渲染，把群聊 id 记进来会让一次菜单点击
+            // 把本该私发的回复打进那个群（泄露 + 刷屏，比找不到会话严重）。
+            if (!in.isGroup()) {
+                dmChats.put(in.chatId(), Boolean.TRUE);
+                if (in.senderId() != null && !in.senderId().isBlank()) {
+                    h.onSenderSeen(in.senderId(), in.chatId());
+                }
+            }
             // 入站痕迹必须有：配 dm_allowlist 时要靠它拿 sender open_id，排障时也要知道
             // "消息到了没有"。只打长度与前缀，不打全文（可能含密钥）。
             log.info("飞书入站 chat={} sender={} name={} group={} mention={} 有效文字={}",
@@ -151,10 +185,39 @@ public final class FeishuChannel implements ImChannel {
         }
     }
 
+    /**
+     * 菜单点击 → 宿主。
+     *
+     * <p>事件体里<b>只有操作人 open_id、没有 chat_id</b>（这是飞书 menu_v6 的既成事实，
+     * 不是我们解析漏了）。好消息是 SDK 的出站按 id 前缀自动选 receive_id_type
+     * （{@code oc_→chat_id、ou_→open_id}，实测见 OutboundRouting 常量池），
+     * 所以宿主拿 open_id 当投递目标也能把卡片发进那条单聊 —— 不必先有 chat 映射。
+     */
+    private void onMenuEvent(String openId, String eventKey) {
+        ImHost h = host;
+        if (h == null) {
+            log.debug("飞书菜单事件早于 start 完成，丢弃 event={}", eventKey);
+            return;
+        }
+        log.info("飞书菜单事件 operator={} event={}", ImInboundUtil.shortId(openId), eventKey);
+        try {
+            h.onMenuEvent(openId, eventKey);
+        } catch (Throwable t) {
+            // 同上：绝不把异常抛回 SDK 事件循环。
+            log.error(t, "飞书菜单事件处理失败 event={}", eventKey);
+        }
+    }
+
     private void onCardAction(CardActionEvent ev) {
         ImHost h = host;
         if (h == null) return;
         try {
+            // 卡片按钮带 chat_id + 操作人 open_id，是补 open→chat 映射的第二条路
+            //（比菜单事件强：它有 chat_id）。人在卡片上点一下，之后菜单点击就找得到会话了。
+            String operator = ev.getOperatorId();
+            if (operator != null && !operator.isBlank() && ev.getChatId() != null && !ev.getChatId().isBlank()) {
+                h.onSenderSeen(operator, ev.getChatId());
+            }
             Map<String, String> value = new LinkedHashMap<>();
             if (ev.getActionValue() != null) {
                 for (Map.Entry<String, Object> e : ev.getActionValue().entrySet()) {
