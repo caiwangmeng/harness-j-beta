@@ -73,7 +73,7 @@ function renderStats() {
   const s = state.stats;
   const box = $('#stats');
   if (!box) return;
-  /* 命中率永远可见 → 它与「命中」标签独立于计量数字之外，flex:none 不参与抢宽；
+  /* 命中率永远可见 → 它与「缓存命中」标签独立于计量数字之外，flex:none 不参与抢宽；
      数字段 .st-tok 自己 overflow:hidden，挤不动时按 CSS 分级把次要指标整段摘掉
      （缓存写 → 轮次 → 缓存读），而不是像旧版那样把行尾的命中率裁成 "…"。
      完整精确值（千分位）在 .st-tok 的 title 里，悬停即得。 */
@@ -91,7 +91,7 @@ function renderStats() {
     + m('st-cr', '缓存读', '读', s.cacheRead)
     + m('st-cw', '缓存写', '写', s.cacheWrite)
     + m('st-o', '输出', '出', s.output)
-    + '</span><span class="st-lb">命中</span>' + hit;
+    + '</span><span class="st-lb"><span class="lf">缓存命中</span><span class="lm">命中</span></span>' + hit;
 }
 
 

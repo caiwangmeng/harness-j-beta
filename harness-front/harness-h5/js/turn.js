@@ -5,6 +5,7 @@
  * 折叠原语（.folded / setFold / foldShell / collapseProcess）统一在 fold.js，
  * 这里只负责"什么时候建块、什么时候收"。 */
 
+import { addCopy, noteLive, promote } from './copy.js';
 import { scheduleCull } from './cull.js';
 import { foldShell, foldStat, setFold } from './fold.js';
 import { esc, fmtMs, fmtNum, md } from './md.js';
@@ -47,6 +48,8 @@ function addUser(text, host) {
   const b = el('bubble');
   b.textContent = text;
   m.appendChild(b);
+  // 提问的原文就在参数里（本页发出的那句），不必回源 —— 挂 { text } 而不是描述符
+  addCopy(m, { text }, '这条提问');
   queueRail();   // 多了一条「你」的索引
   autoScroll();
 }
@@ -109,6 +112,9 @@ function finalizeBubble() {
     } else {
       b.innerHTML = md(buf) || '<span style="color:#6a6a74">…</span>';
     }
+    // 这段就是"模型目前最后说出的话"：登记全文（免回源）并升为唯一带复制入口的那条。
+    // 后面模型又说了新的，下一次 finalizeBubble 自然把按钮挪过去 —— 一轮只有一颗。
+    if (buf.trim()) { noteLive(b.parentElement, buf); promote(b.parentElement); }
     queueRail();   // 这段回答定稿 → 刷新「AI」一句话索引
   }
   state.curBubble = null;

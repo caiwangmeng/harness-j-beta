@@ -568,6 +568,9 @@ public final class ServeCommand {
     // ---------- helpers ----------
 
     private String defaultSession() {
+        // listSessions 现在按用户在侧栏拖出来的顺序返回，故 findFirst = "列表第一条"（新会话建时
+        // 落 MIN(ord)-1，仍在最上），不是旧的"最近更新"。对默认打开哪个会话而言两者等价可接受，
+        // 且顺带让页面首屏跟着用户的自定义序走，不再随输出跳动。
         return app.store().listSessions().stream().filter(ServeCommand::isUserSession).findFirst()
                 .map(Session::id).orElseGet(() -> {
                 String id = CliDefaults.DEF_WEB_SESSION_PREFIX + System.currentTimeMillis();
@@ -801,6 +804,30 @@ public final class ServeCommand {
             if (title.length() > 120) title = title.substring(0, 120);
             app.store().setTitle(sid, title);
             json(ex, 200, "{\"ok\":true,\"session\":\"" + esc(sid) + "\",\"title\":\"" + esc(title) + "\"}");
+        });
+
+        // 会话自定义顺序（侧栏拖拽）。整表提交而不是单条移动：
+        // 拖一次只改一个位置的话，并发拖拽/中途丢包会让 ord 出现重复值，顺序就不可解释了；
+        // 而前端手里本来就有完整可见列表，一次性写下全量序位最省事也最稳。
+        // 只落序、不碰 updated —— 这正是"有新输出就不再自动置顶"的实现点。
+        server.createContext("/api/sort", ex -> {
+            JsonNode b = body(ex);
+            JsonNode ids = b.path("ids");
+            if (!ids.isArray() || ids.isEmpty()) {
+                json(ex, 400, "{\"ok\":false,\"error\":\"ids 必须是非空数组\"}");
+                return;
+            }
+            List<String> order = new ArrayList<>();
+            for (JsonNode n : ids) {
+                String v = n.asText("");
+                if (!v.isBlank()) order.add(v);
+            }
+            if (order.isEmpty()) {
+                json(ex, 400, "{\"ok\":false,\"error\":\"ids 全为空\"}");
+                return;
+            }
+            app.store().setOrders(order);
+            json(ex, 200, "{\"ok\":true,\"count\":" + order.size() + "}");
         });
 
         server.createContext("/api/delete", ex -> {

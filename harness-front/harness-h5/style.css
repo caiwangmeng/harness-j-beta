@@ -148,7 +148,9 @@ body {
 .new-btn:hover { background: var(--accent-soft-bg); }
 .sessions { flex: 1; overflow-y: auto; padding: 0 8px; }
 .sess {
-  position: relative; padding: 8px 48px 8px 10px; border-radius: 8px; cursor: pointer;
+  /* 左侧 20px 是拖拽手柄的常驻空档（.grip 在其中淡入淡出）：刻意不给 .sess 加
+     hover 时才变 padding 的写法 —— 那会让标题每次划过都左右跳一下。 */
+  position: relative; padding: 8px 48px 8px 20px; border-radius: 8px; cursor: pointer;
   margin-bottom: 2px; border: 1px solid transparent; color: var(--dim); font-size: 13px;
 }
 .sess:hover { background: var(--panel2); color: var(--text); }
@@ -208,6 +210,9 @@ body {
 .stats .m .lf, .stats .m .lm { color: var(--muted); }
 .stats .m .lm { display: none; }
 .stats .st-lb { color: var(--muted); flex: none; }
+/* 「缓存命中」比原来的「命中」宽两字。顶栏本来就挤（这次还刚搬走过计时条），
+ * 所以沿用 .m .lf/.lm 那套分级：宽屏写全，窄屏退回两字，语义不丢。 */
+.stats .st-lb .lm { display: none; }
 /* 命中率定宽右对齐："40%" 与占位 "—" 差着十几 px，不锚定就会每轮刷新把整条
  * 计量条往左右拽（顶栏抖动）。 */
 .stats .hit { font-weight: 600; flex: none; min-width: 2.6em; text-align: right; }
@@ -222,6 +227,8 @@ body {
 @media (max-width: 1240px) {
   .stats .m .lf { display: none; }          /* 缓存读 → 读 */
   .stats .m .lm { display: inline; }
+  .stats .st-lb .lf { display: none; }      /* 缓存命中 → 命中 */
+  .stats .st-lb .lm { display: inline; }
   .ctx .ctx-tok { display: none; }          /* 只留 上下文 34% + 进度条 */
   .rv-btn .rv-lb { display: none; }         /* ↺ 撤销改动 → ↺ */
   .wd { max-width: 32%; }
@@ -267,7 +274,11 @@ body {
 /* tabular-nums 是必要的：等宽数字才不会让 9:59 → 10:00 的宽度跳变把右侧命中率推着走 */
 .timing .tm-s { color: var(--muted); font-weight: 400; flex: 0 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; }
+/* 累计（idle）走小时尺度：>1h 黄、>3h 红。刻意不做脉动动画 —— 这是"今天烧了多少"的成本
+ * 提示，不是"现在就去点停止"的告警，闪起来会和本轮超时读数抢注意力。 */
 .timing.idle .tm-r { color: var(--dim); font-weight: 400; }
+.timing.idle.warn .tm-r { color: var(--warn); font-weight: 600; }
+.timing.idle.crit .tm-r { color: var(--err); font-weight: 600; }
 .timing.run.ok .tm-r { color: var(--accent2); }
 .timing.run.warn .tm-r { color: var(--warn); }
 .timing.run.crit .tm-r { color: var(--err); animation: pulse 1s infinite; }
@@ -351,6 +362,36 @@ pre.code .lang { position: absolute; top: 6px; right: 40px; font-size: 10px; col
   color: var(--muted); cursor: pointer; font-size: 12px;
 }
 .copy:hover { color: var(--accent); }
+
+/* ---------- 消息级复制（提问，js/copy.js） ----------
+ * 挂在 .msg 上而不是气泡里：气泡内容会被 md()/putLong 整块重写，塞进去迟早被冲掉。
+ * 常态淡出、hover 才实：正文区常驻一颗实心按钮会把阅读注意力从内容上抢走，
+ * 而需要它的人一定是刚读完这句、正想找出口的人（鼠标就在这块上）。
+ * 只作用于 .msg.user（它本就是 position:relative，见下面 .turn-ms 那条）——
+ * 刻意不给 .msg 统一加 relative：那会改掉工具卡/审批卡内部绝对定位子元素的包含块。 */
+.msg.user .copymsg, .msg.assistant.hasfinal .copymsg {
+  position: absolute; top: 1px; right: -24px; width: 22px; height: 20px;
+  border: 1px solid transparent; border-radius: 5px; background: transparent;
+  color: var(--muted); font: 12px var(--mono); line-height: 18px; text-align: center;
+  cursor: pointer; padding: 0; opacity: 0; transition: opacity .12s, color .12s;
+}
+.msg.user:hover .copymsg, .msg.assistant.hasfinal:hover .copymsg,
+.copymsg:focus-visible, .copymsg.busy, .copymsg.fail { opacity: 1; }
+/* 定位上下文只给这两类：.msg.user 本来就 relative（.turn-ms 在用），
+   assistant 侧刻意加在 .hasfinal 上而不是 .msg.assistant 全量 —— 否则「⤒ 上文续」那种
+   轮（首个子节点是 assistant）的轮次角标 .turn-ms 会跟着换包含块，那是没被要求的外观变化。 */
+.msg.assistant.hasfinal { position: relative; }
+/* 最终答案那条：常态也留一点存在感，用户才知道"这段可以整个拷走"
+   （提问是 hover 才现形，因为提问旁边还有角标，两颗都亮会打架） */
+.msg.assistant.hasfinal .copymsg { opacity: .35; }
+.copymsg:hover { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft-bg); }
+.copymsg.done { color: var(--accent2); opacity: 1; }
+.copymsg.fail { color: var(--err); }
+.copymsg.busy { cursor: wait; color: var(--faint); }
+/* 为什么 right 用负值且不需要窄屏降级：.msg 在 .wrap 的**内容盒**里，而 .wrap 有
+   padding: 0 24px —— 按钮占的正是这条常驻空档（-26px 落在其中，不会顶出 .wrap 的
+   边框盒，因此不产生横向溢出、也不多出一条滚动条）。
+   刻意不挪进气泡右上角：那里会压到提问末行，且与轮次角标 .turn-ms(right:24px) 打架。 */
 code.inline { font: 12.5px var(--mono); color: var(--md-code); background: var(--chip-bg); padding: 1.5px 6px; border-radius: 5px; }
 h1,h2,h3 { font-size: 15px; margin: 10px 0 4px; color: var(--heading); }
 
@@ -602,6 +643,36 @@ pre.code[data-ln] > code > span.pl:hover::before { color: var(--accent); }
 .sess:hover .del, .sess:hover .ren { opacity: 1; }
 .sess .del:hover { background: var(--err-bg); color: var(--err); }
 .sess .ren:hover { background: var(--accent-soft-bg); color: var(--accent); }
+
+/* ---------- 会话拖拽排序（js/sort.js） ----------
+ * 手柄只是"可拖"的暗示，热区仍是整行：30px 高的窄条里瞄准 12px 手柄太苛刻。
+ * 左侧留了 20px 常驻空档（见上面 .sess 的 padding），手柄在其中淡入淡出，
+ * 所以 hover 时标题不会左右跳动。 */
+.sess .grip {
+  position: absolute; left: 4px; top: 50%; transform: translateY(-50%);
+  width: 12px; font: 11px var(--mono); color: var(--faint); opacity: 0;
+  cursor: grab; user-select: none; -webkit-user-select: none;
+}
+.sess:hover .grip { opacity: .8; }
+.sess.dragging {
+  /* 浮层外观：抬起感靠阴影 + 略窄的圆角描边，不放大不透明度变化（内容仍需可读） */
+  box-shadow: 0 6px 20px #00000066; border-color: var(--accent-line) !important;
+  background: var(--panel2); color: var(--text); cursor: grabbing;
+  box-sizing: border-box; margin: 0;
+}
+.sess.dragging .grip { opacity: 1; cursor: grabbing; }
+/* 落点占位：一条 accent 细线 + 微亮背景，比"整块灰下去"更准确地表达"会插到这里" */
+.sess-drop {
+  border: 1px dashed var(--accent-line); border-radius: 8px; margin-bottom: 2px;
+  background: var(--accent-soft-bg);
+}
+/* 拖拽期间关掉过渡：跟手延迟比动画好看来得重要 */
+.sessions.drag-mode .sess { transition: none; }
+body.drag-sess { user-select: none; -webkit-user-select: none; cursor: grabbing; }
+body.drag-sess .sess { cursor: grabbing; }
+/* 收起态的 52px 窄栏里整行只有 26px 且标题隐藏，拖拽没有意义 → 只留顺序生效，不显手柄 */
+#app.side-off .sess .grip { display: none; }
+#app.side-off .sess .ttl { padding-left: 0; }
 
 /* 回到最新回复：用户上翻脱离贴底时才出现 */
 .jump {

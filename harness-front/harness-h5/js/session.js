@@ -4,6 +4,7 @@ import { approvals, notify, questions, shortSid } from './card.js';
 import { esc } from './md.js';
 import { delSession, selectSession } from './revert.js';
 import { el } from './scroll.js';
+import { initSort, isDragging } from './sort.js';
 import { $, api, state } from './state.js';
 import { renderTiming } from './timing.js';
 import { renameSession } from './workdir.js';
@@ -93,7 +94,13 @@ function startWaitPoll() {
   waitTimer = setInterval(pollWaiting, WAIT_POLL_MS);
 }
 
+/* 拖拽期间的刷新意图：SSE 的 RunDone、8s 的 pollWaiting 都可能正好撞上"用户正在拖"，
+ * 那一刻重建列表会把被拖节点连同浮层定位一起换掉（表现为拖到一半卡片乱飞）。
+ * 这里只记一个待刷位，等松手提交完再补一次 —— 数据不会丢，只是晚半秒落地。 */
+let pendingRefresh = false;
+
 async function loadSessions() {
+  if (isDragging()) { pendingRefresh = true; return; }
   const list = await api('/api/sessions');
   const box = $('#sessions');
   box.innerHTML = '';
@@ -107,7 +114,8 @@ async function loadSessions() {
     // 当前会话上看的，放会话项里比放全局顶栏更贴语义（切会话即切读数，不会串台）。
     // id=timing 只给当前会话：js/timing.js 的 render() 走全局 $('#timing')，
     // 所以这里重建列表把节点换掉也不要紧 —— 下面 renderTiming() 会立刻重贴。
-    d.innerHTML = `<div class="ttl"><span class="nm">${esc(shown)}</span></div>`
+    d.innerHTML = `<span class="grip" title="拖动可调整会话顺序（顺序存在服务端，重启仍有效）">⠿</span>`
+      + `<div class="ttl"><span class="nm">${esc(shown)}</span></div>`
       + (active ? `<div class="stat timing idle" id="timing"></div>` : '')
       + `<button class="ren" title="重命名会话（可反复修改）">✎</button>`
       + `<button class="del" title="删除会话（不可恢复）">✕</button>`;
@@ -126,5 +134,15 @@ async function loadSessions() {
   if (!state.session && list && list.length) selectSession(list[0].id);
 }
 
+/**
+ * 拖拽落定后的补刷：把拖拽期间被推迟（pendingRefresh）的那次刷新补上。
+ * 顺序本身已由 /api/sort 落到服务端，这次刷新只为带回可能在等待期间变化的标题/角标。
+ */
+function flushSessions() {
+  if (!pendingRefresh) return;
+  pendingRefresh = false;
+  loadSessions();
+}
 
-export { WAIT_POLL_MS, baseTitle, loadSessions, paintTitle, paintWaiting, pollWaiting, startWaitPoll, waitLabel, waitOf, waitTimer, waiting };
+
+export { WAIT_POLL_MS, baseTitle, flushSessions, loadSessions, paintTitle, paintWaiting, pollWaiting, startWaitPoll, waitLabel, waitOf, waitTimer, waiting };

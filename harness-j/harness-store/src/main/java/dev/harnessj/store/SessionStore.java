@@ -4,8 +4,11 @@ import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
 import dev.harnessj.schema.Seq;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 会话持久化与投影读写接口 —— 持久化优先的地基。[JC F-23][详细设计 §8.1]
@@ -150,6 +153,38 @@ public interface SessionStore {
     void addTurns(String sessionId, long n);
 
     void setTitle(String sessionId, String title);
+
+    /**
+     * 写入用户自定义的会话顺序（侧栏拖拽）。
+     *
+     * <p>排序键独立于 {@code updated}，因此"会话有新输出"不会再把它顶到列表第一行——
+     * 这正是拖拽排序要解决的问题。
+     *
+     * <p>语义（两个实现由下面的 default 方法共享，杜绝口径漂移）：
+     * {@code ids} 里列出的会话按给定顺序排在前面，<b>未列出的</b>会话按当前相对序接在后面，
+     * 最后整体重编号为连续的 1..N。刻意不"只改列出的那几条"——那会让新旧序号混用产生并列值，
+     * 排序结果变得取决于实现的次要排序键，表现为"拖完顺序像掷骰子"。
+     *
+     * @param ids 会话 id 的顺序；null/空视为无效调用，直接忽略
+     */
+    default void setOrders(List<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        List<Session> current = listSessions();
+        Set<String> known = new java.util.HashSet<>();
+        for (Session s : current) known.add(s.id());
+        // LinkedHashSet：先按用户给的新序放入（顺带去掉重复 id），再把没提到的按原序补齐
+        Set<String> merged = new java.util.LinkedHashSet<>();
+        for (String id : ids) if (id != null && known.contains(id)) merged.add(id);
+        for (Session s : current) merged.add(s.id());
+        if (merged.isEmpty()) return;
+        saveOrders(new ArrayList<>(merged));
+    }
+
+    /**
+     * {@link #setOrders} 的落库原语：把入参顺序写成连续的 1..N，不做任何合并。
+     * 只在 {@code SessionStore} 内部经由 {@link #setOrders} 调用。
+     */
+    void saveOrders(List<String> orderedIds);
 
     /**
      * 动态 Tokenizer 的两个累计值（S_t, S_c）落 session meta——重启后不回落冷启动 0.5。

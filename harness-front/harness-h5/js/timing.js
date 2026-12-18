@@ -17,7 +17,11 @@ import { $, api, state, streamEl } from './state.js';
 
 /* ---------------- 阈值（可配，存 localStorage） ---------------- */
 const TH_KEY = 'harness.timingThresholds';
-const TH = { warnMs: 90000, critMs: 180000, warnTools: 8 };
+/* 两套尺度，别混：
+ *   warnMs/critMs  —— 本轮（一次提问）的秒级阈值，回答"这轮是不是卡住了"；
+ *   sumWarnMs/sumCritMs —— 本会话累计等待的小时级阈值，回答"这个会话是不是已经烧掉一下午"。
+ * 累计值跨 run 增长、单位天然是小时，套用 90s 那套阈值会让它开口就红、等于没有分级。 */
+const TH = { warnMs: 90000, critMs: 180000, warnTools: 8, sumWarnMs: 3600000, sumCritMs: 10800000 };
 try { Object.assign(TH, JSON.parse(localStorage.getItem(TH_KEY) || '{}') || {}); } catch (e) {}
 function saveTh() { try { localStorage.setItem(TH_KEY, JSON.stringify(TH)); } catch (e) {} }
 
@@ -156,6 +160,12 @@ function level() {
   if (T.run && T.run.tools >= TH.warnTools) return 'warn';
   return 'ok';
 }
+/** 累计耗时的色阶：>1h 黄、>3h 红（用户口径，刻意不可调 —— 这俩数是"人力成本"而非"卡死"信号）。 */
+function sumLevel(ms) {
+  if (ms >= TH.sumCritMs) return 'crit';
+  if (ms >= TH.sumWarnMs) return 'warn';
+  return 'ok';
+}
 /* 本轮"等你"多久只取服务端现场值（/api/timing 的 currentRun.waitMs）：
    前端虽然知道挂着几张审批卡，但那张卡的倒计时是本地估的，混进来会让三个数对不上总时长。 */
 
@@ -164,7 +174,6 @@ function render() {
   const box = $('#timing');
   if (!box) return;
   if (T.run) {
-    box.classList.remove('off');
     const ms = runMs();
     const lv = level();
     const tools = Array.from(T.tools.values());
@@ -172,9 +181,15 @@ function render() {
     const wt = T.run.waitMs || 0;
     const w = longestLive();
     box.className = 'timing run ' + lv;
+    // 工具调用数按需求不在页面上显示（要数的时候悬停看 title）——
+    // 侧栏只有 250px，多一段 "12/15 工具" 会把"正在跑的那条命令跑了多久"挤到看不见，
+    // 而后者才是"要不要点停止"的直接依据。
+    // 两个次要段都没有时整段 .tm-s 不输出：容器是 flex + gap，留个空 span 会在数字右边
+    // 挂出一截空白，累计态与运行态的左对齐就错位了。
+    const sub = [w ? `${esc(w.name)} ${fmtMs(live(w))}` : '', wt ? `等你 ${fmtMs(wt)}` : '']
+      .filter(Boolean).join(' · ');
     box.innerHTML = `<span class="tm-r">⏱ ${fmtMs(ms)}</span>`
-      + `<span class="tm-s">${done}/${tools.length} 工具${w ? ` · ${esc(w.name)} ${fmtMs(live(w))}` : ''}`
-      + (wt ? ` · 等你 ${fmtMs(wt)}` : '') + '</span>';
+      + (sub ? `<span class="tm-s">${sub}</span>` : '');
     box.title = `本轮已等 ${fmtMs(ms)}`
       + (wt ? `，其中等你 ${fmtMs(wt)}` : '')
       + (w ? `\n正在跑：${w.name} 已 ${fmtMs(live(w))}` : '\n当前没有在跑的工具')
@@ -186,20 +201,21 @@ function render() {
   }
   const s = T.sum;
   if (s && s.totalMs) {
-    box.classList.remove('off');
-    box.className = 'timing idle';
+    const sl = sumLevel(s.totalMs);
+    box.className = 'timing idle ' + sl;
     box.innerHTML = `<span class="tm-r">${fmtMs(s.totalMs)}</span><span class="tm-s">本会话累计</span>`;
     box.title = `本会话累计等待模型 ${fmtMs(s.totalMs)}`
       + `\n模型 ${fmtMs(s.modelMs)} · 工具 ${fmtMs(s.toolMs)} · 等你 ${fmtMs(s.waitMs)}`
-      + `\n${s.runs || 0} 轮 · ${s.toolCalls || 0} 次工具调用`
+      + `\n${s.runs || 0} 轮`
       + (s.slowestMs ? `\n最慢一次：${s.slowestTool} ${fmtMs(s.slowestMs)}` : '')
-      + '\n双击可调阈值';
+      + (sl === 'crit' ? '\n⚠ 累计已超 3 小时，值得回头查是哪几轮烧掉的' : '')
+      + '\n双击可调本轮阈值';
     return;
   }
-  // 空态必须整段不占位：这一行原本是「N 轮 · 输入/输出」的统计，撤掉后若留个空 div，
-  // 会话项会凭空多一行空隙（列表高度不齐，看着像坏了）。用 .off 而不是 hidden 属性 ——
-  // UA 的 [hidden]{display:none} 优先级低于作者样式 .timing{display:flex}，单设 hidden 不生效。
-  // 顺序不能反：className = 是整体覆盖，先 add('off') 再赋值会把它抹掉（实测踩过）。
+  /* 空态必须整段不占位：这一行原本是「N 轮 · 输入/输出」的统计，撤掉后若留个空 div，
+   * 会话项会凭空多一行空隙（列表高度不齐，看着像坏了）。用 .off 而不是 hidden 属性 ——
+   * UA 的 [hidden]{display:none} 优先级低于作者样式 .timing{display:flex}，单设 hidden 不生效。
+   * 三态一律走 className 整体赋值（含 .off），不要混用 classList：那样看着像生效、其实下一行就被覆盖。 */
   box.className = 'timing idle off';
   box.innerHTML = '';
 }

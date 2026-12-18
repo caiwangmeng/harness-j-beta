@@ -170,5 +170,39 @@ ok(box0._cls.has('off') && !box0._html, '空态加 .off（.timing.off{display:no
 tm.onRunStarted(); tm.render();
 ok(!box0._cls.has('off') && /tm-r/.test(box0._html), '有读数时撤掉 .off 并渲染内容');
 
+/* ============ 7. 累计耗时的色阶与"不显示工具数"（本次需求） ============ */
+console.log('\n[7] 侧栏累计时长：>1h 黄、>3h 红，且不显示工具调用数');
+const box7 = timingBox;
+const HOUR = 3600000;
+// T 是导出的状态对象，直接改字段即可（ESM 命名空间本身封闭，挂不了辅助函数）
+const setSum = (o) => { tm.T.run = null; tm.T.sum = o; };
+// 45 分钟：未过 1h，不得上色
+setSum({ totalMs: 45 * 60000, modelMs: 0, toolMs: 0, waitMs: 0, runs: 3, toolCalls: 12 });
+tm.render();
+ok(!/warn|crit/.test(box7.className), '45 分钟不上色：' + box7.className);
+ok(!/工具|toolCalls|12 次/.test(box7.innerHTML.replace(/本会话累计/g, '')), '累计行不含工具调用数');
+// 2 小时：黄
+setSum({ totalMs: 2 * HOUR, modelMs: 0, toolMs: 0, waitMs: 0, runs: 3, toolCalls: 12 });
+tm.render();
+ok(/idle warn/.test(box7.className), '2 小时转黄：' + box7.className);
+// 4 小时：红
+setSum({ totalMs: 4 * HOUR, modelMs: 0, toolMs: 0, waitMs: 0, runs: 3, toolCalls: 12 });
+tm.render();
+ok(/idle crit/.test(box7.className), '4 小时转红：' + box7.className);
+ok(/累计已超 3 小时/.test(box7.title), '红档给出可行动的提示');
+// 运行中那一行：不出现"N/M 工具"计数，但保留正在跑的命令名（那才是停止依据）
+tm.T.sum = null;
+tm.onRunStarted();
+tm.onToolStart('c9', 'bash'); mkCard('c9'); tm.onToolTick('c9', 8000);
+tm.render();
+ok(!/\d+\/\d+ 工具/.test(box7.innerHTML), '运行中不显示工具调用数：' + box7.innerHTML.replace(/<[^>]+>/g, ' '));
+ok(/bash 8\.0s/.test(box7.innerHTML), '仍显示正在跑的那条命令及其时长');
+ok(/8 个工具调用/.test(box7.title) || /\d+ 个工具/.test(box7.title), '次数退到悬停 title 里');
+// 次要段都为空时整段 .tm-s 不许输出：容器是 flex+gap，空 span 会在数字右边挂出一截空白
+tm.T.run.waitMs = 0; tm.T.tools.clear();       // 无在飞命令、无等待 → 只剩纯时长
+tm.render();
+ok(!/class="tm-s"/.test(box7.innerHTML), '无次要信息时不输出空 .tm-s（否则右缘多一段空白）：' + box7.innerHTML);
+ok(/tm-r/.test(box7.innerHTML), '主读数仍在');
+
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

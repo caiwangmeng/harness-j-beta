@@ -39,12 +39,15 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 st.execute("PRAGMA journal_mode=WAL");
                 st.execute("PRAGMA busy_timeout=" + StoreDefaults.DEF_SQLITE_BUSY_TIMEOUT_MS);
                 st.execute("PRAGMA foreign_keys=ON");
+                // ord = 用户在侧栏拖拽出来的位置（越小越靠上）。它独立于 updated，
+                // 会话"有新输出"因此不会再把自己顶回列表第一行。
                 st.execute("""
                         CREATE TABLE IF NOT EXISTS session(
                           id TEXT PRIMARY KEY, workdir TEXT, model TEXT, title TEXT,
                           turns INTEGER DEFAULT 0,
                           cost REAL DEFAULT 0, tin INTEGER DEFAULT 0, tout INTEGER DEFAULT 0,
                           cache_r INTEGER DEFAULT 0, cache_w INTEGER DEFAULT 0,
+                          ord INTEGER,
                           created INTEGER, updated INTEGER)""");
                 st.execute("""
                         CREATE TABLE IF NOT EXISTS message(
@@ -75,25 +78,58 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     }
 
     /**
-     * 老库补列：session.turns（轮次）+ cache_r/cache_w（缓存分档），并一次性回填历史值。
+     * 老库补列：session.turns（轮次）+ cache_r/cache_w（缓存分档）+ ord（侧栏自定义顺序），
+     * 并按新列各跑一次对应的回填。
+     *
+     * <p>回填必须按列分开触发：backfill 是对 message 表做 json_extract 全表聚合的贵操作，
+     * 若只因为加了 ord 就重跑一遍，等于每次升级结构都在启动路径上扫全库（纯浪费）。
      */
     private static void migrate(Statement st) throws java.sql.SQLException {
         List<String> cols = new ArrayList<>();
         try (ResultSet rs = st.executeQuery("PRAGMA table_info(session)")) {
             while (rs.next()) cols.add(rs.getString("name"));
         }
-        boolean added = false;
+        boolean usageCols = false;
+        boolean ordCol = false;
         for (String[] col : new String[][]{{"turns", "INTEGER DEFAULT 0"},
                 {"cache_r", "INTEGER DEFAULT 0"}, {"cache_w", "INTEGER DEFAULT 0"},
                 // 动态 Tokenizer 累计态（S_t, S_c）：0 = 从未采样，读回时转 null 走冷启动。
                 {"ratio_st", "REAL DEFAULT 0"}, {"ratio_sc", "REAL DEFAULT 0"}}) {
             if (!cols.contains(col[0])) {
                 st.execute("ALTER TABLE session ADD COLUMN " + col[0] + " " + col[1]);
-                added = true;
+                usageCols = true;
             }
         }
-        if (!added) return;
-        backfill(st);
+        // 侧栏自定义顺序：NULL = 从未拖过；非空 = 用户指定的位置（下标越小越靠上）。
+        // 刻意不给 DEFAULT 0 —— 新会话靠"比当前最小值再小 1"落到列表顶部，
+        // 缺省值必须能与这些真实序号区分开（见 create 里的 MIN(ord) 写法）。
+        if (!cols.contains("ord")) {
+            st.execute("ALTER TABLE session ADD COLUMN ord INTEGER");
+            ordCol = true;
+        }
+        if (usageCols) backfill(st);
+        if (ordCol) seedOrders(st);
+    }
+
+    /**
+     * 给老库补 {@code ord}：按"最近更新在前"落一次快照，让升级后的侧栏顺序与用户此前看到的
+     * 完全一致，再从此固定下来（否则加列后全是 NULL，列表会突然变成创建序，像丢了会话）。
+     *
+     * <p>只在 ord 列首次出现时跑一次（migrate 里按列触发）。失败只 warn —— 排序键缺省
+     * 不影响任何数据读写，顶多是顺序回到创建序。
+     */
+    private static void seedOrders(Statement st) {
+        try {
+            // row_number() 窗口函数：SQLite 3.25+ 支持（本工程 3.45）。按 updated 倒序编号，
+            // 与旧版 listSessions 的 ORDER BY updated DESC 同口径。
+            st.execute("CREATE TEMP TABLE IF NOT EXISTS ord_seed AS "
+                    + "SELECT id, row_number() OVER (ORDER BY updated DESC, created DESC, id) rn FROM session");
+            st.execute("UPDATE session SET ord = "
+                    + "(SELECT rn FROM ord_seed WHERE ord_seed.id = session.id) WHERE ord IS NULL");
+            st.execute("DROP TABLE IF EXISTS ord_seed");
+        } catch (Exception legacy) {
+            log.warn("session.ord 初始化失败（会话列表退回创建时间序）：{}", String.valueOf(legacy.getMessage()));
+        }
     }
 
     /**
@@ -167,8 +203,12 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     public synchronized Session create(String id, String workDir, String model) {
         long now = System.currentTimeMillis();
         // OR IGNORE：重复 create 不得清零已累计的 turns/cost/tin/tout。
+        // ord = MIN(ord)-1：新会话落在列表顶部（用户刚建的会话必须立刻看见），
+        // 但它是"建时就定"的位置，之后不再随输出跳动 —— 这与旧的 ORDER BY updated DESC
+        // 有本质区别。库里还没有任何 ord（全新库/seed 失败）时 COALESCE 出 1，首条得 0。
         try (PreparedStatement ps = db.prepareStatement(
-                "INSERT OR IGNORE INTO session(id,workdir,model,title,created,updated) VALUES(?,?,?,?,?,?)")) {
+                "INSERT OR IGNORE INTO session(id,workdir,model,title,ord,created,updated) "
+                        + "SELECT ?,?,?,?,COALESCE((SELECT MIN(ord) FROM session),1)-1,?,?")) {
             ps.setString(1, id);
             ps.setString(2, workDir);
             ps.setString(3, model);
@@ -196,8 +236,14 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     @Override
     public List<Session> listSessions() {
         List<Session> out = new ArrayList<>();
+        // 排序键 = 用户自定义的 ord（小者在上），不再用 updated —— 后者会让"一有输出就置顶"
+        // 把侧栏顺序冲掉，正是拖拽排序要解决的问题。
+        // ord IS NULL（seedOrders 失败的老库）折算成 Integer.MAX_VALUE 排最后，与内存版的
+        // getOrDefault(MAX_VALUE) 严格同口径 —— 两个实现对齐才有"换后端顺序不变"。
+        // 同序时退回 created DESC：最近建的在上，不会一夜之间变成创建正序让人以为丢了会话。
         try (Statement st = db.createStatement(); ResultSet rs = st.executeQuery(
-                "SELECT * FROM session ORDER BY updated DESC")) {
+                "SELECT * FROM session ORDER BY CASE WHEN ord IS NULL THEN 2147483647 ELSE ord END ASC,"
+                        + " created DESC, id ASC")) {
             while (rs.next()) out.add(rowToSession(rs));
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -222,6 +268,41 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
             ps.executeUpdate();
         } catch (Exception e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public synchronized void saveOrders(List<String> orderedIds) {
+        if (orderedIds == null || orderedIds.isEmpty()) return;
+        // 一个事务写完：中途失败（库锁/进程被杀）不能留下"上半截新序、下半截旧序"的
+        // 混合状态——那会让侧栏顺序看起来像随机打乱，比完全不生效更难排查。
+        boolean auto = true;
+        try {
+            auto = db.getAutoCommit();
+            db.setAutoCommit(false);
+            try (PreparedStatement ps = db.prepareStatement("UPDATE session SET ord=? WHERE id=?")) {
+                int i = 1;
+                for (String sid : orderedIds) {
+                    if (sid == null || sid.isBlank()) continue;
+                    ps.setInt(1, i++);
+                    ps.setString(2, sid);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+            db.commit();
+        } catch (Exception e) {
+            try {
+                db.rollback();
+            } catch (Exception ignore) {
+            }
+            // 排序是纯体验问题，不该抛给 HTTP 线程变成 500：记一条就返回，顺序留旧值。
+            log.warn("saveOrders 失败（会话顺序未保存）：{}", String.valueOf(e.getMessage()));
+        } finally {
+            try {
+                db.setAutoCommit(auto);
+            } catch (Exception ignore) {
+            }
         }
     }
 

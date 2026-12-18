@@ -46,7 +46,9 @@ final class ImView {
         } catch (Exception bad) {
             return List.of();
         }
-        // listSessions 已按更新时间倒序；这里再排一次防不同后端实现口径不一（IM 列表要"最近在前"）。
+        // IM 列表刻意保持"最近在前"：命令行里查的是"我刚在忙哪个"。
+        // 注意别再依赖 listSessions 的返回序 —— 那个已经改成用户在侧栏拖出来的自定义顺序
+        // （ord 优先），两者语义不同，所以这里自己排一次。
         out.sort(Comparator.comparing((Session s) -> s.updatedAt() == null ? Instant.EPOCH : s.updatedAt())
                 .reversed());
         if (limit > 0 && out.size() > limit) out = new ArrayList<>(out.subList(0, limit));

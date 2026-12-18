@@ -25,6 +25,11 @@ public final class InMemorySessionStore implements SessionStore {
     private final List<String[]> grants = new CopyOnWriteArrayList<>();
     private final Map<String, String> todos = new ConcurrentHashMap<>();
     private final Map<String, double[]> ratioStates = new ConcurrentHashMap<>();
+    /**
+     * 侧栏自定义顺序（id → 序号，小者在上）。与 SQLite 版的 {@code session.ord} 同语义：
+     * 两个实现的 listSessions 必须给出同一顺序，否则换后端就会看到列表乱跳。
+     */
+    private final Map<String, Integer> orders = new ConcurrentHashMap<>();
 
     private static String taskIdOf(Task t) {
         return switch (t) {
@@ -43,6 +48,10 @@ public final class InMemorySessionStore implements SessionStore {
         sessions.put(id, s);
         history.put(id, new ArrayList<>());
         tasks.put(id, new ArrayList<>());
+        // 新会话置顶：取当前最小序 -1，与 SQLite 版 create 里的 MIN(ord)-1 同口径
+        // （两侧必须一致，否则换后端就能看到列表位置突变）。
+        int head = orders.values().stream().mapToInt(Integer::intValue).min().orElse(1) - 1;
+        orders.put(id, head);
         return s;
     }
 
@@ -53,7 +62,24 @@ public final class InMemorySessionStore implements SessionStore {
 
     @Override
     public List<Session> listSessions() {
-        return List.copyOf(sessions.values());
+        // 与 SQLite 版同口径：自定义序（小者在上）优先，未落序的排最后并按创建时间倒序。
+        List<Session> out = new ArrayList<>(sessions.values());
+        out.sort(Comparator
+                .comparingInt((Session s) -> orders.getOrDefault(s.id(), Integer.MAX_VALUE))
+                .thenComparing(s -> s.createdAt() == null ? java.time.Instant.MAX : s.createdAt(),
+                        Comparator.reverseOrder())
+                .thenComparing(Session::id, Comparator.nullsLast(Comparator.naturalOrder())));
+        return out;
+    }
+
+    @Override
+    public void saveOrders(List<String> orderedIds) {
+        if (orderedIds == null || orderedIds.isEmpty()) return;
+        int i = 1;
+        for (String sid : orderedIds) {
+            if (sid == null || sid.isBlank()) continue;
+            orders.put(sid, i++);
+        }
     }
 
     @Override
@@ -71,6 +97,8 @@ public final class InMemorySessionStore implements SessionStore {
         todos.remove(sessionId);
         ratioStates.remove(sessionId);
         locks.remove(sessionId);
+        // 顺序位也要一起清：留着的话该 id 若被复用（同名重建），会继承上一个会话的位置
+        orders.remove(sessionId);
         return removed;
     }
 

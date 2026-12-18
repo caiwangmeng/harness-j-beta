@@ -12,6 +12,7 @@
  *   md.js       markdown + 语法高亮（md / inline / hl / codeBlock / esc / fmtNum / fmtMs）
  *   scroll.js   dom helper el() + 贴底与「布局沉降期」（stick / goBottom / settleBottom）
  *   turn.js     一轮的宿主与气泡（beginTurn / msgNode / addUser / addNote / finalize*）
+ *   copy.js     一键复制提问/回答的**完整原文**（addCopy / srcOf / writeClip 剪贴板兜底）
  *   tool.js     工具卡（toolCard / toolBodyHtml / diffOf / codePanel / spinner）
  *   card.js     审批卡与提问卡（approvalCard / questionCard / loadPending / drafts / notify）
  *   sse.js      EventSource 事件分派 + connect / setRunning
@@ -33,6 +34,7 @@
  */
 
 import { loadPending } from './card.js';
+import { writeClip } from './copy.js';
 import { renderCtx } from './ctx.js';
 import { growInput, send } from './input.js';
 import { asrStatus, mic, micToggle, paintMic } from './mic.js';
@@ -40,8 +42,9 @@ import { revertChanges, selectSession } from './revert.js';
 import { collapseProcess } from './fold.js';
 import { initRail, queueRail } from './rail.js';
 import { stick } from './scroll.js';
-import { baseTitle, loadSessions, paintTitle, pollWaiting, startWaitPoll } from './session.js';
+import { baseTitle, flushSessions, loadSessions, paintTitle, pollWaiting, startWaitPoll } from './session.js';
 import { connect, setRunning } from './sse.js';
+import { initSort } from './sort.js';
 import { $, api, state, streamEl } from './state.js';
 import { THINK_KEY, renderStats, renderThink, setThinking } from './stats.js';
 import { addNote, finalizeBubble, finalizeThinking } from './turn.js';
@@ -82,12 +85,15 @@ $('#newSession').onclick = async () => {
   const r = await api('/api/sessions', {});
   selectSession(r.id);
 };
-document.addEventListener('click', (e) => {
+document.addEventListener('click', async (e) => {
+  // 代码块/工具输出上的 .copy（md.js、tool.js 建的）：节点里就是全文，直接 innerText。
+  // 消息级复制走 js/copy.js 自己绑的 onclick（.copymsg），不经过这个委托。
   if (e.target.classList.contains('copy')) {
     const pre = e.target.closest('pre');
-    const src = pre.querySelector('code') || pre;
-    navigator.clipboard.writeText(src.innerText);
-    e.target.textContent = '✓';
+    const src = pre ? (pre.querySelector('code') || pre) : null;
+    if (!src) return;
+    const ok = await writeClip(src.innerText);
+    e.target.textContent = ok ? '✓' : '✕';
     setTimeout(() => (e.target.textContent = '⧉'), 1200);
   }
   if (e.target.closest('.empty code')) {
@@ -105,6 +111,9 @@ document.addEventListener('click', (e) => {
   renderStats();          // 计量条同样先落一套零值：首帧就定宽，真值回来时不会把顶栏挤得跳位
   initSidebar();          // 侧栏收起态要在首帧就定下来，否则窄屏先闪一下完整侧栏
   initRail();             // 右缘速览栏：绑事件 + 首帧建条目（loadSessions 之后会自动补）
+  // 会话列表拖拽排序（真源在服务端 session.ord）；第三个参数让"老后端没有 /api/sort"
+  // 这类失败能在页面上说清楚，而不是悄悄回滚让人以为拖不动。
+  initSort(loadSessions, flushSessions, (t, isErr) => addNote(t, isErr));
   asrStatus().then(paintMic);
   connect();
   initTiming();          // 计时：先拉一次 /api/timing，刷新后也能接上"这句话已经等了多久"

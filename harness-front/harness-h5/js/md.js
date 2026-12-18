@@ -41,7 +41,7 @@ const KW = {
   json: 'true false null',
   rs: 'fn let mut const static struct enum impl trait pub use mod crate self super where for while loop if else match return break continue async await dyn ref move type as in',
 };
-const ALIAS = { ts: 'js', tsx: 'js', jsx: 'js', mjs: 'js', cjs: 'js', javascript: 'js', typescript: 'js', kt: 'java', kotlin: 'java', c: 'go', cpp: 'go', cs: 'java', python: 'py', bash: 'sh', zsh: 'sh', shell: 'sh', plaintext: '', text: '', md: '', yaml: '', yml: '' };
+const ALIAS = { ts: 'js', tsx: 'js', jsx: 'js', mjs: 'js', cjs: 'js', javascript: 'js', typescript: 'js', kt: 'java', kotlin: 'java', c: 'go', cpp: 'go', cs: 'java', python: 'py', bash: 'sh', zsh: 'sh', shell: 'sh', plaintext: '', text: '', md: '', markdown: '', yaml: '', yml: '' };
 const COMMENT = { js: '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/', java: '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/', go: '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/', rs: '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/', py: '#[^\\n]*', sh: '#[^\\n]*', sql: '--[^\\n]*', json: '' };
 
 function hl(code, lang) {
@@ -50,7 +50,9 @@ function hl(code, lang) {
   const base = ALIAS[key] !== undefined ? ALIAS[key] : key;
   if (!base) return s;
   const kws = new Set((KW[base] || '').split(' ').filter(Boolean));
-  const cmt = COMMENT[base] || '';
+  // 无注释规则的语言（markdown/json/toml…）必须给一个永不匹配占位：
+  // 若留空串，正则首组变成空捕获组 ()，会在每个位置零宽命中，把 undefined 逐字符注入正文。
+  const cmt = COMMENT[base] || '(?!)';
   const re = new RegExp(
     '(' + cmt + ')|("(?:[^"\\\\\\n]|\\\\.)*"|\'(?:[^\'\\\\\\n]|\\\\.)*\'|`(?:[^`\\\\]|\\\\.)*`)'
     + '|\\b([A-Za-z_$][\\w$]*)\\b|(\\b\\d+(?:\\.\\d+)?\\b)', 'g');
@@ -58,6 +60,7 @@ function hl(code, lang) {
     if (c) return `<span class="t-com">${c}</span>`;
     if (str) return `<span class="t-str">${str}</span>`;
     if (num) return `<span class="t-num">${num}</span>`;
+    if (id === undefined) return m; // 兜底：该组未参与匹配时原样返回，勿渲染出 'undefined'
     if (kws.has(id)) return `<span class="t-kw">${id}</span>`;
     if (/^[A-Z][\w]*$/.test(id)) return `<span class="t-type">${id}</span>`;
     return id;

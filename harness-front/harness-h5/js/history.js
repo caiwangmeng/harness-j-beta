@@ -1,5 +1,6 @@
 /* harness-j H5 · 由 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价 */
 
+import { addCopy, markFinalCopy, markMsg, srcOf } from './copy.js';
 import { foldStat, setFold } from './fold.js';
 import { esc, fmtMs, md } from './md.js';
 import { MAX_PAGES, PAGE_TURNS, SUM, TAIL_GUARD_MS, ensureChrome, paintPager, putLong } from './pager.js';
@@ -27,6 +28,9 @@ function renderMessage(m, host) {
       const b = el('bubble');
       mm.appendChild(b);
       putLong(b, p, 'text', seq, i, { lines: SUM.user, raw: true });
+      // 页面可能只显示了前 SUM.user 行（或服务端已截字段），srcOf 判断该挂"本地全文"
+      // 还是"按 seq 回源的描述符"——点复制永远拿到完整那句，不会拷到半截。
+      addCopy(mm, srcOf(p, 'text', seq, i, SUM.user), '这条提问');
     });
     return;
   }
@@ -52,6 +56,9 @@ function renderMessage(m, host) {
       const b = el('bubble md');
       mm.appendChild(b);
       putLong(b, p, 'text', seq, i, { lines: SUM.text });
+      // 只留定位信息，按钮统一由下面的 markFinalCopy 按"该轮最后一条"决定挂谁：
+      // 一轮里模型可能连说几段，中间的属过程叙述，不给复制入口（需求口径）。
+      markMsg(mm, seq, i);
       last = mm;
     }
   });
@@ -80,6 +87,7 @@ function buildTurns(items) {
   for (const m of (items || [])) {
     const start = m.role === 'USER' && !m.toolCallId;   // 与后端 Seq.turnStart() 同判据
     if (start || !host) {
+      if (host) markFinalCopy(host);   // 上一轮的节点齐了 → 按"最后一条真回答"挂复制入口
       host = turnNode();
       // data-seq = 本轮（或续块）首条消息的游标：速览栏靠它与 /api/rail 的索引行对齐，
       // 从而知道"这一轮已经渲染了"，不必把摘要再从 DOM 算一遍（见 rail.js §双轨合并）。
@@ -91,6 +99,7 @@ function buildTurns(items) {
     }
     renderMessage(m, host);
   }
+  if (host) markFinalCopy(host);   // 收尾：最后一页的末尾那轮也得挂上
   return { frag, turns, cont };
 }
 
