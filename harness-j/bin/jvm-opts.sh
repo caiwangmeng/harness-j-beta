@@ -40,7 +40,12 @@ HARNESS_OPTS_NET=(
   "-Duser.timezone=Asia/Shanghai"
   -Dstdout.encoding=UTF-8
   -Dstderr.encoding=UTF-8
-  '-Dhttp.nonProxyHosts=localhost|127.*|[::1]|*.aliyuncs.com'
+  # *.feishu.cn：飞书开放平台（IM 通道长连接）。实测三个域名 open.feishu.cn / msg-frontier.feishu.cn /
+  #   internal-api-lark-account.feishu.cn 直连全通，而 macOS 的 JDK 默认会把它们也塞给系统代理
+  #   （实测 ProxySelector 对 open.feishu.cn 返回 127.0.0.1:7897）。常驻 serve 挂着长连接，
+  #   一旦代理软件退出/重启，连接就永久断掉，且表现为"飞书没反应"而非报错——与上面
+  #   *.aliyuncs.com 是同一条理由，故一并收进白名单。
+  '-Dhttp.nonProxyHosts=localhost|127.*|[::1]|*.aliyuncs.com|*.feishu.cn'
   -Djdk.httpclient.keepalive.timeout=30
 )
 

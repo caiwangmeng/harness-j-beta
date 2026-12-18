@@ -19,4 +19,21 @@
         <module>harness-log-log4j2</module>
         <module>harness-probe-agent</module>
     </modules>
+
+    <profiles>
+        <!-- 飞书通道实现：默认<b>不参与构建</b>。
+             理由就是「飞书不是必须的」这条约束——若放进上面的 <modules>，任何人 mvn package
+             都会被 21MB 的 oapi-sdk 绑住：没下载过就得多等一轮，repo1 不可达则全工程构建失败。
+             要出飞书外挂 jar 时显式打开：mvn -Pfeishu package（或 ./config/harness.sh feishu build）。
+             注意契约层 harness-im 仍在默认构建内（核心模块编译期要用它的接口）。 -->
+        <profile>
+            <id>feishu</id>
+            <properties>
+                <feishu.module.enabled>true</feishu.module.enabled>
+            </properties>
+            <modules>
+                <module>harness-im-feishu</module>
+            </modules>
+        </profile>
+    </profiles>
 </project>

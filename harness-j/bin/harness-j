@@ -32,6 +32,37 @@ run_jar() {   # 打印本进程专属副本路径；任何环节失败都回退�
   dst="$RUN_DIR/harness-cli-$$.jar"
   cp -f "$src" "$dst" 2>/dev/null && echo "$dst" || echo "$src"
 }
+
+# ---- IM 通道外挂 jar（d-impl/harness-im-feishu）----
+# 核心 fat jar 刻意不含 com.lark.*（21MB SDK），只有实现 jar 在时才追加到 classpath。
+# 摘除方式（三选一，效果递减）：HARNESS_FEISHU=off ／ 不构建 -Pfeishu ／ 删 d-impl/harness-im-feishu。
+harness_im_jar() {   # 存在则打印外挂 jar 路径，否则静默返回空（与 jvm-opts.sh 的探针挂载同理）
+  local sw="${HARNESS_FEISHU:-}" jar
+  case "$sw" in off|0|no|false) return 0 ;; esac
+  jar="${HARNESS_FEISHU_JAR:-$HARNESS_J_HOME/d-impl/harness-im-feishu/target/harness-im-feishu-0.1.0-SNAPSHOT-all.jar}"
+  [ -f "$jar" ] || return 0
+  echo "$jar"
+}
+
+# 填充 HARNESS_LAUNCH（启动参数数组）。
+# mode=serve 才考虑挂 IM：一次性命令（run/revert/deps…）用不到长连接，
+# 多挂 21MB classpath 只会拖慢每次调用。
+#
+# ⚠ 挂了 IM 就会把启动形态从 `-jar X` 换成 `-cp X:IM dev.harnessj.cli.Main`，
+#    serve_pid() 的 ps 匹配必须同时认这两种形态 —— 只改一处，harness-j-stop 就找不到进程，
+#    而 pid 文件在 kill -9 / 手工 nohup 后本来就不可信，那正是这条兜底存在的意义。
+harness_launch() {
+  local jar="$1" mode="$2" im copy
+  copy="$(run_jar "$jar")"     # 副本机制照旧保留：重编译不打断正在跑的进程
+  im=$([ "$mode" = serve ] && harness_im_jar)
+  if [ -n "$im" ]; then
+    HARNESS_LAUNCH=(-cp "$copy:$im" dev.harnessj.cli.Main)
+    echo "[im] 通道实现 jar: $im" >&2
+  else
+    HARNESS_LAUNCH=(-jar "$copy")
+  fi
+}
+
 CONF="$HARNESS_J_HOME/config/harness.conf"
 # ---- 载入配置（JAVA_HOME / HARNESS_API_KEY / HARNESS_MODEL / HARNESS_WORK_DIR ...）----
 # harness.conf 是纯 source，同名 Key 会直接把外部环境变量冲掉——而"命令行临时指定"必须赢过
@@ -162,8 +193,12 @@ serve_pid() {
   [ -n "$p" ] && { echo "$p"; return 0; }
   # 兜底：pid 文件丢了/过时时（手工 nohup、kill -9、stop 中途失败）按命令行找，
   # 但必须校验监听端口——否则 HARNESS_PORT=5000 起测试实例会被 48080 上的正式服务误拦。
+  # 匹配两种启动形态（harness_launch 据 IM jar 是否存在二选一）：
+  #   -jar X.jar serve                     （无飞书实现）
+  #   -cp X.jar:IM.jar dev.harnessj.cli.Main serve   （挂了飞书通道）
+  # 后面的 ( [^ ]+)* 负责吃掉 -cp 形态多出的主类名 token。
   for p in $(ps -ww -eo pid=,command= 2>/dev/null \
-             | grep -E -- '-jar [^ ]*harness-cli[^ ]*\.jar( [^ ]+)* serve' | awk '{print $1}'); do
+             | grep -E -- '(-jar|-cp) [^ ]*harness-cli[^ ]*\.jar( [^ ]+)* serve' | awk '{print $1}'); do
     kill -0 "$p" 2>/dev/null || continue
     listens_port "$p" || continue
     echo "$p"; return 0
@@ -227,7 +262,8 @@ if [ "$#" -gt 0 ]; then
   if [ "$1" != serve ] && [ -z "$_WORK_FROM_ENV" ]; then
     unset HARNESS_WORK_DIR HARNESS_WORKSPACE
   fi
-  exec "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" -jar "$(run_jar "$JAR")" "$@"
+  harness_launch "$JAR" "${1:-}"
+  exec "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" "${HARNESS_LAUNCH[@]}" "$@"
 fi
 
 # ---- 无参数：启动/复用后台 Web 控制台 ----
@@ -263,8 +299,10 @@ export HARNESS_WEB_DIR="$WEB_DIR"
 # 后台启动 serve：cd 到工作区（决定 dataDir），同时显式 --dir 传给装配，两者不再依赖调用者 pwd
 harness_jvm_opts serve
 echo "[jvm] ${HARNESS_JVM_OPTS[*]}" >>"$LOG_FILE"
+harness_launch "$JAR" serve
+echo "[launch] ${HARNESS_LAUNCH[*]}" >>"$LOG_FILE"
 ( cd "$WORK_DIR" && exec nohup "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" \
-    -jar "$(run_jar "$JAR")" serve "$PORT" --dir "$WORK_DIR" >>"$LOG_FILE" 2>&1 ) &
+    "${HARNESS_LAUNCH[@]}" serve "$PORT" --dir "$WORK_DIR" >>"$LOG_FILE" 2>&1 ) &
 echo $! > "$PID_FILE"
 
 # 等待就绪（最多 25s）

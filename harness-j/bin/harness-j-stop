@@ -81,8 +81,13 @@ self_ancestors() {
 is_probe_cmd() {
   local c="$1"
   case "$c" in
-    # 常驻服务本体：放行（规则 2/3 不得误伤）
+    # 常驻服务本体：放行（规则 2/3 不得误伤）。
+    # 两种启动形态都要认（见 bin/harness-j 的 harness_launch）：
+    #   -jar X.jar serve …
+    #   -cp X.jar:IM.jar dev.harnessj.cli.Main serve …   （挂了飞书通道实现）
+    # 只放行 -jar 会让带 IM 的 serve 落到下面第 3 条规则被当探针杀掉。
     *"-jar "*serve*) return 1 ;;
+    *"-cp "*harness-cli*dev.harnessj.cli.Main*serve*) return 1 ;;
     # 形态 1：显式探针 agent
     *harness-probe-agent*mode=probe*) return 0 ;;
   esac
@@ -146,11 +151,12 @@ serve_pids() {
   fi
   # 端口占用者（命令名校验留给调用方，避免把别的 java 当成 serve）
   for p in $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null); do echo "$p"; done
-  # 全量扫命令行：兼容 `serve 48080` 与新增的 `serve 48080 --dir …`。
+  # 全量扫命令行：兼容 `serve 48080` 与 `serve 48080 --dir …`，以及两种启动形态
+  # （-jar 与挂了飞书实现 jar 后的 -cp …dev.harnessj.cli.Main，见 bin/harness-j 的 harness_launch）。
   # 默认只接受监听 $PORT 的实例——否则用 HARNESS_PORT=5000 起的测试服务会被顺手杀掉；
   # 要一并清理所有实例用 --all。
   n=$(ps -ww -eo pid=,command= 2>/dev/null \
-      | grep -E -- '-jar [^ ]*harness-cli[^ ]*\.jar( [^ ]+)* serve' | awk '{print $1}')
+      | grep -E -- '(-jar|-cp) [^ ]*harness-cli[^ ]*\.jar( [^ ]+)* serve' | awk '{print $1}')
   for p in $n; do
     [ "$ALL" = 1 ] && { echo "$p"; continue; }
     listens_port "$p" && echo "$p"
@@ -167,7 +173,15 @@ ANC_SERVE=""      # 命中自身/祖先的 serve：只报告不动手
 for p in $(serve_pids | sort -un); do
   kill -0 "$p" 2>/dev/null || continue
   cmd=$(ps -ww -o command= -p "$p" 2>/dev/null | tr '\n\t' '  ')
-  case "$cmd" in *"-jar "*harness-cli*serve*) : ;; *) continue ;; esac
+  # 认两种启动形态（见 bin/harness-j 的 harness_launch）：
+  #   -jar …harness-cli….jar serve …
+  #   -cp  …harness-cli….jar:…harness-im-feishu…all.jar dev.harnessj.cli.Main serve …
+  # 只认 -jar 的话，挂了飞书实现 jar 的 serve 会被这里 continue 跳过 → 停不掉。
+  case "$cmd" in
+    *"-jar "*harness-cli*serve*) : ;;
+    *"-cp "*harness-cli*dev.harnessj.cli.Main*serve*) : ;;
+    *) continue ;;
+  esac
   # 自身/祖先把门：从页面里让 Agent 执行本脚本时，宿主 serve 就在这个集合里，
   # 杀它＝连坐自杀（那一轮静默暴死）。此时只清探针，不动服务本体。
   case " $PROTECT " in *" $p "*) ANC_SERVE="$ANC_SERVE $p"; continue ;; esac

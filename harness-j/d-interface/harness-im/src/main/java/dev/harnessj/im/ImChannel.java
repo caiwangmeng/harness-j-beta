@@ -26,6 +26,16 @@ public interface ImChannel extends AutoCloseable {
     /** 发一条普通文本（自动分片由实现层负责，宿主不关心平台上限）。 */
     void sendText(String chatId, String text) throws Exception;
 
+    /**
+     * 发一段 markdown（指令回执、历史摘要用）。
+     *
+     * <p>默认退回纯文本：不是每家通道都有 markdown 消息类型，且"能看清内容"比"渲染好看"重要。
+     * 飞书实现覆盖它走 markdown 消息——否则 {@code **加粗**} 会被原样显示成星号。
+     */
+    default void sendMarkdown(String chatId, String markdown) throws Exception {
+        sendText(chatId, markdown);
+    }
+
     /** 发一张交互卡片；返回平台消息 id（后续 {@link #updateCard} 要用它定位）。 */
     String sendCard(String chatId, ImCard card) throws Exception;
 

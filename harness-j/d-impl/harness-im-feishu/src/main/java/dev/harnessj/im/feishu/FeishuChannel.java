@@ -7,13 +7,10 @@ import com.lark.oapi.channel.config.LarkChannelOptions;
 import com.lark.oapi.channel.model.BotIdentity;
 import com.lark.oapi.channel.model.CardActionEvent;
 import com.lark.oapi.channel.model.ChannelErrorEvent;
-import com.lark.oapi.channel.model.MarkdownStreamController;
 import com.lark.oapi.channel.model.NormalizedMessage;
 import com.lark.oapi.channel.model.RejectEvent;
 import com.lark.oapi.channel.model.SendInput;
-import com.lark.oapi.channel.model.SendOptions;
 import com.lark.oapi.channel.model.SendResult;
-import com.lark.oapi.channel.model.StreamInput;
 import dev.harnessj.im.ImChannel;
 import dev.harnessj.im.ImConfig;
 import dev.harnessj.im.ImHost;
@@ -126,19 +123,27 @@ public final class FeishuChannel implements ImChannel {
         ImHost h = host;
         if (h == null) return;
         try {
+            String raw = ImInboundUtil.stripMentions(m.getContent());
+            // 语音/图片/文件在飞书里是 content 里的占位标签（<audio key="…"/>），不是用户说的话。
+            // 纯资源 → 归零，走宿主的"看不懂这条消息"分支；绝不能填成 "[audio] xxx.mp3"
+            // 之类的非空占位——那也是有效载荷，同样会被当指令起一轮（实测白烧一轮 token）。
+            // 混排（人还写了话）→ 只剥标签保留文字，照常执行。
+            String text = ImInboundUtil.placeholderOnly(raw) ? "" : ImInboundUtil.stripResourceTags(raw);
             ImInbound in = new ImInbound(
                     m.getChatId(),
                     "p2p".equalsIgnoreCase(m.getChatType()) ? ImInbound.DM : ImInbound.GROUP,
                     m.getMessageId(),
                     m.getSenderId(),
                     m.getSenderName(),
-                    ImInboundUtil.stripMentions(m.getContent(), c == null ? null : botOpenId()),
+                    text,
                     m.isMentionedBot(),
                     m.isMentionAll());
-            // 纯资源消息（语音/图片）：SDK 的 content 可能为空，但有 resources → 交给宿主决定怎么提示。
-            if (in.payload().isEmpty() && m.getResources() != null && !m.getResources().isEmpty()) {
-                in = in.withText(ImInboundUtil.resourcePlaceholder(m));
-            }
+            // 入站痕迹必须有：配 dm_allowlist 时要靠它拿 sender open_id，排障时也要知道
+            // "消息到了没有"。只打长度与前缀，不打全文（可能含密钥）。
+            log.info("飞书入站 chat={} sender={} name={} group={} mention={} 有效文字={}",
+                    ImInboundUtil.shortId(in.chatId()), ImInboundUtil.shortId(in.senderId()),
+                    in.senderName() == null ? "-" : in.senderName(),
+                    in.isGroup(), in.mentionedBot(), in.payload().length());
             h.onMessage(in);
         } catch (Throwable t) {
             // 通道回调线程绝不能把异常抛回 SDK：会打断它的事件循环，后续消息全丢。
@@ -178,6 +183,39 @@ public final class FeishuChannel implements ImChannel {
         LarkChannel c = require();
         // 分片由 SDK 的 outbound.textChunkLimit 负责，宿主不必自己切。
         c.sendSync(chatId, SendInput.text(text == null ? " " : text));
+    }
+
+    @Override
+    public void sendMarkdown(String chatId, String markdown) throws Exception {
+        LarkChannel c = require();
+        String s = markdown == null ? " " : markdown;
+        if (s.length() <= cfg.textChunkChars()) {
+            c.sendSync(chatId, SendInput.markdown(s));
+            return;
+        }
+        // 超长按<b>行</b>边界切，不按字符硬切：markdown 的 **加粗**／代码围栏常常跨几十字符，
+        // 从中间切断会让后一段顶着一对没配对的星号，飞书直接把它当字面量显示。
+        int limit = cfg.textChunkChars();
+        StringBuilder piece = new StringBuilder();
+        for (String line : s.split("\n", -1)) {
+            if (piece.length() + line.length() + 1 > limit && piece.length() > 0) {
+                c.sendSync(chatId, SendInput.markdown(piece.toString()));
+                piece.setLength(0);
+            }
+            if (line.length() > limit) {          // 单行本身就超长（比如一整段 diff）：退化为硬切
+                if (piece.length() > 0) {   // 先把已攒的整行发出去，再单独切这一超长行
+                    c.sendSync(chatId, SendInput.markdown(piece.toString()));
+                    piece.setLength(0);
+                }
+                for (int i = 0; i < line.length(); i += limit) {
+                    c.sendSync(chatId, SendInput.markdown(line.substring(i, Math.min(line.length(), i + limit))));
+                }
+                continue;
+            }
+            if (piece.length() > 0) piece.append('\n');
+            piece.append(line);
+        }
+        if (piece.length() > 0) c.sendSync(chatId, SendInput.markdown(piece.toString()));
     }
 
     @Override

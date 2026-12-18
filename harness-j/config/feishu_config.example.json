@@ -1,0 +1,32 @@
+{
+  "_说明": "飞书通道配置模板。复制成 self/feishu/feishu_config.json 后填真实密钥（/self/ 与 config/harness.conf 同样已在 .gitignore 内，勿提交）。",
+
+  "enabled": true,
+  "channel": "feishu",
+  "app_id": "cli_xxxxxxxxxxxxxxxx",
+  "app_secret": "在这里粘贴 App Secret",
+
+  "_transport_说明": "websocket=长连接，本机无需公网/内网穿透（默认）；webhook 需要能被飞书回调的公网地址，并配 verification_token/encrypt_key。",
+  "transport": "websocket",
+
+  "_安全_说明": "dm_mode: open=任何人私聊都能驱动任务 | allowlist=仅名单内 open_id 可用（强烈建议单机自用选 allowlist）。",
+  "dm_mode": "allowlist",
+  "dm_allowlist": ["ou_你的open_id"],
+  "require_mention": true,
+  "respond_to_mention_all": false,
+
+  "_行为_说明": "serialize_chat 保持 false：同会话单 run 已由 serve 的 busy 表保证，两层都排队只会拖慢注入。",
+  "serialize_chat": false,
+  "share_web_sessions": true,
+
+  "_视图_说明": "history_turns=一次推几轮；pending_poll_seconds=待办兜底轮询（0=关闭，不建议关，漏推的审批会挂到超时）。",
+  "history_turns": 3,
+  "session_list_limit": 12,
+  "pending_poll_seconds": 45,
+
+  "_出站_说明": "text_chunk_chars 是飞书单条上限内的分片阈值；stream_throttle_* 控制流式改同一条消息的频率，太密会被开放平台限流。",
+  "text_chunk_chars": 3500,
+  "stream_throttle_ms": 600,
+  "stream_throttle_chars": 120,
+  "stream_initial_text": "🤔 已收到，正在处理…"
+}

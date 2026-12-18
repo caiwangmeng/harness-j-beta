@@ -590,3 +590,49 @@ enableThinking，建议改选项模式）、成本货币字段单位、`TestCase
 | M5 有监督 | Recovery + Reminders + Subagent                                 | F-14/15/09    |
 | M6 上生产 | Middleware + 飞书审批 + AgentOps 服务                                 | F-16/17/18    |
 | M7 可度量 | CostTracker + Tracing + Benchmark + CLI 总装                      | F-19/20/21/22 |
+
+---
+
+## 八、飞书接入实现状态（2026-12-18，已落地并通过验证）
+
+> §6.3 与 §12.2 原文按 TypeScript/Go 描述（`oapi-sdk-go` + goroutine），**与 Java 实现无关**，
+> 以下为实际落点，旧段落保留作背景但不再反映代码事实。
+
+### 8.1 落位（两段式，对齐 CR-11）
+
+| 模块 | 位置 | 职责 | 依赖 |
+|---|---|---|---|
+| 契约层 | `d-interface/harness-im` | `ImChannel`/`ImChannelProvider`/`ImHost`/`ImInbound`/`ImCard`/`ImConfig`/`ImDefaults`/`ImChannelLoader` | **纯 JDK**（门禁强制） |
+| 实现层 | `d-impl/harness-im-feishu` | `FeishuChannel`/`FeishuCards`/`StreamReply`/`FeishuProvider` | `com.larksuite.oapi:oapi-sdk:2.9.0`（唯一允许 import `com.lark.*` 的模块） |
+| 装配层 | `harness-cli/dev.harnessj.cli.im` | `ImMount`(开关与降级)/`ImBridge`(路由与卡片)/`ImReporter`(事件订阅)/`ImBindings`(会话映射)/`ImSettings`(配置装载)/`ImView`(只读视图)/`Runner`(宿主能力) | 只依赖契约层 |
+
+### 8.2 可禁用性的物理落法（四条独立开关，任一成立即完全不影响主流程）
+
+1. **构建期**：`harness-im-feishu` 不在 `d-impl` 默认 `<modules>`，需 `-Pfeishu` 才构建 → 默认 `mvn package` 不下载 21MB SDK；
+2. **打包期**：SDK **不进** `harness-cli` fat jar（实测主 jar 18M、外挂 jar 27M 分离）；
+3. **启动期**：`bin/harness-j` 的 `harness_launch` 仅在飞书实现 jar 存在时改用 `-cp 主jar:实现jar`，否则保持原 `-jar` 形态（`serve_pid()`/`harness-j-stop` 三种形态均已适配并实测）；
+4. **运行期**：配置缺失 / `enabled:false` / `HARNESS_FEISHU=off` 任一成立 → `ImSettings` 直接返回 disabled（`off` 时**连凭据文件都不读**），契约类不加载、不订阅事件、不建表。实测禁用态飞书日志 **0 行**、`/api/*` 全 200。
+
+### 8.3 与 Web 共享 session 的机制
+
+- `chat_id → session_id` 落 `.harness/im-bindings.properties`（IM 层私有，**不进** `SessionStore` 契约；跨重启复用同一会话，否则历史加载失效）；
+- 会话 id 前缀 `fs-`，而 `isUserSession` 只排除 `sub-` → **IM 会话自动出现在 Web 列表**，两端同一条会话实时互见；
+- 发指令必须经 `Runner.run` → `ServeCommand.startRun`（返回 boolean 区分「新起 run」/「已注入」），**busy 单 run 约束只有一处实现**；
+- `resolve(..., callerSessionId)` 与提问归属校验照守：caller 解析不出来即拒绝，杜绝飞书成为绕过隔离的后门。
+
+### 8.4 事件接入模式
+
+`transport=websocket`（SDK `LarkChannel` 长连接）：本机无公网/无 HTTPS 域名，免内网穿透，**直接消解 §6.3 的穿透前置条件**。
+飞书域名已加入 `bin/jvm-opts.sh` 的 `http.nonProxyHosts`（实测 macOS JDK 会把 `open.feishu.cn` 塞给系统代理 127.0.0.1:7897，代理一退即永久断连且无报错）。
+
+### 8.5 已支持能力
+
+入站：自由文本（新任务/运行中注入）、`/help` `/status` `/sessions` `/history [n]` `/switch` `/new` `/stop` `/thinking` `/dir` `/pending` `/approve` `/reject` `/answer` `/compact`。
+出站：审批卡片（once/always/reject + 倒计时）、提问卡片（多题逐题 `answerNext`）、工具失败、运行异常、最终回答（`CardStreamController` 流式 patch 同一条消息）、一轮汇总；审批另有 45s `snapshot` 兜底轮询（事件只推一次，错过即挂到超时）。
+
+### 8.6 已知边界
+
+- 群聊需先 `+` 机器人才可对话；`dm_allowlist` 默认空＝任何单聊可用（自用建议配 `dm_mode: allowlist`）。
+- 历史「展开全文」目前走 `/history [n]` 取更多轮，未做 `/api/raw` 的按 seq 回源分页；工具输出原文与思考过程不进 IM（§2.4 人类视图缩略）。
+- 卡片按钮依赖 `card.action.trigger` 经长连接推送，SDK 有 `CardActionHandler` 但**该路径需真机点击验证**。
+- 配置模板 `config/feishu_config.example.json`（标准 JSON）；同时兼容 `APP ID: xxx` 手写文本（只认 app_id/app_secret，要开关请用 JSON）。

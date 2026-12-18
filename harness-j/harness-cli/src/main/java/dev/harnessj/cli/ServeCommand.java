@@ -74,6 +74,8 @@ public final class ServeCommand {
     private final Map<String, Boolean> thinking = new ConcurrentHashMap<>();
     private final java.util.Set<String> stopped = ConcurrentHashMap.newKeySet();
     private volatile AsrEngine asr;   // 懒建：首个语音请求到达时才决定后端
+    /** IM 通道挂载结果（未启用时为"空挂载"，字段非 null 但 mounted()=false）。 */
+    private volatile dev.harnessj.cli.im.ImMount im;
 
     public ServeCommand(int port, String webDirArg) {
         this(port, webDirArg, null);
@@ -250,7 +252,12 @@ public final class ServeCommand {
      *
      * @return 升序子列表；{@code turns<=0} 或空输入返回空列表（不抛，免得一个坏参数打断页面）
      */
-    static List<dev.harnessj.schema.Seq> cutTurns(List<dev.harnessj.schema.Seq> asc, int turns) {
+    /**
+     * public 而非包内可见：IM 入口（{@code dev.harnessj.cli.im.ImView}）要渲染历史，
+     * 必须与页面用<b>同一份</b>切轮口径——"一轮"的定义在两处各写一边，早晚算出不同的轮数
+     * （与 {@code TouchedFiles.checkpoints} 为同一目的开放同理）。
+     */
+    public static List<dev.harnessj.schema.Seq> cutTurns(List<dev.harnessj.schema.Seq> asc, int turns) {
         if (asc == null || asc.isEmpty() || turns <= 0) return List.of();
         int count = 0, cut = -1;
         for (int i = asc.size() - 1; i >= 0; i--) {
@@ -1155,6 +1162,72 @@ public final class ServeCommand {
         if (isHomeDir(defaultWorkDir)) {
             System.out.println("  WARN  工作区=家目录，快照已关闭；建议在项目目录启动或设 HARNESS_WORK_DIR");
         }
+        mountIm();
+    }
+
+    /**
+     * IM 通道（飞书）挂载点——serve 里唯一与它有关的代码，删掉这半个方法即彻底摘除，
+     * Web/CLI 行为一字不变（CR-11.3）。
+     *
+     * <p>Runner 在这里用 lambda 实现，是因为 busy/active/thinking/stopped 都是本类私有状态：
+     * 开成 public 会让"同会话单 run"的约束失去保护（外部能绕过 busy 直接起 run），
+     * 而 IM 侧又必须复用同一个 startRun 才有注入语义。故能力交出去、状态留在原地。
+     */
+    private void mountIm() {
+        dev.harnessj.cli.im.Runner runner = new dev.harnessj.cli.im.Runner() {
+            @Override
+            public boolean run(String sessionId, String prompt, boolean thinking) {
+                return startRun(sessionId, prompt, thinking);
+            }
+
+            @Override
+            public void stop(String sessionId) {
+                stopped.add(sessionId);                 // 与 /api/stop 同：抑制注入消息自动续跑
+                Ctx c = active.remove(sessionId);
+                if (c != null) c.cancel("im-stop");
+                app.approvals().cancelSession(sessionId, "任务已停止（IM）");
+                app.questions().cancelSession(sessionId, "任务已停止（IM）");
+            }
+
+            @Override
+            public boolean busy(String sessionId) {
+                return Boolean.TRUE.equals(busy.get(sessionId));
+            }
+
+            @Override
+            public Boolean thinkingOf(String sessionId) {
+                return sessionId == null ? null : thinking.get(sessionId);
+            }
+
+            @Override
+            public void setThinking(String sessionId, boolean on) {
+                thinking.put(sessionId, on);
+            }
+
+            @Override
+            public String fallbackSession() {
+                return defaultSession();
+            }
+
+            @Override
+            public String ensureSession(String sessionId, String workDir) {
+                if (app.store().session(sessionId).isPresent()) return sessionId;
+                String wd = workDir == null || workDir.isBlank() ? defaultWorkDir.toString() : workDir;
+                app.store().create(sessionId, wd,
+                        app.store().listSessions().stream().filter(ServeCommand::isUserSession)
+                                .findFirst().map(Session::model).orElse(CliDefaults.DEF_MOCK_MODEL));
+                dev.harnessj.context.PromptComposer.reloadSkills(sessionId, Path.of(wd));
+                return sessionId;
+            }
+
+            @Override
+            public String defaultWorkDir() {
+                return defaultWorkDir.toString();
+            }
+        };
+        im = dev.harnessj.cli.im.ImMount.mount(runner, app.store(), app.bus(), app.approvals(),
+                app.questions(), defaultWorkDir, app.dataDir());
+        if (im.mounted()) System.out.println("  im:   " + im.describe());
     }
 
     private static boolean isHomeDir(Path p) {
@@ -1175,7 +1248,14 @@ public final class ServeCommand {
     /**
      * busy 跟踪 + EOF 兜底续跑（与 CLI startRun 同逻辑）。
      */
-    private void startRun(String sid, String prompt, boolean think) {
+    /**
+     * 起一轮，或（会话正忙时）把消息落库注入。
+     *
+     * @return true=新起了 run；false=会话已在跑，prompt 已作为注入消息落库。
+     *         返回值是给 IM 入口用的（{@code Runner.run}）——它必须如实告诉用户"开工了"
+     *         还是"已注入下一轮"，否则人在群里连发两条会以为两条都在跑。
+     */
+    private boolean startRun(String sid, String prompt, boolean think) {
         // 同会话必须单 run：busy 原先是「先 put 再起线程」，两次 /api/run 撞进来就会
         // 并发跑两个同名线程 h-run-<sid>，active.put 互相覆盖 —— 前一个 run 的 Ctx
         // 再也拿不到，/api/stop 停不掉它（实测 11:13:12 与 11:16:31 存在重叠窗口）。
@@ -1190,7 +1270,7 @@ public final class ServeCommand {
             if (prompt != null && !prompt.isBlank()) {
                 app.store().appendMessage(sid, Message.user(dev.harnessj.schema.Ids.next(), prompt));
             }
-            return;
+            return false;   // 已在跑：这条 prompt 走的是"注入"，不是新 run
         }
         Ctx runCtx = Ctx.background();
         active.put(sid, runCtx);
@@ -1217,6 +1297,7 @@ public final class ServeCommand {
                 }
             }
         });
+        return true;
     }
 
     private boolean hasUnanswered(String sid) {

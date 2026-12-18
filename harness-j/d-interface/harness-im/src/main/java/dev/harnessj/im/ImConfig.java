@@ -19,6 +19,7 @@ import java.util.Map;
 public final class ImConfig {
 
     private final boolean enabled;
+    private final String channel;
     private final String appId;
     private final String appSecret;
     private final String transport;
@@ -41,7 +42,8 @@ public final class ImConfig {
     private final boolean shareWebSessions;
 
     private ImConfig(Map<String, Object> m) {
-        this.enabled = bool(m, ImDefaults.KEY_ENABLED, false);   // 默认关：不启用不影响其他所有功能
+        this.enabled = bool(m, ImDefaults.KEY_ENABLED, false);
+        this.channel = str(m, ImDefaults.KEY_CHANNEL, ImDefaults.DEF_CHANNEL);   // 默认关：不启用不影响其他所有功能
         this.appId = str(m, ImDefaults.KEY_APP_ID, "");
         this.appSecret = str(m, ImDefaults.KEY_APP_SECRET, "");
         this.transport = str(m, ImDefaults.KEY_TRANSPORT, ImDefaults.DEF_TRANSPORT);
@@ -83,6 +85,11 @@ public final class ImConfig {
 
     public boolean enabled() {
         return enabled;
+    }
+
+    /** 要启用哪个通道实现（对应 ImChannelProvider.name()）。 */
+    public String channel() {
+        return channel;
     }
 
     public String appId() {
@@ -172,7 +179,7 @@ public final class ImConfig {
     /** 给日志用：绝不打 secret。 */
     @Override
     public String toString() {
-        return "ImConfig{enabled=" + enabled + ", appId=" + mask(appId) + ", secret=" + (appSecret.isEmpty() ? "empty" : "***")
+        return "ImConfig{enabled=" + enabled + ", channel=" + channel + ", appId=" + mask(appId) + ", secret=" + (appSecret.isEmpty() ? "empty" : "***")
                 + ", transport=" + transport + ", dmMode=" + dmMode + ", requireMention=" + requireMention
                 + ", allowlist=" + dmAllowlist.size() + "/" + groupAllowlist.size() + "}";
     }

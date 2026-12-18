@@ -15,7 +15,7 @@
         （由 DependencyGateTest 的第三方白名单单独放行）。经 META-INF/services 暴露
         dev.harnessj.im.ImChannelProvider，核心模块只认契约接口，不认识本模块任何类。
 
-        产物是「外挂 jar」：harness-im 契约以 provided 存在、<b>不打进来</b>——serve 的主 jar 里已有
+        产物是「外挂 jar」：harness-im 契约以 provided 存在、且「不打进来」——serve 的主 jar 里已有
         这些类，若本 jar 再带一份，ServiceLoader 取出的实例会被主 jar 的 ClassLoader 强转成
         契约接口时抛 ClassCastException（同名不同 ClassLoader = 不同类）。只打 SDK 与本模块实现类。
 

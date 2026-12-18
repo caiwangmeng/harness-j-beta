@@ -16,6 +16,7 @@ public final class ImDefaults {
     public static final String KEY_ENABLED = "enabled";
     public static final String KEY_APP_ID = "app_id";
     public static final String KEY_APP_SECRET = "app_secret";
+    public static final String KEY_CHANNEL = "channel";
     public static final String KEY_TRANSPORT = "transport";
     public static final String KEY_DOMAIN = "domain";
     public static final String KEY_VERIFICATION_TOKEN = "verification_token";
@@ -44,6 +45,8 @@ public final class ImDefaults {
 
     // ---------- 默认值 ----------
 
+    /** 只有一个通道实现时可不必配；写错名字会退回第一个可用实现（见 ImChannelLoader.byName）。 */
+    public static final String DEF_CHANNEL = "feishu";
     /** 长连接：本机没有公网/HTTPS 域名，webhook 模式需要内网穿透，故默认走 ws。 */
     public static final String DEF_TRANSPORT = "websocket";
     /** 与 harness-h5 的 SDK 约定一致（飞书国内域名）。 */

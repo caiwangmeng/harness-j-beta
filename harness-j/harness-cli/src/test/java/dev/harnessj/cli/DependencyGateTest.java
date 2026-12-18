@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -42,6 +43,19 @@ class DependencyGateTest {
     /** 允许直接 import org.apache.logging 的模块。 */
     private static final String LOG_IMPL_MODULE = "harness-log-log4j2";
 
+    /**
+     * 「实现层模块 → 该模块独享的第三方包」例外（CR-11.2 的延伸）。
+     *
+     * <p>飞书 SDK（com.lark.*）只准出现在 d-impl/harness-im-feishu 里——它本身就是为"可摘除"
+     * 而生的外挂实现：jar 不在 classpath 时核心模块照常运行，所以它的第三方面不必进全局
+     * {@link #THIRD_PARTY}（进了就等于承认任何模块都能 import 飞书）。
+     *
+     * <p>刻意不给 harness-log-log4j2 也套用本表：那条是历史既有事实（且 log4j2 有全局
+     * THIRD_PARTY 条目打底），改它只会扩大本次 diff 面。
+     */
+    private static final Map<String, String> IMPL_ONLY_THIRD_PARTY = Map.of(
+            "harness-im-feishu", "com.lark.");
+
     /** 契约层目录（CR-11）：只放纯接口/门面，零第三方。 */
     private static final String IFACE_LAYER = "d-interface";
 
@@ -58,16 +72,17 @@ class DependencyGateTest {
         Path root = repoRoot();
         List<String> violations = new ArrayList<>();
         for (Path module : modules(root)) {
-            boolean isImpl = LOG_IMPL_MODULE.equals(module.getFileName().toString());
+            String moduleName = module.getFileName().toString();
+            boolean isImpl = LOG_IMPL_MODULE.equals(moduleName);
             for (Path f : javaFiles(module.resolve("src/main/java"))) {
                 for (String pkg : importsOf(f)) {
-                    if (allowed(pkg, isImpl)) continue;
+                    if (allowed(pkg, isImpl, moduleName)) continue;
                     violations.add(root.relativize(f) + " → " + pkg);
                 }
             }
         }
-        assertTrue(violations.isEmpty(), () -> "越界 import（白名单 " + THIRD_PARTY + "，日志实现例外模块 "
-                + LOG_IMPL_MODULE + "）:\n" + String.join("\n", violations));
+        assertTrue(violations.isEmpty(), () -> "越界 import（白名单 " + THIRD_PARTY + "，实现层独享 "
+                + IMPL_ONLY_THIRD_PARTY + "）:\n" + String.join("\n", violations));
     }
 
     @Test
@@ -183,9 +198,18 @@ class DependencyGateTest {
     }
 
     private static boolean allowed(String pkg, boolean logImplModule) {
+        return allowed(pkg, logImplModule, null);
+    }
+
+    /**
+     * @param implModule 当前被扫描模块的 artifactId（用于 {@link #IMPL_ONLY_THIRD_PARTY} 例外）
+     */
+    private static boolean allowed(String pkg, boolean logImplModule, String implModule) {
         if (pkg.startsWith("java.") || pkg.startsWith("dev.harnessj.")) return true;
         for (String j : JDK_EXTRA) if (pkg.startsWith(j)) return true;
         if (pkg.startsWith("org.apache.logging")) return logImplModule;
+        String only = implModule == null ? null : IMPL_ONLY_THIRD_PARTY.get(implModule);
+        if (only != null && pkg.startsWith(only)) return true;
         for (String t : THIRD_PARTY) if (pkg.startsWith(t)) return true;
         return false;
     }
