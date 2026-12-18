@@ -133,30 +133,79 @@ public class IntegrationCheck {
         ok(st7.loadGrants().size() == 1 && st7.loadGrants().get(0)[1].startsWith("rm"),
                 "grant 落库 pattern=" + (st7.loadGrants().isEmpty() ? "?" : st7.loadGrants().get(0)[1]));
 
-        // 8. doom_loop 前置审批 → reject 断循环
+        // 8a. 空转拦停：同参数+同输出触线 → 即时 DENY 回灌反思，不发审批、不等人（旧行为是 ASK）。
         EventBus bus8 = new EventBus();
         SessionStore st8 = new InMemorySessionStore();
         st8.create("s8", tmp.toString(), "mock");
-        AtomicInteger doom8 = new AtomicInteger();
+        AtomicInteger doomAsked = new AtomicInteger();
         bus8.subscribe(Events.PermissionAsked.class, e -> {
-            if (e.tool().equals("doom_loop")) {
-                doom8.incrementAndGet();
-                approvals8.resolve(e.requestId(), ApprovalManager.Reply.REJECT, null);
-            }
+            if (e.tool().equals("doom_loop")) doomAsked.incrementAndGet();
         });
-        var ap8 = new ApprovalManager(bus8);
-        approvals8 = ap8;
         MockLlmClient m8 = new MockLlmClient();
         for (int i = 1; i <= 6; i++) {
-            final String cid = "d" + i;
-            m8.then(new LlmEvent.ToolCallReady(cid, "bash", "{\"command\":\"sh /tmp/definitely-missing.sh\"}"),
+            m8.then(new LlmEvent.ToolCallReady("d" + i, "bash", "{\"command\":\"sh /tmp/definitely-missing.sh\"}"),
                     new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
         }
-        var eng8 = new AgentEngine(m8, baseReg(tmp), st8, new DefaultPermissionEngine(RuleSet.yolo(), null, null),
-                ap8, bus8, new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), tmp, false, false, 0, 5_000, false));
+        var eng8 = new AgentEngine(m8, baseReg(tmp), st8,
+                new DefaultPermissionEngine(RuleSet.yolo(), null, null),
+                new ApprovalManager(bus8), bus8,
+                new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), tmp, false, false, 0, 5_000, true));
         var r8 = eng8.run(Ctx.background(), "s8", "重复失败");
-        ok(doom8.get() >= 1 && r8.stopReason().startsWith("blocked"),
-                "doom_loop 执行前拦截+reject 断循环（" + r8.stopReason() + "）");
+        ok(doomAsked.get() == 0, "doom_loop 不再弹人工审批（实际 asked=" + doomAsked.get() + "）");
+        ok(st8.loadGrants().isEmpty(), "拦停不写 grant（旧库白记 25 次 doom_loop）");
+        // 前 3 次真执行（输出相同→计数 1/2/3），第 4 次触线拦停，第 5/6 次仍同参同输出继续拦，
+        // 第 6 次达 DEF_DOOM_DENY_BUDGET=3 置 blocked 收轮。
+        long denied8 = st8.messages("s8").stream().filter(mm -> mm.text().contains("ERR_DOOM_LOOP")).count();
+        ok(denied8 >= 1, "拦停把证据回灌给了模型（观测到 " + denied8 + " 条 ERR_DOOM_LOOP）");
+        ok(r8.stopReason().startsWith("blocked"), "超预算后终止本轮（" + r8.stopReason() + "）");
+
+        // 8b. 误伤回归：同一动词、不同参数（正常探索）不得被拦——旧粗归一会把它们算成一伙。
+        EventBus bus8b = new EventBus();
+        SessionStore st8b = new InMemorySessionStore();
+        st8b.create("s8b", tmp.toString(), "mock");
+        MockLlmClient m8b = new MockLlmClient();
+        String[] explore = {"grep -rn AAA a.txt", "grep -rn BBB b.txt", "grep -rn CCC c.txt",
+                "grep -rn DDD d.txt", "grep -rn EEE e.txt"};
+        for (int i = 0; i < explore.length; i++) {
+            m8b.then(new LlmEvent.ToolCallReady("e" + i, "bash", "{\"command\":\"" + explore[i] + "\"}"),
+                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
+        }
+        m8b.then(new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO));
+        var eng8b = new AgentEngine(m8b, baseReg(tmp), st8b,
+                new DefaultPermissionEngine(RuleSet.yolo(), null, null),
+                new ApprovalManager(bus8b), bus8b,
+                new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), tmp, false, false, 0, 5_000, true));
+        var r8b = eng8b.run(Ctx.background(), "s8b", "逐个文件找不同关键词");
+        long denied8b = st8b.messages("s8b").stream().filter(mm -> mm.text().contains("ERR_DOOM_LOOP")).count();
+        ok(denied8b == 0, "5 条不同参数的 grep 未被拦（旧实现按动词归一，第 3 条即误伤）");
+        ok(!r8b.stopReason().startsWith("blocked"), "探索型调用不被终止（" + r8b.stopReason() + "）");
+
+        // 8c. 配置显式 ask 才恢复人工确认（缺省 deny 可被 harness.json 覆盖）。
+        EventBus bus8c = new EventBus();
+        SessionStore st8c = new InMemorySessionStore();
+        st8c.create("s8c", tmp.toString(), "mock");
+        AtomicInteger ask8c = new AtomicInteger();
+        ApprovalManager ap8c = new ApprovalManager(bus8c);
+        bus8c.subscribe(Events.PermissionAsked.class, e -> {
+            if (e.tool().equals("doom_loop")) {
+                ask8c.incrementAndGet();
+                ap8c.resolve(e.requestId(), ApprovalManager.Reply.APPROVE_ONCE, null);
+            }
+        });
+        RuleSet rs8c = RuleSet.yolo();
+        rs8c.add(new Rule("doom_loop", "*", Rule.Action.ASK));
+        var pm8c = new DefaultPermissionEngine(rs8c, null, null);
+        ap8c.bindGrant(pm8c);
+        MockLlmClient m8c = new MockLlmClient();
+        for (int i = 1; i <= 6; i++) {
+            m8c.then(new LlmEvent.ToolCallReady("a" + i, "bash", "{\"command\":\"sh /tmp/definitely-missing.sh\"}"),
+                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, Message.Usage.ZERO));
+        }
+        m8c.then(new LlmEvent.Finish(Message.FINISH_STOP, Message.Usage.ZERO));
+        var eng8c = new AgentEngine(m8c, baseReg(tmp), st8c, pm8c, ap8c, bus8c,
+                new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), tmp, false, false, 0, 5_000, true));
+        eng8c.run(Ctx.background(), "s8c", "重复失败但要求人工确认");
+        ok(ask8c.get() >= 1, "配置 doom_loop=ask 时才弹人工确认（实际 asked=" + ask8c.get() + "）");
 
         // 9. question 挂起-唤醒
         EventBus bus9 = new EventBus();

@@ -109,6 +109,20 @@ public final class RuleSet {
     }
 
     /**
+     * <b>只认显式声明的工具规则</b>：{@code tool} 必须精确相等，故 YOLO 底色那条
+     * {@code "*"/"*"} 不参与——用于「缺省行为由调用方决定、配置想改才改」的场景
+     * （如 doom_loop：没写规则时仍按引擎默认的拦停走，写了才覆盖）。
+     * 用 {@link #evaluate} 拿到的会是底色的 ALLOW，等于配置没写就悄悄关掉防护。
+     */
+    public java.util.Optional<Rule.Action> explicitAction(String tool, String resource) {
+        Rule hit = null;
+        for (Rule r : rules) {
+            if (r.tool().equalsIgnoreCase(tool) && matchPattern(r.pattern(), resource)) hit = r;
+        }
+        return java.util.Optional.ofNullable(hit).map(Rule::action);
+    }
+
+    /**
      * tool + resource 求值。默认 ALLOW。
      */
     public Rule.Decision evaluate(String tool, String resource) {

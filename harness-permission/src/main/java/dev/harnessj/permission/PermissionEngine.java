@@ -12,6 +12,14 @@ public interface PermissionEngine {
     Rule.Decision decide(String tool, String resource);
 
     /**
+     * 仅查显式声明的工具规则（绕过 {@code * / *} 底色），供「缺省行为由调用方定」的卡点使用。
+     * 缺省实现返回 empty＝不可配置，调用方按自身默认语义走。
+     */
+    default java.util.Optional<Rule.Action> explicitAction(String tool, String resource) {
+        return java.util.Optional.empty();
+    }
+
+    /**
      * bash 专用：拆管道/链逐段求值，任一段 DENY 即 DENY，首个 ASK 段作为资源。[OC shell.ts:123-125]
      */
     default Rule.Decision decideCommand(String fullCommand) {

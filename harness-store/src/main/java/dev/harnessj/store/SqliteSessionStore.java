@@ -23,6 +23,8 @@ import java.util.Optional;
  */
 public final class SqliteSessionStore implements SessionStore, AutoCloseable {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(SqliteSessionStore.class);
+
     private final Connection db;
 
     public SqliteSessionStore(Path file) {
@@ -58,9 +60,14 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
                 st.execute("""
                         CREATE TABLE IF NOT EXISTS task(
                           id TEXT PRIMARY KEY, session_id TEXT, data TEXT NOT NULL)""");
-                st.execute("CREATE TABLE IF NOT EXISTS grant_row(tool TEXT, pattern TEXT)");
+                // 主键即去重保障：旧库是裸 (tool,pattern) 两列、saveGrant 无脑 INSERT，
+                // 实测 68 行里只有 5 种唯一值（bash/cd * 重复 36 次）——每次点"总是允许"
+                // 都追加一行，loadGrants 再把重复项全部灌进 overrides 白白膨胀。
+                st.execute("CREATE TABLE IF NOT EXISTS grant_row("
+                        + "tool TEXT NOT NULL, pattern TEXT NOT NULL, PRIMARY KEY(tool,pattern))");
                 st.execute("CREATE TABLE IF NOT EXISTS todo(session_id TEXT PRIMARY KEY, data TEXT NOT NULL)");
                 migrate(st);
+                dedupeGrants(st);
             }
         } catch (Exception e) {
             throw new IllegalStateException("sqlite init failed", e);
@@ -87,6 +94,42 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         }
         if (!added) return;
         backfill(st);
+    }
+
+    /**
+     * grant_row 老库整形：旧表是裸两列无主键，{@code CREATE TABLE IF NOT EXISTS} 不会改它，
+     * 于是 saveGrant 每次点"总是允许"都追加一行——实测 68 行仅 5 种唯一值（bash/cd * 重复 36 次），
+     * loadGrants 又把这些重复全灌进 permission.overrides，规则集无意义膨胀且重启后更慢。
+     *
+     * <p>做法：先去重，再判断是否已有主键；没有就重建表搬数据（SQLite 不能 ALTER 加 PK）。
+     * 全程失败只 warn——授权表坏在最坏情况也只是重复审批，不该阻断启动。
+     */
+    private static void dedupeGrants(Statement st) {
+        try {
+            boolean hasPk = false;
+            try (ResultSet rs = st.executeQuery("PRAGMA table_info(grant_row)")) {
+                while (rs.next()) {
+                    if (rs.getInt("pk") > 0) hasPk = true;
+                }
+            }
+            if (hasPk) {
+                // 已是主键表，只需清历史重复（同 (tool,pattern) 语义完全等价，留一行即可）
+                st.execute("DELETE FROM grant_row WHERE rowid NOT IN ("
+                        + "SELECT MIN(rowid) FROM grant_row GROUP BY tool, pattern)");
+                return;
+            }
+            // 老库无主键：SQLite 不能 ALTER 加 PK。用「建新表→搬去重数据→换名」而非
+            // DROP+CREATE，避免中途失败把授权整张丢掉。
+            st.execute("CREATE TABLE grant_row_new("
+                    + "tool TEXT NOT NULL, pattern TEXT NOT NULL, PRIMARY KEY(tool,pattern))");
+            int moved = st.executeUpdate("INSERT OR IGNORE INTO grant_row_new(tool,pattern) "
+                    + "SELECT DISTINCT tool, pattern FROM grant_row");
+            st.execute("DROP TABLE grant_row");
+            st.execute("ALTER TABLE grant_row_new RENAME TO grant_row");
+            log.info("grant_row 重建为 (tool,pattern) 主键表：{} 条唯一授权（历史重复行已合并）", moved);
+        } catch (Exception bad) {
+            log.warn("grant_row 去重/重建失败（不影响启动，最坏情况只是重复审批）: {}", bad.getMessage());
+        }
     }
 
     /**
@@ -555,7 +598,10 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
 
     @Override
     public synchronized void saveGrant(String tool, String pattern) {
-        try (PreparedStatement ps = db.prepareStatement("INSERT INTO grant_row(tool,pattern) VALUES(?,?)")) {
+        // OR IGNORE：(tool,pattern) 是主键，同一授权被重复点"总是允许"时静默跳过，
+        // 不再像旧裸 INSERT 那样堆出几十行重复记录。
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT OR IGNORE INTO grant_row(tool,pattern) VALUES(?,?)")) {
             ps.setString(1, tool);
             ps.setString(2, pattern);
             ps.executeUpdate();

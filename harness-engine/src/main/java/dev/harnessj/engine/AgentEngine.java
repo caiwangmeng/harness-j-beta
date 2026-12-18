@@ -2,6 +2,7 @@ package dev.harnessj.engine;
 
 import dev.harnessj.agent.Agent;
 import dev.harnessj.agent.AgentRunner;
+import dev.harnessj.common.ContextDefaults;
 import dev.harnessj.common.EngineDefaults;
 import dev.harnessj.common.PermissionDefaults;
 import dev.harnessj.common.StoreDefaults;
@@ -606,19 +607,47 @@ public final class AgentEngine implements AgentRunner {
             sp.attribute("args", preview(c.args));
         }
         try {
-            // ① doom_loop 前置审批（执行前卡点，比事后警告更早拦截）。[OC shell.ts:352-377]
-            String fp = ReminderInjector.fingerprint(c.name, c.args);
-            int n = rs.doom.merge(fp, 1, Integer::sum);
-            if (n >= ReminderInjector.THRESHOLD) {
-                Rule.Decision dd = approvals.request(ctx, c.callId + "-doom", sessionId, "doom_loop",
-                        c.name, String.format(EnginePrompts.DOOM_LOOP_ASK, n), config.approvalTimeoutMs());
-                if (!dd.allowed()) {
-                    rs.blocked = !config.continueLoopOnDeny();
-                    log.session(sessionId).warn("doom_loop 拒绝执行 tool={} 连续次数={} blocked={}（同工具同参数重复）",
-                            c.name, n, rs.blocked);
-                    return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_BLOCKED, n));
+            // ① 空转拦停：执行前查历史——若同一调用已被证明「同参数 + 同输出」重复到阈值，
+            // 就不必再花真执行成本重复它。判据是观测差分而非"动作重复"（详见 DoomTracker）。
+            // 出口是 DENY + 回灌反思提示，交还给模型自己纠偏，不再弹人工审批：
+            // 人看到"第 3 次要执行 cd *"时和模型一样没有上下文，只能条件反射点掉。
+            // 仍可被规则否决：permission 里写 "doom_loop":"ask" 可恢复人工确认。
+            int stalled = rs.doom.repeats(c.name, c.args);
+            if (stalled >= DoomTracker.REPEAT_LIMIT) {
+                // 缺省即时拦停，不问人。只有 harness.json 显式写了 "doom_loop" 规则才改变行为：
+                // ask → 弹人工确认；allow → 完全不拦（模型爱刷几遍刷几遍）。
+                // 刻意不走 decide()：YOLO 底色 "*/*"→ALLOW 会把缺省短路成"永不拦停"。
+                Rule.Action cfg = permission.explicitAction("doom_loop", c.name)
+                        .orElse(Rule.Action.DENY);
+                if (cfg == Rule.Action.ALLOW) {
+                    log.session(sessionId).debug("doom_loop 已由配置放开 tool={} 重复 {} 次", c.name, stalled);
+                } else if (cfg == Rule.Action.ASK) {
+                    Rule.Decision dd = approvals.request(ctx, c.callId + "-doom", sessionId, "doom_loop",
+                            c.name, String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled),
+                            config.approvalTimeoutMs());
+                    if (!dd.allowed()) {
+                        rs.blocked = !config.continueLoopOnDeny();
+                        log.session(sessionId).warn("doom_loop 人工拒绝 tool={} 重复 {} 次 blocked={}",
+                                c.name, stalled, rs.blocked);
+                        return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled));
+                    }
+                    log.session(sessionId).warn("doom_loop 人工放行 tool={} 重复 {} 次", c.name, stalled);
+                    rs.doom.forget(c.name, c.args);   // 放行即重置，避免下一轮又立刻触线
+                } else {
+                    rs.doomDenials++;
+                    log.session(sessionId).warn("doom_loop 空转拦停 tool={} 同参同输出已 {} 次 拦停序号={} args={}",
+                            c.name, stalled, rs.doomDenials,
+                            dev.harnessj.log.Redaction.truncate(c.args, 120));
+                    if (rs.doomDenials >= ContextDefaults.DEF_DOOM_DENY_BUDGET) {
+                        // 模型无视硬证据原样重试到第三回：不是没看懂，是这条路真的走不通。
+                        // 继续跑只会重复烧 turn 预算，不如显式终止并说明原因。
+                        rs.blocked = true;
+                        log.session(sessionId).warn("doom_loop 拦停超预算，终止本轮 tool={}", c.name);
+                        return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_ABORTED, rs.doomDenials));
+                    }
+                    // 不置 rs.blocked：continueOnDeny 语义下本轮继续，让模型看到证据后自己换路。
+                    return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled));
                 }
-                log.session(sessionId).warn("doom_loop 人工放行 tool={} 连续次数={}", c.name, n);
             }
             // ② 权限决策：bash 走拆链 + arity；其余按工具键。工具内部可再细粒度 ask。
             BaseTool.AskGateway ask = (tool, resource) -> gateFor(ctx, sessionId, c.callId, tool, resource, rs);
@@ -642,8 +671,11 @@ public final class AgentEngine implements AgentRunner {
                 }
             }
             ToolOutput out = registry.execute(toolCtx, sessionId, c.callId, workDir, c.name, c.args, history, ask);
-            if (!out.isError()) rs.doom.remove(fp);
-            else if (out.isError()) {
+            // 执行后才记账：拿真实输出去和历史比。同输出→空转计数累加，不同→重置（在推进）。
+            // 旧实现在执行前无条件 +1、成功即 remove(fp)，既误伤迭代式验证，
+            // 又造成「成功一次清零 → 再攒 3 次 → 又等 15min」的锯齿式周期惩罚。
+            rs.doom.record(c.name, c.args, out.output());
+            if (out.isError()) {
                 // Recovery 注入：错误码 → 救援指南。[JC F-14]
                 out = ToolOutput.error(Recovery.enhance(c.name, out.output()));
             }
@@ -1087,7 +1119,10 @@ public final class AgentEngine implements AgentRunner {
      * 之后每个会话的每轮都会在第一次工具调用后立刻 break（表现为「模型说要核查，然后没下文」）。
      */
     private static final class RunState {
-        final Map<String, Integer> doom = new ConcurrentHashMap<>();
+        /** 空转探测（per-run）：跨 run 保留会让上个会话的失败计数串到下个会话。 */
+        final DoomTracker doom = new DoomTracker();
+        /** 本 run 内已发生的空转拦停次数，超预算即终止本轮。 */
+        int doomDenials;
         volatile boolean blocked;
         volatile boolean autoOffWarned;   // compaction.auto=false 的溢出提示只发一次
         volatile boolean compactionAbort; // thinking Phase1 触线：本轮作废，回循环顶先压（CTX-03）

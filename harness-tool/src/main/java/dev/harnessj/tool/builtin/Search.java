@@ -230,8 +230,11 @@ public final class Search {
     }
 
     /**
-     * 密钥文件屏蔽：grep 开了 --hidden 会扫到 .env，而 RuleSet 对 read_file 的 *.env 是 ASK——
-     * 不屏蔽等于给模型开了条绕过审批读密钥的后门。只留 example/sample/template 这类模板。
+     * 密钥文件屏蔽：RuleSet 里虽有 {@code read/*.env → ASK}，但该规则当前**无执行路径**——
+     * ReadTool 全程不调用 AskGateway（见 ReadTool.java），AgentEngine 的规则预检又只覆盖
+     * bash 分支（AgentEngine.runOneTool 里的 "bash".equals(c.name)），所以 read_file 读 .env
+     * 实际不拦。grep 若开了 --hidden 就会把密钥内容整段吐进上下文，这道结果侧过滤是目前
+     * 唯一的防线（不是"防绕过审批"，而是唯一拦截点）。只留 example/sample/template 这类模板。
      * 注意不能用 rg 的 --glob 白名单做这件事：任何非 ! 的 --glob 会把 rg 切成白名单模式，
      * 普通文件全部搜不到（实测）。所以在结果侧过滤。
      */

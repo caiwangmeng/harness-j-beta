@@ -38,8 +38,24 @@ public final class ReminderInjector {
         return toolName + ":" + Integer.toHexString(normalize(toolName, args).hashCode());
     }
 
+    /**
+     * 严格指纹：工具名 + 空白归一后的<b>完整参数</b>，不做「动词+host」归一。
+     *
+     * <p>{@link #fingerprint} 的粗归一是为「注入警告」设计的——误伤只是多一句提醒，代价低。
+     * 但 doom 拦停会真的拒绝对模型的一次调用，必须零误伤：实测粗归一会让
+     * {@code grep X a.java} 与 {@code grep Y b.java} 同指纹，连续几次"无匹配"就把后续
+     * 正常探索一并拒掉。拦停判据因此只看「同参数 + 同输出」这种可证伪的空转。
+     */
+    public static String strictFingerprint(String toolName, String args) {
+        return toolName + ":" + Integer.toHexString(normalizeArgs(args).hashCode());
+    }
+
+    static String normalizeArgs(String args) {
+        return args == null ? "" : args.replaceAll("\\s+", " ").trim();
+    }
+
     static String normalize(String toolName, String args) {
-        String raw = args == null ? "" : args.replaceAll("\\s+", " ").trim();
+        String raw = normalizeArgs(args);
         if (!ToolNames.BASH.equals(toolName)) return raw;
         java.util.regex.Matcher cm = CMD_FIELD.matcher(raw);
         String cmd = cm.find() ? cm.group(1) : raw;

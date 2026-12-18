@@ -73,9 +73,15 @@ public final class ContextDefaults {
     /** 有效样本最小字符数：低于此视作噪声，直接跳过（不衰减也不计入）。 */
     public static final int DEF_TOKEN_RATIO_MIN_SAMPLE_CHARS = 500;
 
-    // ---- ReminderInjector ----
+    // ---- ReminderInjector / DoomTracker ----
     /** 死循环触发阈值。[OC DOOM_LOOP_THRESHOLD] */
     public static final int DEF_DOOM_LOOP_THRESHOLD = 3;
+    /**
+     * 单个 run 内允许多少次「空转拦停」，超过即终止本轮而不是继续烧 turn。
+     * 拦停本身是即时 DENY（不再等人点审批），模型若无视硬证据原样重试，
+     * 无界重试会把整轮预算烧光——这条是兜底闸。
+     */
+    public static final int DEF_DOOM_DENY_BUDGET = 3;
 
     // ---- InstructionFinder / PromptComposer ----
     /** AGENTS.md 向上查找最大层数。 */

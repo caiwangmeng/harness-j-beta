@@ -33,6 +33,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class ApprovalManager {
 
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(ApprovalManager.class);
+
     private final EventBus bus;
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
     /** 每条审批的到期提醒任务；终结时必须取消，否则会对已结束的审批发幽灵提醒。 */
@@ -61,9 +63,27 @@ public final class ApprovalManager {
 
     /**
      * 阻塞等待审批。ctx 取消或超时返回 DENY。
+     *
+     * <p><b>先查引擎再问人</b>：调用点只负责"这里可能要问"，真正要不要问由规则说了算。
+     * 历史缺陷是 request 直接入队、全程不查规则，于是绕过引擎预检的调用点（doom_loop 就是
+     * 典型）即使用户点了"总是允许"、grant 也落库了，下次照弹——实测库里 {@code doom_loop/*}
+     * 被批 25 次、一次都没生效，白写 25 行 grant_row。ALLOW 直接放行、DENY 直接拒绝，
+     * 只有仍是 ASK 才挂起等人。
+     *
+     * <p>bash 必须走 {@code decideCommand}（拆链逐段）而非 {@code decide}：调用点传进来的
+     * resource 是未拆的整条命令，用 decide 匹配 {@code "rm *"} 会漏判，
+     * {@code ls && rm -f x} 就被静默放行了。与 {@link #autoSatisfy} 同构。
      */
     public Rule.Decision request(Ctx ctx, String requestId, String sessionId, String tool, String resource,
                                  String reason, long timeoutMs) {
+        PermissionEngine eng = grantSink;
+        if (eng != null) {
+            Rule.Decision d = "bash".equals(tool) ? eng.decideCommand(resource) : eng.decide(tool, resource);
+            if (d.action() != Rule.Action.ASK) {
+                log.debug("审批被规则短路 tool={} -> {}（未打扰人工）", tool, d.action());
+                return d;
+            }
+        }
         long askedAt = System.currentTimeMillis();
         long deadlineAt = askedAt + Math.max(0L, timeoutMs);
         CompletableFuture<Rule.Decision> f = new CompletableFuture<>();
