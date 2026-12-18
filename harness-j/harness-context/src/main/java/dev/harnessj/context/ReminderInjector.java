@@ -61,13 +61,18 @@ public final class ReminderInjector {
     static String normalize(String toolName, String args) {
         String raw = normalizeArgs(args);
         if (!ToolNames.BASH.equals(toolName)) return raw;
-        String cmd = scanCommandField(raw);
-        if (cmd == null) cmd = raw;
-        if (cmd.length() > NORMALIZE_CAP) cmd = cmd.substring(0, NORMALIZE_CAP);
+        // 边扫边停在 NORMALIZE_CAP：几十 KB 的 heredoc 不再整段拼成新串
+        String cmd = scanCommandField(raw, NORMALIZE_CAP);
+        if (cmd == null) cmd = raw.length() > NORMALIZE_CAP ? raw.substring(0, NORMALIZE_CAP) : raw;
         java.util.regex.Matcher v = VERB.matcher(cmd);
         String verb = v.find() ? v.group(1) : firstToken(cmd);
         java.util.regex.Matcher h = HOST.matcher(cmd);
         return verb + (h.find() ? "@" + h.group(1) : "");
+    }
+
+    /** 测试/对照用：不设上限地取完整 command 值（调用方需自行保证输入不超栈安全线）。 */
+    static String scanCommandField(String json) {
+        return scanCommandField(json, Integer.MAX_VALUE - 1);
     }
 
     /** 命令首个 token（动词表未命中时的兜底）。避免 split 在大输入上再分配整串数组。 */
@@ -93,8 +98,11 @@ public final class ReminderInjector {
      *
      * <p>改成正则等价的手写单遍扫描（同输入实测 30 万字符 OK）：状态机无递归，栈深恒定。
      * 不引 Jackson 是为了不给 harness-context 加 JSON 依赖（该能力在 harness-llm 侧）。
+     *
+     * <p>扫到 {@code stopAfter} 个字符即返回前缀，不再往 StringBuilder 里堆整段 heredoc
+     * （200 万字符的 args 白拼一次大字符串）。短输入不受影响，与老正则逐字节等价。
      */
-    static String scanCommandField(String json) {
+    static String scanCommandField(String json, int stopAfter) {
         int i = indexOfCommandKey(json);
         if (i < 0) return null;
         while (i < json.length() && (json.charAt(i) == ' ' || json.charAt(i) == '\t'
@@ -104,7 +112,8 @@ public final class ReminderInjector {
         while (i < json.length() && (json.charAt(i) == ' ' || json.charAt(i) == '\t'
                 || json.charAt(i) == '\n' || json.charAt(i) == '\r')) i++;
         if (i >= json.length() || json.charAt(i) != '"') return null;
-        StringBuilder sb = new StringBuilder(Math.min(1024, json.length() - i));
+        // 注意别写成 stopAfter + 16：不设上限时 stopAfter≈MAX_VALUE，加法会溢出成负数
+        StringBuilder sb = new StringBuilder(Math.min(Math.min(stopAfter, json.length() - i) + 16, 1 << 16));
         for (i++; i < json.length(); i++) {
             char c = json.charAt(i);
             if (c == '\\') {
@@ -113,10 +122,12 @@ public final class ReminderInjector {
                 // 这次改动除「截断上限」外零行为漂移（见 ReminderInjectorFingerprintTest 等价断言）。
                 sb.append(c);
                 if (i + 1 < json.length()) sb.append(json.charAt(++i));
+                if (sb.length() > stopAfter) return sb.substring(0, stopAfter); // 超长前缀即够归一
                 continue;
             }
             if (c == '"') return sb.toString();      // 闭合引号（空串也算命中，与原正则一致）
             sb.append(c);
+            if (sb.length() > stopAfter) return sb.substring(0, stopAfter);
         }
         return null;   // 无闭合引号（args 被上游截断）→ 按「抓不到」处理，交回调用方兜底
     }

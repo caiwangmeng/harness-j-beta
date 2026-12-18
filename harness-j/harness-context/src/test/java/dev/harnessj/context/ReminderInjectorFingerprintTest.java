@@ -80,6 +80,21 @@ class ReminderInjectorFingerprintTest {
     }
 
     @Test
+    void cappedScanEqualsFullScanPrefix() {
+        // 边扫边停（cap）与不设上限扫描，在超长输入上必须给出同一前缀 → 闸门不改变指纹语义
+        String cmd = "cat >> a.css <<'EOF'\\n" + ".x{y:z}\\n".repeat(20_000) + "EOF\\n";
+        String json = "{\"command\": \"" + cmd + "\"}";
+        String capped = ReminderInjector.scanCommandField(json, 4096);
+        assertNotNull(capped);
+        assertEquals(4096, capped.length());
+        assertEquals(ReminderInjector.scanCommandField(json).substring(0, 4096), capped);
+        // 转义密集形态同样等价（转义对占 2 字符，停止点按产出字符计）
+        String dense = "{\"command\": \"echo \\\"a\\\" " + "b\\t".repeat(20_000) + "\"}";
+        assertEquals(ReminderInjector.scanCommandField(dense).substring(0, 4096),
+                ReminderInjector.scanCommandField(dense, 4096));
+    }
+
+    @Test
     void missingCommandFallsBackToWholeArgs() {
         // 抓不到 command 就用整串归一（老行为）。首 token 相同则并指纹 —— 这是粗归一的
         // <b>既有</b>语义，可接受：它只影响「多注入一句提醒」；真正会拒调用的是
