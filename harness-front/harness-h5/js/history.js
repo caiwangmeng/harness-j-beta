@@ -77,6 +77,9 @@ function buildTurns(items) {
     const start = m.role === 'USER' && !m.toolCallId;   // 与后端 Seq.turnStart() 同判据
     if (start || !host) {
       host = turnNode();
+      // data-seq = 本轮（或续块）首条消息的游标：速览栏靠它与 /api/rail 的索引行对齐，
+      // 从而知道"这一轮已经渲染了"，不必把摘要再从 DOM 算一遍（见 rail.js §双轨合并）。
+      if (m.seq) host.dataset.seq = String(m.seq);
       if (!start) { host.classList.add('cont'); host.appendChild(el('cont-hd', '⤒ 上文续（这一轮更早的内容在上一页）')); }
       else turns++;
       frag.appendChild(host);
@@ -151,8 +154,15 @@ async function loadPage(mode) {
     // 用户在往上翻，贴底沉降到此为止：否则下一帧的 goBottom 会把刚锚好的位置甩回底部
     stopSettle();
     // 页边界接缝的说明在 buildTurns 里已随 .turn.cont 一起给出，这里不再补标记
-    // 熔断：游标没前进 = 翻页原地打转（IO 会反复命中，表现为页面直接卡死）
-    if (!r.items.length || r.oldest >= p.oldest) {
+    // 空页/游标不前进有两种成因，必须分开说：
+    //  ① 已经翻到库底（oldest<=1，seq 从 1 起）—— 这是正常收口，不是故障。
+    //     点速览跳到最老一轮后 scrollTop 落在 0，顶部哨兵会被 IO 再命中一次，
+    //     before=1 必然取回空页；若此时报"熔断，请刷新页面"，就是把成功说成了坏了。
+    //  ② 游标真的原地打转（未到底却不前进）—— 那才是必须熔断的死循环。
+    if (p.oldest <= 1 && !r.items.length) {
+      p.hasMore = false;
+      paintPager();   // 走常规文案：「已加载全部 N 条 · M 轮」
+    } else if (!r.items.length || r.oldest >= p.oldest) {
       p.capped = true;
       p.hasMore = false;
       paintPager('⚠ 翻页游标未前进，已停止自动加载（避免死循环请求）');

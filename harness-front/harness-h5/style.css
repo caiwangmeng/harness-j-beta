@@ -756,5 +756,31 @@ pre.code[data-ln] > code > span.pl:hover::before { color: var(--accent); }
 #rail .rail-i.a:last-child { border-bottom: none; }
 /* 当前视口所在轮：左侧一条细轴，不抢正文注意力 */
 #rail .rail-i.on { background: var(--panel2); color: var(--text); box-shadow: inset 2px 0 0 var(--accent); }
+/* 影子条目：该轮还没渲染进页面（历史里更早的部分）。
+   刻意不用 opacity 表达"淡一档"：影子行字号只有 12px，叠加最弱色阶 --faint 后
+   实测对比度只剩 2.5（面板本身还是半透明毛玻璃底），已经灰到看不清 ——
+   h5-rail-test.js 的 S10 就是为这条写的。改用色阶 --muted + 虚线角标表达层级，
+   hover 提到 --text，靠边框样式与 title 文案说明"这条还没加载、点了会翻页"。
+   cursor 保持 pointer：它确实能点（见 rail.reveal）。 */
+#rail .rail-i.ghost { color: var(--muted); }
+#rail .rail-i.ghost i { border-style: dashed; }
+#rail .rail-i.ghost:hover { color: var(--text); }
+/* 按需翻页中：影子行会停留零点几秒到几秒，不给反馈就长得像"点了没反应" */
+#rail .rail-i.ghost.busy { opacity: 1; color: var(--accent); }
+#rail .rail-i.ghost.busy i::after { content: ' ⋯'; }
+/* 底部状态行：说清"速览列了多少轮"，免得又被当成历史丢了 */
+#rail .rail-ft {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  border-top: 1px solid var(--border-subtle); padding: 5px 12px 6px;
+  font: 10px var(--mono); color: var(--faint); letter-spacing: 0;
+}
+#rail .rail-ft span { min-width: 0; flex: 1 1 auto; }
+#rail .rail-ft.hidden { display: none; }
+/* 索引没拉完时给真入口：文案写"可继续加载"却不给按钮等于骗用户 */
+#rail .rail-more {
+  flex: none; border: 1px solid var(--border); border-radius: 5px; background: transparent;
+  color: var(--muted); font: 10px var(--mono); padding: 1px 6px; cursor: pointer;
+}
+#rail .rail-more:hover { color: var(--accent); border-color: var(--accent); }
 /* 窄屏（<760px 左侧栏本就隐藏）不给浮层：手指没有 hover，面板只会挡阅读 */
 @media (max-width: 760px) { #rail { display: none; } }

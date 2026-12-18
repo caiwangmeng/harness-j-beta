@@ -5,7 +5,7 @@ import { renderCtx } from './ctx.js';
 import { loadHistory } from './history.js';
 import { growInput } from './input.js';
 import { resetPager } from './pager.js';
-import { resetRail } from './rail.js';
+import { loadRailIndex, resetIndex, resetRail } from './rail.js';
 import { loadSessions, pollWaiting, waiting } from './session.js';
 import { connect, setRunning } from './sse.js';
 import { $, api, state, streamEl } from './state.js';
@@ -54,6 +54,7 @@ async function delSession(id) {
     // 继续显示在页面上，collapsed 里的游离节点更是永远点不回来。
     resetPager();
     resetRail();   // 速览条目同理：不清就会指着已删会话的游离气泡，点了没反应
+    resetIndex();  // 索引也作废：否则状态行还写着"共 N 轮"，条目却指向已删的消息
     if (state.topIO) { state.topIO.disconnect(); state.topIO = 0; }
     $('#crumb').textContent = '选择或新建会话';
     state.stats = Object.assign({}, ZERO);
@@ -80,6 +81,8 @@ async function selectSession(id) {
   // 分页游标与原文缓存必须随会话一起重置：留着旧会话的 oldest，新会话第一页就会从
   // 一个毫不相干的游标开始翻（表现为"历史少一截"或反复请求同一页）。
   resetPager();
+  resetRail();       // 上一个会话的速览条目/索引立刻作废，不等新会话的历史回来
+  resetIndex();      // 索引按会话整组换掉：留着旧会话的轮次就会串台
   if (state.topIO) { state.topIO.disconnect(); state.topIO = 0; }
   state.pinned = true;
   state.running = false;
@@ -92,6 +95,7 @@ async function selectSession(id) {
   connect();
   loadStats(true);
   loadWorkdir();
+  loadRailIndex();   // 与历史渲染并发：速览列的是全部轮次，不该等首屏 DOM 建完
   await loadHistory();
   // 必须在历史渲染之后：loadPage('tail') 仍会 streamEl.innerHTML='' 整屏重画，
   // 先建卡片会被连带清掉（实测「服务端有 pending、页面却不弹」就是这个竞态）。

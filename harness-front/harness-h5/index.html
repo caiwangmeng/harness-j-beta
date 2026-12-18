@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>harness-j · Agent Console</title>
-<link rel="stylesheet" href="style.css?v=27">
+<link rel="stylesheet" href="style.css?v=28">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⌁</text></svg>">
 </head>
 <body>
@@ -67,11 +67,12 @@
       <button class="rail-tab" type="button"
               title="对话速览：鼠标移到屏幕右缘展开，点一条直接跳到该处">☰</button>
       <div class="rail-panel">
-        <div class="rail-hd">速览<span class="rail-sub">你 / AI 各一句 · 点击定位</span>
+        <div class="rail-hd">速览<span class="rail-sub">全部轮次 · 你 / AI 各一句 · 点击定位</span>
           <button class="rail-all" type="button" data-foldall="1"
                   title="把本页所有模型推理与工具调用一次性收起 / 展开（不影响问答正文）"></button>
         </div>
         <div class="rail-list"></div>
+        <div class="rail-ft hidden"></div>
       </div>
     </div>
 
@@ -90,6 +91,6 @@
 <!-- 单文件 app.js 已按分区拆成 ES Module（18 个，见 js/）。
      后端 ServeCommand.handleStatic 按 webDir 任意路径取文件、.js→text/javascript 且 no-cache，
      所以无需构建、无需 bundle；入口 js/main.js 负责 boot。 -->
-<script type="module" src="js/main.js?v=29"></script>
+<script type="module" src="js/main.js?v=30"></script>
 </body>
 </html>

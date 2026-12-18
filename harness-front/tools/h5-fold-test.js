@@ -111,8 +111,13 @@ const CONTRAST = `(() => {
       return bg;
     };
     const out = [];
+    // 注意：.rail-more / .rail-i.ghost 不进这张固定表 —— 它们只在特定态存在
+    // （索引未到底 / 有未渲染轮次），缺席时本表会把 missing 直接判红。
+    // .rail-more 的颜色变量与已覆盖的 .rail-all 完全一致（--muted + --border），
+    // 变量名写错那一条就会同时把 .rail-all 打红，不需要重复守。
     for (const sel of ['#rail .rail-hd', '#rail .rail-sub', '#rail .rail-i', '#rail .rail-i.on',
-      '#rail .rail-all', '#rail .rail-tab', '.foldable .fh b', '.foldable .fs', '.foldable .tg',
+      '#rail .rail-all', '#rail .rail-tab', '#rail .rail-ft',
+      '.foldable .fh b', '.foldable .fs', '.foldable .tg',
       '.tool .peek', '.tool .title']) {
       const e = document.querySelector(sel);
       if (!e) { out.push({ sel, missing: true }); continue; }

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.harnessj</groupId>
+        <artifactId>harness-j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../../pom.xml</relativePath>
+    </parent>
+    <artifactId>harness-im</artifactId>
+    <name>harness-j :: im (channel facade)</name>
+    <description>
+        IM 通道契约层（飞书/钉钉/Slack 的公共形状）：纯接口 + 配置值对象 + ServiceLoader 发现入口，
+        零第三方、零实现。任何通道实现都只实现本层接口，核心模块（harness-cli）只面向本层编程，
+        绝不 import d-impl 里的飞书类型 —— 这样「没挂飞书 jar」与「关掉飞书」都只是少一个通道，
+        引擎/审批/Web 端行为逐字节不变（CR-11.3 试金石）。
+    </description>
+    <dependencies>
+        <!-- 刻意零依赖（与 harness-log 同理）：契约必须比任何实现更底层。 -->
+    </dependencies>
+</project>

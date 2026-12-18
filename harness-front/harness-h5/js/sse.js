@@ -6,7 +6,7 @@ import { refreshTail } from './cull.js';
 import { send } from './input.js';
 import { esc } from './md.js';
 import { collapseProcess } from './fold.js';
-import { queueRail } from './rail.js';
+import { markRailStale, queueRail } from './rail.js';
 import { autoScroll, el, startPump, stopPump, syncJumpBtn } from './scroll.js';
 import { loadSessions, pollWaiting } from './session.js';
 import { $, api, state, streamEl } from './state.js';
@@ -133,6 +133,7 @@ function connect() {
           // refreshTail 用落库真值重建了尾轮节点：折叠态由 history 侧默认收起，
           // 但节点身份换了，rail 的摘要缓存靠指纹失配重算，这里显式催一次。
           queueRail();
+          markRailStale();   // 这一轮的"最终回答"变了：索引里那句已过时（面板开着就立刻重取）
           // chip 放在尾轮之后（不在 .wrap.turn 内）：refreshTail() 替换尾轮节点时不会被连带清掉，
           // 也就不需要旧版"append → 重建 → 再 append 一次"的补丁写法。
           const old = $('#done-chip');

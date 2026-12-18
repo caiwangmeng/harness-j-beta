@@ -30,8 +30,7 @@ function ensureTurn() {
   state.turnEl = w;
   scheduleCull();   // 新轮开出来 = 轮数 +1，越界就地折叠（rAF 合并，不额外花帧）
   return w;
-}
-/** 下一条消息开新轮（用户发指令 / 注入指令时调）。 */
+}/** 下一条消息开新轮（用户发指令 / 注入指令时调）。 */
 function beginTurn() {
   state.turnEl = null;
 }

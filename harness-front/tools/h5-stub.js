@@ -35,10 +35,121 @@ const HISTORY = {
 };
 const api = (res, o) => { res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(o)); };
 
+/* ---- STUB_PAGE=1 用的"像真后端"的数据集与裁页 ----
+ * 消息流由 STUB_TURNS（默认 12）轮合成：每轮 = 1 条真提问 + 若干条 observation
+ * （Role=USER 且带 toolCallId，即工具回传）+ 收尾的 assistant 回答。
+ * 这是线上最常见的形态，也是速览缺陷的触发条件：首屏只渲染最新 8 轮，
+ * 一轮里几百条 observation 全都不是"提问"，侧栏就只剩两条 AI。
+ * /api/history 与 /api/rail 都从这一份数据派生，两侧摘要必须一致（前端测试靠它做交叉断言）。 */
+const STUB_TURNS = Number(process.env.STUB_TURNS || 12);
+const MSGS = (() => {
+  const out = [];
+  let seq = 1;
+  for (let t = 1; t <= STUB_TURNS; t++) {
+    out.push({ seq: seq++, role: 'USER', parts: [{ k: 'text', text: `第 ${t} 个提问：请把模块 ${t} 的超时改成可配置` }] });
+    // 一轮里的工具往返：observation 夹在 assistant 之间（真库里就是这个样子）
+    for (let k = 0; k < 3; k++) {
+      out.push({ seq: seq++, role: 'ASSISTANT', parts: [
+        { k: 'reasoning', text: LONG, startMs: 1000, endMs: 4200 },
+        { k: 'tool', callId: `t${t}_${k}`, name: 'bash', arguments: JSON.stringify({ command: `mvn -pl m${t} test -Dk=${k}` }), state: { s: 'completed', output: `模块 ${t} 第 ${k} 次执行完成` } },
+      ], usage: { input: 900 + k, output: 120 } });
+      out.push({ seq: seq++, role: 'USER', toolCallId: `t${t}_${k}`, parts: [{ k: 'text', text: `observation ${t}-${k}：BUILD SUCCESS，耗时 ${300 + k}ms，这是工具回传所以不算一次提问` }] });
+    }
+    out.push({ seq: seq++, role: 'ASSISTANT', parts: [
+      { k: 'text', text: `模块 ${t} 的超时已改为读 config/timeouts.json，并补了回归用例。` },
+    ], usage: { input: 2400, output: 380 } });
+  }
+  return out;
+})();
+const isTurnStart = (m) => m.role === 'USER' && !m.toolCallId;
+
+/** 照后端 pageOf/cutTurns/trimToBytes 的口径切一页：轮边界切、游标严格小于、保尾部。 */
+function pageHistory(q) {
+  const turns = Number(q.get('turns') || 8);
+  const before = Number(q.get('before') || 0);
+  const win = before > 0 ? MSGS.filter((m) => m.seq < before) : MSGS.slice();
+  let cut = 0, from = 0;
+  for (let i = win.length - 1; i >= 0; i--) {
+    if (!isTurnStart(win[i])) continue;
+    if (++cut > turns) { from = i + 1; while (from < win.length && !isTurnStart(win[from])) from++; break; }
+  }
+  const page = cut === 0 ? win : win.slice(Math.min(from, win.length));
+  // STUB_MAXBYTES：照后端 trimToBytes 的口径从页首（最老）丢起，直到总量回到预算内。
+  // 必须能造出"页首是工具回传"的形态 —— 真实会话就是这么触发病症的（字节闸门把提问
+  // 挤到上一页，首屏那一页整页都是 observation，DOM 侧于是算不出任何「你」行）。
+  let out = page;
+  const budget = Number(process.env.STUB_MAXBYTES || 0);
+  if (budget > 0) {
+    let total = 0;
+    for (const m of out) total += Buffer.byteLength(JSON.stringify(m), 'utf8') + 1;
+    let i = 0;
+    while (i < out.length - 1 && total > budget) {
+      total += -Buffer.byteLength(JSON.stringify(out[i]), 'utf8') - 1;
+      i++;
+    }
+    out = out.slice(i);
+  }
+  return {
+    session: q.get('session') || 's1', items: out,
+    newest: out.length ? out[out.length - 1].seq : 0,
+    oldest: out.length ? out[0].seq : 0,
+    hasMore: (win.length > out.length) || (out.length && out[0].seq > 1),
+    turns: out.filter(isTurnStart).length,
+    totalMsgs: MSGS.length, totalTurns: MSGS.filter(isTurnStart).length, maxChars: 4000,
+  };
+}
+
+/** 照后端 railTurns/railLead 的口径压成"一轮一行"（前端测试用它做摘要一致性断言）。 */
+function railLead(s, lead) {
+  const t = String(s || '').trim().replace(/\s+/g, ' ');
+  return t.length <= lead ? t : t.slice(0, lead).replace(/\s+$/, '') + '…';
+}
+function railIndex(q, src) {
+  const list = src || MSGS;
+  const turns = Number(q.get('turns') || 100);
+  const before = Number(q.get('before') || 0);
+  const win = before > 0 ? list.filter((m) => m.seq < before) : list.slice();
+  const rows = [];
+  let cur = null, started = win.length > 0 && isTurnStart(win[0]);
+  // 线上字段名是 t（后端 railTurnJson），这里也用它，避免测试只验形状不验契约
+  for (const m of win) {
+    if (isTurnStart(m)) {
+      if (cur && (cur.q || cur.a || cur.t)) rows.push(cur);
+      cur = { seq: m.seq, q: '', a: '', t: 0 };
+      started = true;
+    } else if (!cur) {
+      cur = { seq: m.seq, cont: 1, q: '', a: '', t: 0 };
+    } else if (!started) cur.cont = 1;
+    if (!cur) continue;
+    for (const p of (m.parts || [])) {
+      if (p.k !== 'text' || p.synthetic) continue;
+      const v = railLead(p.text, 260);
+      if (!v) continue;
+      if (isTurnStart(m) && !cur.q) cur.q = v;
+      if (m.role === 'ASSISTANT') cur.a = v;
+    }
+    cur.t += (m.parts || []).filter((p) => p.k === 'tool').length;
+  }
+  if (cur && (cur.q || cur.a || cur.t)) rows.push(cur);
+  const page = rows.slice(Math.max(0, rows.length - turns));
+  return {
+    session: q.get('session') || 's1', turns: page,
+    oldest: page.length ? page[0].seq : (rows.length ? rows[0].seq : 0),
+    newest: rows.length ? rows[rows.length - 1].seq : 0,
+    hasMore: page.length > 0 && page[0].seq > 1,
+    count: page.length, totalTurns: list.filter(isTurnStart).length, maxChars: 260,
+  };
+}
+
 http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
   const p = u.pathname;
-  if (p === '/api/history') return api(res, HISTORY.items.map((m, i) => ({ ...m, turn: i })));
+  // STUB_PAGE=1 走「分页对象」形态（与真后端一致：items + 游标 + hasMore），默认仍是裸数组
+  // —— 既有的 h5-fold-test 等自测是按裸数组（legacy 路径）写的断言，不改它们的行为。
+  if (p === '/api/history') {
+    if (!process.env.STUB_PAGE) return api(res, HISTORY.items.map((m, i) => ({ ...m, turn: i })));
+    return api(res, pageHistory(u.searchParams));
+  }
   if (p === '/api/page') return api(res, HISTORY);
   if (p === '/api/sessions') return api(res, [{ id: 's1', title: '折叠自测', msgs: 4, tokens: 3600, ts: Date.now(), waiting: false }]);
   // session 必须回显：stats.js 的 loadStats 按 `st.session === state.session` 才落地渲染，
@@ -60,6 +171,20 @@ http.createServer((req, res) => {
   if (p === '/api/ctx') return api(res, { used: 30000, window: 200000 });
   if (p === '/api/asr/status') return api(res, { ok: false });
   if (p === '/api/raw') return api(res, HISTORY.items[1]);
+  // 轮次索引（右缘速览栏）：字段与后端 /api/rail 一致 {seq,cont,q,a,t}，由同一份 MSGS 派生，
+  // 这样"索引摘要 vs DOM 摘要"的一致性断言才有意义（各造一套假数据就只能测个形状）。
+  if (p === '/api/rail') {
+    // STUB_NO_RAIL=1 模拟"老后端没有这个接口"：必须 404，让前端走降级分支
+    if (process.env.STUB_NO_RAIL) {
+      // 逐字照抄真老后端：ServeCommand.handleStatic 对 /api/ 前缀就回这一句
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end('{\"error\":\"no such api\"}');
+    }
+    // 与 /api/history 同形态：裸数组模式下索引必须来自 HISTORY.items（全部轮次都已渲染，
+    // 不该冒出影子条目），分页模式下才用合成的多轮 MSGS。
+    const src = process.env.STUB_PAGE ? null : HISTORY.items;
+    return api(res, railIndex(u.searchParams, src));
+  }
   if (p === '/api/event') { res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }); return; }
   if (p === '/api/health') return api(res, { ok: true });
   let f = path.join(ROOT, p === '/' ? 'index.html' : p);

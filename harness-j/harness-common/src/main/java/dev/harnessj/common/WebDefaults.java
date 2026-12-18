@@ -43,6 +43,39 @@ public final class WebDefaults {
      */
     public static final int DEF_RAW_MAX_BYTES = 512 * 1024;
 
+    // ---- /api/rail（右缘速览栏的全会话轮次索引）[速览全量化方案 §2] ----
+
+    /**
+     * /api/rail 单页返回的轮数。一轮只回「提问首句 + 最终回答首句 + 轮首 seq」三行短文本，
+     * 100 轮也就十几 KB，与 /api/history 一页 256KB 是两个量级 —— 这正是速览能"列全部"的前提：
+     * 索引不进 DOM、不受渲染窗口封顶。
+     */
+    public static final int DEF_RAIL_TURNS = 100;
+    /**
+     * /api/rail 允许的页轮数上限。超过即 clamp，防 {@code turns=99999} 变成全表扫。
+     */
+    public static final int DEF_RAIL_TURNS_MAX = 500;
+    /**
+     * /api/rail 一次扫描的消息条数（比 {@link #DEF_HISTORY_MAX_MSGS} 大一档）。
+     *
+     * <p>索引页要的"轮数"多但"字节"少，按 history 的 240 条切会让一轮几百条工具的会话
+     * 一次只出 1 轮、前端要发几十次请求才凑够一页。取 2000 条：918KB 的 379 条会话一次扫完，
+     * 而 2000 条 × 每条只取头几个字符，序列化后仍在 KB 级。
+     */
+    public static final int DEF_RAIL_MAX_MSGS = 2000;
+    /**
+     * /api/rail 每句话的截断长度（字符）。取 260 与前端 {@code js/rail.js} 的 {@code LEAD} 严格同值：
+     * 两侧喂给同一个 oneLine() 的原料长度一致，"已渲染的轮"与"历史索引行"的摘要才会一模一样。
+     * 后端只做空白折叠 + 截断（压掉 markdown 记号是前端 oneLine() 的活，不两处各写一套）。
+     */
+    public static final int DEF_RAIL_LEAD_CHARS = 260;
+    /**
+     * /api/rail 响应体字节闸门。与 history 同机制（从页首即最老轮丢起、保住最新一轮），
+     * 但预算小得多 —— 索引本就该是"轻"的，超闸门说明这一页轮数太多，丢老的自然由
+     * {@code hasMore} + before 游标下一页取回。
+     */
+    public static final int DEF_RAIL_MAX_PAGE_BYTES = 64 * 1024;
+
     private WebDefaults() {
     }
 }

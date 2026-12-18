@@ -44,6 +44,7 @@ import java.util.concurrent.TimeUnit;
  * POST /api/asr             音频裸字节 → {text}（识别结果只回填输入框，不进消息历史）
  * POST /sessions {title?}   新建会话
  * GET  /api/history?session=&turns=&before=  分页历史（按轮切，长字段截断并标 cut/rawLen；turns 默认 8，before 为游标 seq）
+ * GET  /api/rail?session=&turns=&before=  右缘速览栏的全会话轮次索引（一轮一行：提问首句/最终回答首句/轮首 seq；不渲染正文）
  * GET  /api/raw?session=&seq=    单条消息原文（截断视图点「展开全文/完整 diff」时按 seq 回源）
  * POST /run {session,prompt,thinking?} 空闲→开跑 started:true；运行中→落库注入 injected:true（引擎下一轮转向）
  * GET  /status?session=      {busy, thinking} —— 页面刷新后恢复按钮状态
@@ -262,6 +263,143 @@ public final class ServeCommand {
         if (cut < 0) return asc;
         while (cut < asc.size() && !asc.get(cut).turnStart()) cut++;
         return asc.subList(Math.min(cut, asc.size()), asc.size());
+    }
+
+    /**
+     * 速览栏的一轮索引行。[速览全量化 §2]
+     *
+     * @param seq  该轮首条消息的游标（前端据此与 DOM 里的 {@code .wrap.turn[data-seq]} 对齐、
+     *             并作为"点击定位时还差几页"的判断依据）
+     * @param cont 窗口头部那条"上一轮的尾巴"（本轮的 USER 在更早的页里）—— 与前端
+     *             {@code buildTurns} 的「⤒ 上文续」同一判据，缺提问行只缺一条，不该整行丢失
+     * @param q    用户提问的首段摘要（可空：纯 observation 开头的续轮）
+     * @param a    模型最终回答的首段摘要（可空：整轮只有推理与工具调用、没有定稿答案）
+     * @param tools 该轮的工具调用次数（索引行上的体量提示，也是"这轮干了活"的凭据）
+     */
+    record RailTurn(long seq, boolean cont, String q, String a, int tools) {
+    }
+
+    /**
+     * 一页轮次索引的裁页结论（与 {@link HistoryPage} 同一套设计理由：最容易静默出错的
+     * 是游标与 hasMore，必须能在单测里直接断言）。
+     *
+     * @param items   本页要发出去的索引行（升序，可能少于入参）
+     * @param oldest  本页最小轮首 seq（下一页的 before 游标）；空页回入参窗口的首 seq，
+     *                <b>绝不能回 0</b> —— 0 在前端等于"从最新一条取"，会让续拉原地打转
+     * @param newest  最新一轮的轮首 seq
+     * @param hasMore 库里是否还有更早的轮次
+     */
+    record RailPage(List<RailTurn> items, long oldest, long newest, boolean hasMore) {
+    }
+
+    /**
+     * 由「索引行 + 消息窗口 + 页轮数」裁出一页索引。[速览全量化 §2]
+     *
+     * <p>两道闸：① 按轮数切（取最近 turns 行）；② 按字节切（{@link #trimToBytes} 从页首即最老
+     * 那行丢起）。顺序必须是先轮数后字节 —— 先按字节算的话，早已被 turns 排除的最老那些行
+     * 会白白吃掉预算，把本该发出去的一起裁没。
+     *
+     * @param win 原始消息窗口（用于判断是否已摸到库底），可为 null
+     */
+    static RailPage railPageOf(List<RailTurn> rows, List<dev.harnessj.schema.Seq> win, int turns) {
+        List<RailTurn> all = rows == null ? List.of() : rows;
+        // seq 从 1 起（StoreDefaults.DEF_SEQ_START）：窗口首条就是 1 → 已摸到库底，
+        // 此时不能再报 hasMore，否则前端白翻一页并撞上熔断提示。
+        boolean reachedFloor = win == null || win.isEmpty() || win.get(0).value() <= 1;
+        int from = Math.max(0, all.size() - turns);
+        boolean hasMore = from > 0 || !reachedFloor;
+        List<RailTurn> page = all.subList(from, all.size());
+        List<String> jsons = new ArrayList<>(page.size());
+        for (RailTurn r : page) jsons.add(railTurnJson(r));
+        int drop = trimToBytes(jsons, WebDefaults.DEF_RAIL_MAX_PAGE_BYTES);
+        if (drop > 0) {
+            page = page.subList(drop, page.size());
+            hasMore = true;   // 被裁掉的行不是不存在，靠 before 下一页取回
+        }
+        // 整页被闸门裁空（前一行不可能发生：trimToBytes 至少留一条），兜底仍取首行 seq
+        long oldest = page.isEmpty() ? (all.isEmpty() ? 0 : all.get(0).seq()) : page.get(0).seq();
+        long newest = all.isEmpty() ? 0 : all.get(all.size() - 1).seq();
+        return new RailPage(page, oldest, newest, hasMore);
+    }
+
+    /** 索引行的 JSON：只用 jsonStr() 正式转义（提问里常有引号/换行/中文，裸拼会打红接口）。 */
+    static String railTurnJson(RailTurn r) {
+        return "{\"seq\":" + r.seq()
+                + (r.cont() ? ",\"cont\":1" : "")
+                + ",\"q\":" + jsonStr(r.q())
+                + ",\"a\":" + jsonStr(r.a())
+                + ",\"t\":" + r.tools() + "}";
+    }
+
+    /**
+     * 把升序消息流压成"一轮一行"的速览索引。[速览全量化 §2]
+     *
+     * <p>为什么在后端算而不是让前端把历史全翻一遍：速览的条目数必须与"已渲染轮数"解耦，
+     * 否则 §4.2 的分页窗口一生效，速览就只剩首屏那 8 轮（用户报的现象）。前端翻完所有页
+     * 能把速览补全，但那是拿"首屏卡顿"换"侧栏完整"——正是这次方案要否掉的取舍。
+     *
+     * <p>摘要口径刻意只做"折叠空白 + 截前 {@code maxChars} 字符"，与前端 {@code js/rail.js}
+     * 喂给 {@code oneLine()} 的原料（{@code slice()} 取气泡 textContent 前 260 字）保持一致：
+     * markdown 记号的剥离只在前端一处实现，两边才不会算出两句话。
+     *
+     * @param asc      {@code pageMessages} 的产物（升序）
+     * @param maxChars 每句话的截断长度（{@code WebDefaults.DEF_RAIL_LEAD_CHARS}）
+     * @return 升序轮列表；输入为空返回空列表
+     */
+    static List<RailTurn> railTurns(List<dev.harnessj.schema.Seq> asc, int maxChars) {
+        List<RailTurn> out = new ArrayList<>();
+        if (asc == null || asc.isEmpty()) return out;
+        int lead = maxChars <= 0 ? WebDefaults.DEF_RAIL_LEAD_CHARS : maxChars;
+        long seq = asc.get(0).value();
+        StringBuilder q = new StringBuilder(), a = new StringBuilder();
+        int tools = 0;
+        boolean started = asc.get(0).turnStart(), cont = false;
+        for (dev.harnessj.schema.Seq s : asc) {
+            if (s.turnStart()) {
+                if (q.length() > 0 || a.length() > 0 || tools > 0) out.add(new RailTurn(seq, cont, q.toString(), a.toString(), tools));
+                seq = s.value();
+                q.setLength(0);
+                a.setLength(0);
+                tools = 0;
+                cont = false;
+                started = true;
+            } else if (!started) {
+                cont = true;     // 页首是上一页那轮的尾巴：本轮的 USER 在更早处
+            }
+            Message m = s.message();
+            if (m == null) continue;
+            boolean userAsk = m.role() == Message.Role.USER && !m.isObservation();
+            for (dev.harnessj.schema.Part p : m.parts()) {
+                if (!(p instanceof dev.harnessj.schema.Part.Text t) || t.synthetic()) continue;
+                String v = railLead(t.text(), lead);
+                if (v.isEmpty()) continue;
+                if (userAsk && q.length() == 0) q.append(v);
+                else if (m.role() == Message.Role.ASSISTANT) { a.setLength(0); a.append(v); }  // 反复覆盖，留最后一条
+            }
+            tools += m.toolCalls().size();
+        }
+        if (q.length() > 0 || a.length() > 0 || tools > 0) out.add(new RailTurn(seq, cont, q.toString(), a.toString(), tools));
+        return out;
+    }
+
+    /** 折叠连续空白后截到 lead 字符；被截时补省略号，让索引行一眼看出"这是节选"。 */
+    static String railLead(String raw, int lead) {
+        if (raw == null) return "";
+        String t = raw.strip().replaceAll("\\s+", " ");
+        if (t.length() <= lead) return t;
+        return t.substring(0, lead).stripTrailing() + "…";
+    }
+
+    /** turns 参数（/api/rail 与 /api/history 同规则，只是上限更高：索引行本就极轻）。 */
+    static int clampRailTurns(String raw) {
+        int v;
+        try {
+            v = raw == null || raw.isBlank() ? WebDefaults.DEF_RAIL_TURNS : Integer.parseInt(raw.strip());
+        } catch (NumberFormatException bad) {
+            return WebDefaults.DEF_RAIL_TURNS;
+        }
+        if (v <= 0) return WebDefaults.DEF_RAIL_TURNS;
+        return Math.min(v, WebDefaults.DEF_RAIL_TURNS_MAX);
     }
 
     /**
@@ -755,6 +893,44 @@ public final class ServeCommand {
                 log.debug("/api/history 截断生效 sid={} fields={} maxRawLen={} 阈值={}",
                         sid, cut[0], cut[1], WebDefaults.DEF_HISTORY_MAX_CHARS);
             }
+            json(ex, 200, body);
+        });
+
+        // 右缘速览栏的「全会话轮次索引」：一轮一行（提问首句 + 最终回答首句 + 轮首 seq）。
+        // 与 /api/history 的分工：那边是"渲染用的正文页"（受轮数/条数/字节三道闸，一页 8 轮），
+        // 这边是"索引"（一轮几行短文本、2000 条消息扫一次），所以速览能列出全部轮次，
+        // 而不必把整条历史灌进 DOM。见 历史迭代/速览全量索引-实施方案。
+        server.createContext("/api/rail", ex -> {
+            String sid = query(ex, "session");
+            if (sid == null || sid.isBlank() || app.store().session(sid).isEmpty()) {
+                json(ex, 404, "{\"ok\":false,\"error\":\"会话不存在\"}");
+                return;
+            }
+            int turns = clampRailTurns(query(ex, "turns"));
+            long before = clampCursor(query(ex, "before"));
+            long t0 = System.currentTimeMillis();
+            List<dev.harnessj.schema.Seq> win =
+                    app.store().pageMessages(sid, before, WebDefaults.DEF_RAIL_MAX_MSGS);
+            RailPage p = railPageOf(railTurns(win, WebDefaults.DEF_RAIL_LEAD_CHARS), win, turns);
+            List<RailTurn> rows = p.items();
+            int kept = rows.size();
+            StringBuilder sb = new StringBuilder("{\"session\":").append(jsonStr(sid))
+                    .append(",\"turns\":[");
+            for (int i = 0; i < kept; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(railTurnJson(rows.get(i)));
+            }
+            sb.append("],\"oldest\":").append(p.oldest())
+                    .append(",\"newest\":").append(p.newest())
+                    .append(",\"hasMore\":").append(p.hasMore())
+                    .append(",\"count\":").append(kept)
+                    .append(",\"totalTurns\":").append(app.store().turnCount(sid))
+                    .append(",\"maxChars\":").append(WebDefaults.DEF_RAIL_LEAD_CHARS)
+                    .append('}');
+            String body = sb.toString();
+            log.info("/api/rail sid={} before={} turns={} → rows={} 扫描={} bytes={} hasMore={} ms={}",
+                    sid, before, turns, kept, win.size(), utf8Len(body), p.hasMore(),
+                    System.currentTimeMillis() - t0);
             json(ex, 200, body);
         });
 
