@@ -41,7 +41,20 @@ http.createServer((req, res) => {
   if (p === '/api/history') return api(res, HISTORY.items.map((m, i) => ({ ...m, turn: i })));
   if (p === '/api/page') return api(res, HISTORY);
   if (p === '/api/sessions') return api(res, [{ id: 's1', title: '折叠自测', msgs: 4, tokens: 3600, ts: Date.now(), waiting: false }]);
-  if (p === '/api/stats') return api(res, { turns: 2, input: 3600, output: 920, cacheRead: 0, cacheWrite: 0, hit: 40, model: 'claude-x' });
+  // session 必须回显：stats.js 的 loadStats 按 `st.session === state.session` 才落地渲染，
+  // 不回显就让顶栏计量条永远空着（真实后端 ServeCommand 也是这么做的）。
+  // 数字刻意给大（输入 1.2M / 缓存读 38 万），否则测不出"千分位数字把命中率挤成 …"这一档。
+  if (p === '/api/stats') return api(res, {
+    session: u.searchParams.get('session') || 's1',
+    turns: 12, input: 128640, output: 24980, cacheRead: 382140, cacheWrite: 41200,
+    // STUB_HIT=-1 起一份：验"本会话还没有命中率"时顶栏也不能被裁（新会话首屏就是这个态）
+    hit: Number(process.env.STUB_HIT != null ? process.env.STUB_HIT : 40), model: 'claude-x',
+    // ctx 字段口径照后台 ContextMeter（见 js/ctx.js 顶部注释）：不带上它就只是 "—" 空态，
+    // 顶栏上下文那一档分级（窄屏隐藏 used/limit 绝对值）就测不到。
+    ctx: { known: true, used: 68240, limit: 200000, anchorTokens: 61000, delta: 7240,
+      deltaChars: 21400, ratio: 0.338, watermark: 160000, guarded: 8320, messages: 42,
+      phase: 'measured', estimated: false },
+  });
   if (p === '/api/pending') return api(res, { approvals: [], questions: [] });
   if (p === '/api/waiting') return api(res, { waiting: [] });
   if (p === '/api/ctx') return api(res, { used: 30000, window: 200000 });

@@ -9,7 +9,7 @@ import { resetRail } from './rail.js';
 import { loadSessions, pollWaiting, waiting } from './session.js';
 import { connect, setRunning } from './sse.js';
 import { $, api, state, streamEl } from './state.js';
-import { ZERO, loadStats, renderThink } from './stats.js';
+import { ZERO, loadStats, renderStats, renderThink } from './stats.js';
 import { addNote } from './turn.js';
 import { loadWorkdir, renderWorkdir } from './workdir.js';
 
@@ -56,7 +56,8 @@ async function delSession(id) {
     resetRail();   // 速览条目同理：不清就会指着已删会话的游离气泡，点了没反应
     if (state.topIO) { state.topIO.disconnect(); state.topIO = 0; }
     $('#crumb').textContent = '选择或新建会话';
-    $('#stats').textContent = '';
+    state.stats = Object.assign({}, ZERO);
+    renderStats();   // 零值 + 「命中 —」占位，别把整块抹掉让顶栏跳位
     state.ctx = null;
     renderCtx();
   }
@@ -72,6 +73,7 @@ async function selectSession(id) {
   inp.value = drafts.get(id) || '';
   growInput();
   state.stats = Object.assign({}, ZERO);
+  renderStats();       // 先把计量条归零：否则切会话期间显示的还是上一个会话的数字
   state.statsAt = 0;
   state.ctx = null;         // 快照随会话走：先清空，loadStats(true) 立刻读回该会话的真值
   renderCtx();

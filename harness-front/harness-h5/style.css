@@ -95,10 +95,52 @@ body {
 #sidebar {
   width: 250px; min-width: 250px; background: var(--panel);
   border-right: 1px solid var(--border); display: flex; flex-direction: column;
+  transition: width .16s ease, min-width .16s ease;
 }
 .brand { padding: 16px 16px 10px; font-weight: 700; font-size: 15px; letter-spacing: .3px; }
 .brand em { color: var(--dim); font-style: normal; font-weight: 400; font-size: 11px; display: block; }
 .brand .dot { color: var(--accent); }
+/* 侧栏收放按钮（行为见 js/ui.js） */
+.side-toggle {
+  float: right; margin: -2px -6px 0 0; width: 22px; height: 22px; line-height: 20px;
+  border: 1px solid var(--border); border-radius: 6px; background: transparent;
+  color: var(--muted); font: 13px/1 var(--mono); cursor: pointer; padding: 0;
+}
+.side-toggle:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft-bg); }
+/* 收起态：250px → 52px 的一条窄栏，只留「展开 / 新会话 / 连接」三个竖排入口。
+ * 刻意不用 .hidden 把子节点逐个 display:none —— 会话项、待办、角标都靠 innerHTML
+ * 反复重写，隐藏期间仍在被更新，展开即真值，不会停在旧画面上。 */
+#app.side-off #sidebar { width: 52px; min-width: 52px; }
+#app.side-off .brand { padding: 12px 6px 8px; font-size: 0; text-align: center; }
+/* 窄栏里 logo 得有字（.dot 原本是空 span，靠字号继承才可见），标题整段隐去 */
+#app.side-off .brand .dot::before { content: "⌁"; font-size: 15px; }
+#app.side-off .brand em { display: none; }
+#app.side-off .side-toggle { float: none; display: block; margin: 4px auto 0; }
+#app.side-off .new-btn { margin: 2px 8px 8px; padding: 7px 0; font-size: 15px; }
+#app.side-off .sessions { padding: 0 6px; }
+/* 会话条目塌成 26px 色块：当前会话高亮、在等你的会话带角标色，
+   滚过哪几个会话在等就还在窄栏上看得见，只是不显示标题 */
+#app.side-off .sess { padding: 0; height: 26px; margin-bottom: 4px; overflow: hidden;
+  display: flex; align-items: center; justify-content: center; }
+#app.side-off .sess .ttl { flex: none; }
+#app.side-off .sess .ttl .nm { display: none; }
+#app.side-off .sess .ttl::before { content: "●"; font-size: 9px; color: var(--faint); }
+#app.side-off .sess.active .ttl::before { color: var(--accent); }
+#app.side-off .sess .stat, #app.side-off .sess .ren, #app.side-off .sess .del { display: none; }
+/* 角标文案（"2 问·1 批"）在 26px 里放不下，收起态压成一个点，颜色仍分提问/审批 */
+#app.side-off .sess .wait { padding: 0; width: 7px; height: 7px; line-height: 7px;
+  border-radius: 50%; font-size: 0; overflow: hidden; border-width: 0; background: var(--warn); }
+#app.side-off .sess .wait.q { background: var(--secondary); }
+#app.side-off .todos-panel { display: none; }   /* 待办是内容面板，窄栏放不下，整块让位 */
+#app.side-off .side-foot { padding: 8px 4px; text-align: center; font-size: 0; }
+/* 连接状态在窄栏只剩那颗 ●：#conn 的文字（"● 连接中…"）是 HTML 里的裸文本节点，
+ * sse.js 只切 .on/.off 类名不改文本，所以这里用 font-size:0 压掉原文、再靠 ::before
+ * 重画一颗点 —— 颜色仍由 .on/.off 继承，链路断没断一眼可辨。
+ * 同理，「在等你」提示与 orphan 长文案在 52px 里会撑成一堆换行，收起态直接让位
+ * （展开即恢复；窄栏上的会话色点已经表达了"有会话在等你"）。 */
+#app.side-off #conn { font-size: 0; display: inline-block; line-height: 16px; }
+#app.side-off #conn::before { content: "●"; font-size: 12px; }
+#app.side-off .waiting-hint { display: none; }
 .new-btn {
   margin: 6px 12px 10px; padding: 8px; border-radius: 8px; cursor: pointer;
   background: transparent; color: var(--accent); border: 1px dashed var(--accent-line); font-size: 13px;
@@ -149,12 +191,45 @@ body {
   color: var(--muted); font: 11px var(--mono); cursor: pointer; padding: 3px 8px; white-space: nowrap; }
 .rv-btn:hover:not(:disabled) { background: var(--accent-soft-bg); color: var(--accent); border-color: var(--accent); }
 .rv-btn:disabled { opacity: .38; cursor: not-allowed; }
-.stats { font: 12px var(--mono); color: var(--dim); margin-left: auto; padding-left: 14px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.stats .hit { font-weight: 600; }
+/* 计量条：命中率必须永远可见，故拆成两段 ——
+ * .st-tok（数字，可缩可裁）+ .st-lb/.hit（命中，flex:none 绝不参与抢宽）。
+ * 旧写法是一整行文本 + text-overflow:ellipsis，窗口一窄就正好把最右边的
+ * 「缓存命中率 85%」裁成 "…"，而这恰恰是最该盯的指标。
+ * 数字统一走 fmtK（12.3k / 1.2M），精确千分位值放各自 title 悬停可查。 */
+.stats { display: inline-flex; align-items: center; gap: 7px; font: 12px var(--mono);
+  color: var(--dim); margin-left: auto; padding-left: 14px; white-space: nowrap; min-width: 0; }
+.stats .st-tok { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+.stats .m { display: inline-flex; align-items: baseline; gap: 3px; flex: none; }
+/* 标签压淡一档但不到 --faint：那色在 12px 等宽小字上对比度掉到 4.3:1，
+ * 低于原 .stats(--dim) 的 4.7。用 --muted(#8b8b94) 与 .ctx-lb 同一口径，读得清也仍在后退。 */
+.stats .m .lf, .stats .m .lm { color: var(--muted); }
+.stats .m .lm { display: none; }
+.stats .st-lb { color: var(--muted); flex: none; }
+/* 命中率定宽右对齐："40%" 与占位 "—" 差着十几 px，不锚定就会每轮刷新把整条
+ * 计量条往左右拽（顶栏抖动）。 */
+.stats .hit { font-weight: 600; flex: none; min-width: 2.6em; text-align: right; }
 .stats .hit.good { color: var(--accent2); }
 .stats .hit.bad { color: var(--err); }
 .stats .hit.na { color: var(--muted); font-weight: 400; }
+
+/* ---------- 顶栏宽度分级：窄下去的顺序是「先砍路径 → 再砍长标签 → 再砍次要指标」，
+ * 上下文百分比与缓存命中率任何一档都保留（它们是要一眼看到的健康度）。 ---------- */
+@media (max-width: 1240px) {
+  .stats .m .lf { display: none; }          /* 缓存读 → 读 */
+  .stats .m .lm { display: inline; }
+  .ctx .ctx-tok { display: none; }          /* 只留 上下文 34% + 进度条 */
+  .rv-btn .rv-lb { display: none; }         /* ↺ 撤销改动 → ↺ */
+  .wd { max-width: 32%; }
+}
+@media (max-width: 1020px) {
+  .stats .st-cw, .stats .st-n { display: none; }   /* 缓存写/轮次退场，title 里仍在 */
+  .wd { max-width: 26%; }
+}
+@media (max-width: 820px) {
+  .wd { display: none; }
+  .stats .st-cr { display: none; }
+  .top-right { gap: 10px; }
+}
 
 /* ---------- 上下文窗口仪表（数值全部出自后台 ContextMeter，页面只做除法与上色） ---------- */
 .top-right { display: flex; align-items: center; gap: 14px; margin-left: auto; min-width: 0; }

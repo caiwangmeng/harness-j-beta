@@ -19,6 +19,7 @@ const state = {
   raf: 0,
   stats: { turns: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, prompt: 0, hit: -1 },
   ctx: null,           // 上下文窗口快照（后台 ContextMeter 出数，见 /api/stats 的 ctx 与 ContextWindow 事件）
+  sideCollapsed: false, // 左侧会话栏收起（只留一条窄按钮栏）——真值在 localStorage，见 js/ui.js
   statsAt: 0,
   model: '',
   thinking: false,

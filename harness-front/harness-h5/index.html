@@ -4,13 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>harness-j · Agent Console</title>
-<link rel="stylesheet" href="style.css?v=26">
+<link rel="stylesheet" href="style.css?v=27">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⌁</text></svg>">
 </head>
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand"><span class="dot"></span> harness-j <em>Agent Console</em></div>
+    <div class="brand"><span class="dot"></span> harness-j <em>Agent Console</em>
+      <!-- 侧栏收放入口。放在 brand 行右端：它属于 chrome（外壳）而不是会话数据，
+           收起后整条侧栏只剩这一列按钮，它就是唯一入口。 -->
+      <button id="sideToggle" class="side-toggle" type="button" aria-controls="sidebar"
+              title="收起会话栏（仅保留侧边按钮，可 ⌘/Ctrl+B）">«</button>
+    </div>
     <button id="newSession" class="new-btn">＋ 新会话</button>
     <div id="sessions" class="sessions"></div>
     <div id="todos" class="todos-panel hidden"></div>
@@ -30,7 +35,7 @@
       </div>
       <div class="top-right">
         <button id="revert" class="rv-btn" disabled
-                title="撤销最近一轮的文件改动（影子 git 快照）。只动本会话用 edit/write 改过的文件，你自己的文件不受影响">↺ 撤销改动</button>
+                title="撤销最近一轮的文件改动（影子 git 快照）。只动本会话用 edit/write 改过的文件，你自己的文件不受影响">↺ <span class="rv-lb">撤销改动</span></button>
         <div class="ctx na" id="ctx" title="上下文窗口占用（数值出自后台 ContextMeter，页面只换算与上色）"></div>
         <div class="stats" id="stats"></div>
       </div>
@@ -85,6 +90,6 @@
 <!-- 单文件 app.js 已按分区拆成 ES Module（18 个，见 js/）。
      后端 ServeCommand.handleStatic 按 webDir 任意路径取文件、.js→text/javascript 且 no-cache，
      所以无需构建、无需 bundle；入口 js/main.js 负责 boot。 -->
-<script type="module" src="js/main.js?v=28"></script>
+<script type="module" src="js/main.js?v=29"></script>
 </body>
 </html>

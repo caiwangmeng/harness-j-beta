@@ -20,6 +20,7 @@
  *   workdir.js  工作目录指定与会话改名
  *   session.js  会话列表 + 跨会话「在等你」角标 + 标题闪烁
  *   revert.js   撤销改动 / 删除会话 / 切换会话
+ *   ui.js       外壳 chrome：侧栏收起/展开（状态持久化 + 快捷键）
  *   mic.js      语音输入采集与回填
  *   input.js    输入框自增高 + send()
  *   main.js     事件绑定 + boot（本文件）
@@ -41,8 +42,9 @@ import { stick } from './scroll.js';
 import { baseTitle, loadSessions, paintTitle, pollWaiting, startWaitPoll } from './session.js';
 import { connect, setRunning } from './sse.js';
 import { $, api, state, streamEl } from './state.js';
-import { THINK_KEY, renderThink, setThinking } from './stats.js';
+import { THINK_KEY, renderStats, renderThink, setThinking } from './stats.js';
 import { addNote, finalizeBubble, finalizeThinking } from './turn.js';
+import { initSidebar } from './ui.js';
 import { setWorkdir } from './workdir.js';
 
 /* ---------------- 绑定 ---------------- */
@@ -97,6 +99,8 @@ document.addEventListener('click', (e) => {
   try { state.thinking = localStorage.getItem(THINK_KEY) === '1'; } catch (e) {}
   renderThink();
   renderCtx();            // 先占位（"—"），loadStats/loadSessions 再填真值
+  renderStats();          // 计量条同样先落一套零值：首帧就定宽，真值回来时不会把顶栏挤得跳位
+  initSidebar();          // 侧栏收起态要在首帧就定下来，否则窄屏先闪一下完整侧栏
   initRail();             // 右缘速览栏：绑事件 + 首帧建条目（loadSessions 之后会自动补）
   asrStatus().then(paintMic);
   connect();

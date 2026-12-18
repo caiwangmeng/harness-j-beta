@@ -1,7 +1,7 @@
 /* harness-j H5 · 由 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价 */
 
 import { $, api, state } from './state.js';
-import { fmtTok } from './stats.js';
+import { fmtK, fmtTok } from './stats.js';
 
 /* ---------------- 上下文窗口仪表 ----------------
  * 口径全在后台（harness-context/ContextMeter）：used = 最近一次实测 prompt 三桶（锚点）+ 锚点后新增文本
@@ -11,12 +11,8 @@ import { fmtTok } from './stats.js';
 const CTX_WARN = 70;                  // 占窗口 ≥70% 转黄
 const CTX_BAD = 90;                   // ≥90% 转红
 const ctxCls = (p) => (p >= CTX_BAD ? 'bad' : p >= CTX_WARN ? 'warn' : '');
-const fmtK = (n) => {
-  const v = Math.max(0, Math.round(n || 0));
-  if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
-  if (v >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
-  return String(v);
-};
+/* fmtK（k/M 缩写）已上移到 stats.js —— 顶栏计量与上下文仪表共用一套口径，
+   此处仅 re-export，保持既有 import { fmtK } from './ctx.js' 的调用方不破。 */
 /* 百分比：-1 = 未知（模型没声明窗口 / 还没有快照）。未知绝不当 0% 显示。 */
 const ctxPct = (c) => (c && c.known !== false && c.limit > 0) ? c.used * 100 / c.limit : -1;
 const ctxChip = (c) => {
