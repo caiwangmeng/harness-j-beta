@@ -22,6 +22,7 @@
         <slf4j.version>2.0.16</slf4j.version>
         <sqlite.version>3.45.3.0</sqlite.version>
         <junit.version>5.10.2</junit.version>
+        <feishu.version>2.9.0</feishu.version>
     </properties>
 
     <dependencyManagement>
@@ -64,6 +65,16 @@
                 <groupId>org.xerial</groupId>
                 <artifactId>sqlite-jdbc</artifactId>
                 <version>${sqlite.version}</version>
+            </dependency>
+
+            <!-- IM 通道实现（仅 d-impl/harness-im-feishu 使用；SDK jar 走外挂 classpath，
+                 不进 harness-cli 的 fat jar）。含 LarkChannel/WebSocket 长连接能力，2.7.x 起提供。
+                 传递依赖（guava/gson/httpclient/shaded-protobuf）只随该外挂 jar 存在，
+                 未启用飞书时完全不进运行时 classpath。 -->
+            <dependency>
+                <groupId>com.larksuite.oapi</groupId>
+                <artifactId>oapi-sdk</artifactId>
+                <version>${feishu.version}</version>
             </dependency>
 
             <!-- 测试期（scope=test，不进产物）。 -->

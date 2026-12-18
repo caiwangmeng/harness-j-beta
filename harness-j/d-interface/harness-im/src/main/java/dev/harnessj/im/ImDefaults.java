@@ -1,0 +1,79 @@
+package dev.harnessj.im;
+
+/**
+ * IM 通道层的内置常量（对齐 {@code dev.harnessj.probe.ProbeDefaults} 的落位习惯）。
+ *
+ * <p>刻意放在契约层：实现层（飞书/钉钉…）与装配层（harness-cli）都要读这些键名与阈值，
+ * 写死两处必然漂移。本类零依赖、纯常量，符合 d-interface 的「纯 JDK」门禁。
+ */
+public final class ImDefaults {
+
+    private ImDefaults() {
+    }
+
+    // ---------- 配置键（扁平 Map 的 key，装配层从 JSON/env 取好后交进来） ----------
+
+    public static final String KEY_ENABLED = "enabled";
+    public static final String KEY_APP_ID = "app_id";
+    public static final String KEY_APP_SECRET = "app_secret";
+    public static final String KEY_TRANSPORT = "transport";
+    public static final String KEY_DOMAIN = "domain";
+    public static final String KEY_VERIFICATION_TOKEN = "verification_token";
+    public static final String KEY_ENCRYPT_KEY = "encrypt_key";
+    public static final String KEY_DM_MODE = "dm_mode";
+    public static final String KEY_DM_ALLOWLIST = "dm_allowlist";
+    public static final String KEY_GROUP_ALLOWLIST = "group_allowlist";
+    public static final String KEY_REQUIRE_MENTION = "require_mention";
+    public static final String KEY_RESPOND_TO_MENTION_ALL = "respond_to_mention_all";
+    public static final String KEY_SERIALIZE_CHAT = "serialize_chat";
+    public static final String KEY_HISTORY_TURNS = "history_turns";
+    public static final String KEY_SESSION_LIST_LIMIT = "session_list_limit";
+    public static final String KEY_PENDING_POLL_SECONDS = "pending_poll_seconds";
+    public static final String KEY_TEXT_CHUNK_CHARS = "text_chunk_chars";
+    public static final String KEY_STREAM_THROTTLE_MS = "stream_throttle_ms";
+    public static final String KEY_STREAM_THROTTLE_CHARS = "stream_throttle_chars";
+    public static final String KEY_STREAM_INITIAL_TEXT = "stream_initial_text";
+    public static final String KEY_SHARE_WEB_SESSIONS = "share_web_sessions";
+
+    // ---------- 环境变量兜底（排障时不想改配置文件也能临时接上） ----------
+
+    public static final String ENV_ENABLED = "HARNESS_FEISHU";
+    public static final String ENV_APP_ID = "HARNESS_FEISHU_APP_ID";
+    public static final String ENV_APP_SECRET = "HARNESS_FEISHU_APP_SECRET";
+    public static final String ENV_CONFIG = "HARNESS_FEISHU_CONFIG";
+
+    // ---------- 默认值 ----------
+
+    /** 长连接：本机没有公网/HTTPS 域名，webhook 模式需要内网穿透，故默认走 ws。 */
+    public static final String DEF_TRANSPORT = "websocket";
+    /** 与 harness-h5 的 SDK 约定一致（飞书国内域名）。 */
+    public static final String DEF_DOMAIN = "https://open.feishu.cn";
+    /** 单聊默认放开，群聊默认不响应（{@link #KEY_REQUIRE_MENTION} 另管群里要不要 @）。 */
+    public static final String DEF_DM_MODE = "open";
+    /** /history 默认给的轮数：飞书没有滚动列表，一次推太多会被自动分片成刷屏消息。 */
+    public static final int DEF_HISTORY_TURNS = 3;
+    /** 会话列表卡片最多列几条。 */
+    public static final int DEF_SESSION_LIST_LIMIT = 12;
+    /**
+     * 待办兜底轮询周期（秒）。PermissionAsked 只在事件流里推一次、错过不重送
+     * （{@code ApprovalManager} 类注释同义），IM 侧没有 SSE 重连，只能定时扫。
+     */
+    public static final int DEF_PENDING_POLL_SECONDS = 45;
+    /** 飞书单条文本上限约 30KB，留足余量给分片与转义。 */
+    public static final int DEF_TEXT_CHUNK_CHARS = 3500;
+    /** 流式 patch 同一条消息的最小间隔：太密会被开放平台限流（表现为消息卡在「思考中」）。 */
+    public static final int DEF_STREAM_THROTTLE_MS = 600;
+    /** 流式 patch 的最小字符增量，与 {@link #DEF_STREAM_THROTTLE_MS} 二者先到先推。 */
+    public static final int DEF_STREAM_THROTTLE_CHARS = 120;
+    public static final String DEF_STREAM_INITIAL_TEXT = "🤔 已收到，正在处理…";
+    /** 卡片里工具调用/输出的展示宽度（比 Web 端更窄：手机屏）。 */
+    public static final int DEF_CARD_LINE_CHARS = 200;
+    /** 审批卡片里 resource 的截断长度。 */
+    public static final int DEF_CARD_RESOURCE_CHARS = 600;
+    /** 审批卡片里 reason 的截断长度。 */
+    public static final int DEF_CARD_REASON_CHARS = 300;
+    /** 会话 id 前缀：IM 侧新建的会话在 Web 列表里要能被认出来（且与 sub-* 子会话区分）。 */
+    public static final String SESSION_PREFIX = "fs-";
+    /** chat→session 映射文件名（落在 .harness 数据目录，跨重启复用同一会话）。 */
+    public static final String BINDING_FILE = "im-bindings.properties";
+}

@@ -24,8 +24,12 @@ public final class ReminderInjector {
             "\\b(curl|wget|git|mvn|gradle|npm|pnpm|yarn|pip3?|python3?|node|java|docker|ssh|nc|make|ls|find|grep|sed|awk|brew)\\b");
     private static final java.util.regex.Pattern HOST = java.util.regex.Pattern.compile(
             "https?://([A-Za-z0-9.\\-]+)");
-    private static final java.util.regex.Pattern CMD_FIELD = java.util.regex.Pattern.compile(
-            "\"command\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+    /**
+     * 参与「动词+host」归一的命令体上限。VERB/HOST 两个模式实测到 200 万字符都不炸
+     * （循环体内是单一字符类，无分支可回溯），这道闸是防御性的：真实 heredoc 动辄几十 KB，
+     * 而归一只需要命令开头那几个 token。
+     */
+    static final int NORMALIZE_CAP = 4096;
     private final Map<String, Integer> consecutiveFailures = new ConcurrentHashMap<>();
 
     /**
@@ -57,12 +61,78 @@ public final class ReminderInjector {
     static String normalize(String toolName, String args) {
         String raw = normalizeArgs(args);
         if (!ToolNames.BASH.equals(toolName)) return raw;
-        java.util.regex.Matcher cm = CMD_FIELD.matcher(raw);
-        String cmd = cm.find() ? cm.group(1) : raw;
+        String cmd = scanCommandField(raw);
+        if (cmd == null) cmd = raw;
+        if (cmd.length() > NORMALIZE_CAP) cmd = cmd.substring(0, NORMALIZE_CAP);
         java.util.regex.Matcher v = VERB.matcher(cmd);
-        String verb = v.find() ? v.group(1) : cmd.split("\\s")[0];
+        String verb = v.find() ? v.group(1) : firstToken(cmd);
         java.util.regex.Matcher h = HOST.matcher(cmd);
         return verb + (h.find() ? "@" + h.group(1) : "");
+    }
+
+    /** 命令首个 token（动词表未命中时的兜底）。避免 split 在大输入上再分配整串数组。 */
+    private static String firstToken(String cmd) {
+        int i = 0;
+        while (i < cmd.length() && cmd.charAt(i) == ' ') i++;
+        int j = i;
+        while (j < cmd.length() && cmd.charAt(j) != ' ') j++;
+        return cmd.substring(i, j);
+    }
+
+    /**
+     * 从 bash 的 args JSON 里取 {@code "command"} 字段值（未命中返回 null）。
+     *
+     * <p><b>刻意不用正则</b>。原实现是
+     * {@code "command"\s*:\s*"((?:[^"\\]|\\.)*)"}，这类「量词内含分支」的写法在 JDK 的
+     * 回溯式匹配器里每消费 1 个字符要压约 6 层活的 Java 栈帧（{@code Pattern$Loop →
+     * GroupTail → BranchConn → CharProperty → Branch} 循环），栈深随输入线性增长：
+     * 实测 args 长度 ≥1650 即抛 {@link StackOverflowError}（5000/20 万/200 万字符一律炸，
+     * 平台线程与虚拟线程无差别）。而 {@code Error} 抛在 {@code executeToolCalls} 的
+     * observation 回填循环里，会把整轮 run 打成 {@code 原因=error:java.lang.StackOverflowError}
+     * ——实测占最近 19 次 run 中的 10 次。
+     *
+     * <p>改成正则等价的手写单遍扫描（同输入实测 30 万字符 OK）：状态机无递归，栈深恒定。
+     * 不引 Jackson 是为了不给 harness-context 加 JSON 依赖（该能力在 harness-llm 侧）。
+     */
+    static String scanCommandField(String json) {
+        int i = indexOfCommandKey(json);
+        if (i < 0) return null;
+        while (i < json.length() && (json.charAt(i) == ' ' || json.charAt(i) == '\t'
+                || json.charAt(i) == '\n' || json.charAt(i) == '\r')) i++; // 键后空白
+        if (i >= json.length() || json.charAt(i) != ':') return null;
+        i++;
+        while (i < json.length() && (json.charAt(i) == ' ' || json.charAt(i) == '\t'
+                || json.charAt(i) == '\n' || json.charAt(i) == '\r')) i++;
+        if (i >= json.length() || json.charAt(i) != '"') return null;
+        StringBuilder sb = new StringBuilder(Math.min(1024, json.length() - i));
+        for (i++; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (c == '\\') {
+                // 与原正则同语义：\\. 原样吃掉两个字符（<b>不</b>解码转义）。
+                // 归一只看动词与 host，解码与否不影响判据；保持逐字节等价才能让
+                // 这次改动除「截断上限」外零行为漂移（见 ReminderInjectorFingerprintTest 等价断言）。
+                sb.append(c);
+                if (i + 1 < json.length()) sb.append(json.charAt(++i));
+                continue;
+            }
+            if (c == '"') return sb.toString();      // 闭合引号（空串也算命中，与原正则一致）
+            sb.append(c);
+        }
+        return null;   // 无闭合引号（args 被上游截断）→ 按「抓不到」处理，交回调用方兜底
+    }
+
+    /** 定位 {@code "command"} 键之后第一个字符的位置（跳过键本身与紧随的引号）。 */
+    private static int indexOfCommandKey(String json) {
+        int from = 0;
+        while (true) {
+            int k = json.indexOf("\"command\"", from);
+            if (k < 0) return -1;
+            int p = k + "\"command\"".length();
+            while (p < json.length() && (json.charAt(p) == ' ' || json.charAt(p) == '\t'
+                    || json.charAt(p) == '\n' || json.charAt(p) == '\r')) p++;
+            if (p < json.length() && json.charAt(p) == ':') return p;
+            from = k + 1;   // 是某个值里的同名串，继续找
+        }
     }
 
     /**

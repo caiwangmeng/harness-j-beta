@@ -591,7 +591,15 @@ public final class AgentEngine implements AgentRunner {
             store.appendMessage(sessionId, Message.observation(Ids.next(), c.callId(), out.output()));
             bus.publish(new Events.ToolCallDone(sessionId, c.callId(), c.name, out.isError(), preview(out.output()), false));
             // 死循环探测：先写结果、后注入提醒。[JC F-15]
-            String warn = reminders.record(ReminderInjector.fingerprint(c.name, c.args), out.isError());
+            // 必须兜 Throwable：这行在 observation 回填循环里，抛出 Error 会让后续
+            // 调用只剩「有 tool_use 无 tool_result」的半截历史（实测曾因此把整轮 run 打断）。
+            String warn = null;
+            try {
+                warn = reminders.record(ReminderInjector.fingerprint(c.name, c.args), out.isError());
+            } catch (Throwable t) {
+                log.session(sessionId).warn("死循环探测失败（不影响主流程）tool={} : {}", c.name, t.toString());
+            }
+
             if (warn != null) {
                 store.appendMessage(sessionId, Message.user(Ids.next(), warn));
                 bus.publish(new Events.ReminderInjected(sessionId, warn));

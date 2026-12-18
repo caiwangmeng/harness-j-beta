@@ -1,0 +1,225 @@
+package dev.harnessj.im;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * IM 通道配置（不可变值对象）。
+ *
+ * <p><b>为什么是扁平 Map 而不是直接吃 JSON</b>：本模块属 {@code d-interface} 契约层，受
+ * DependencyGateTest「契约层必须纯 JDK」约束，不能引 jackson。JSON/env 的解析由装配层
+ * （harness-cli 的 {@code ImBridge}）完成后交进来，实现层只见这个值对象——换通道、换配置
+ * 格式都不动实现层。
+ *
+ * <p>缺省即安全：{@link #fromMap} 对任何缺失/畸形字段都退回 {@code ImDefaults} 的默认值，
+ * 绝不抛异常。配置解析失败导致 serve 起不来，是比飞书连不上严重得多的故障。
+ */
+public final class ImConfig {
+
+    private final boolean enabled;
+    private final String appId;
+    private final String appSecret;
+    private final String transport;
+    private final String domain;
+    private final String verificationToken;
+    private final String encryptKey;
+    private final String dmMode;
+    private final List<String> dmAllowlist;
+    private final List<String> groupAllowlist;
+    private final boolean requireMention;
+    private final boolean respondToMentionAll;
+    private final boolean serializeChat;
+    private final int historyTurns;
+    private final int sessionListLimit;
+    private final int pendingPollSeconds;
+    private final int textChunkChars;
+    private final int streamThrottleMs;
+    private final int streamThrottleChars;
+    private final String streamInitialText;
+    private final boolean shareWebSessions;
+
+    private ImConfig(Map<String, Object> m) {
+        this.enabled = bool(m, ImDefaults.KEY_ENABLED, false);   // 默认关：不启用不影响其他所有功能
+        this.appId = str(m, ImDefaults.KEY_APP_ID, "");
+        this.appSecret = str(m, ImDefaults.KEY_APP_SECRET, "");
+        this.transport = str(m, ImDefaults.KEY_TRANSPORT, ImDefaults.DEF_TRANSPORT);
+        this.domain = str(m, ImDefaults.KEY_DOMAIN, ImDefaults.DEF_DOMAIN);
+        this.verificationToken = str(m, ImDefaults.KEY_VERIFICATION_TOKEN, "");
+        this.encryptKey = str(m, ImDefaults.KEY_ENCRYPT_KEY, "");
+        this.dmMode = str(m, ImDefaults.KEY_DM_MODE, ImDefaults.DEF_DM_MODE);
+        this.dmAllowlist = list(m, ImDefaults.KEY_DM_ALLOWLIST);
+        this.groupAllowlist = list(m, ImDefaults.KEY_GROUP_ALLOWLIST);
+        this.requireMention = bool(m, ImDefaults.KEY_REQUIRE_MENTION, true);
+        this.respondToMentionAll = bool(m, ImDefaults.KEY_RESPOND_TO_MENTION_ALL, false);
+        // 串行默认关：同会话单 run 已由 harness-cli 侧的 busy 表保证，两层都开只会叠加延迟。
+        this.serializeChat = bool(m, ImDefaults.KEY_SERIALIZE_CHAT, false);
+        this.historyTurns = Math.max(1, integer(m, ImDefaults.KEY_HISTORY_TURNS, ImDefaults.DEF_HISTORY_TURNS));
+        this.sessionListLimit = Math.max(1, integer(m, ImDefaults.KEY_SESSION_LIST_LIMIT, ImDefaults.DEF_SESSION_LIST_LIMIT));
+        this.pendingPollSeconds = Math.max(0, integer(m, ImDefaults.KEY_PENDING_POLL_SECONDS, ImDefaults.DEF_PENDING_POLL_SECONDS));
+        this.textChunkChars = Math.max(200, integer(m, ImDefaults.KEY_TEXT_CHUNK_CHARS, ImDefaults.DEF_TEXT_CHUNK_CHARS));
+        this.streamThrottleMs = Math.max(100, integer(m, ImDefaults.KEY_STREAM_THROTTLE_MS, ImDefaults.DEF_STREAM_THROTTLE_MS));
+        this.streamThrottleChars = Math.max(10, integer(m, ImDefaults.KEY_STREAM_THROTTLE_CHARS, ImDefaults.DEF_STREAM_THROTTLE_CHARS));
+        this.streamInitialText = str(m, ImDefaults.KEY_STREAM_INITIAL_TEXT, ImDefaults.DEF_STREAM_INITIAL_TEXT);
+        this.shareWebSessions = bool(m, ImDefaults.KEY_SHARE_WEB_SESSIONS, true);
+    }
+
+    public static ImConfig fromMap(Map<String, Object> m) {
+        return new ImConfig(m == null ? Collections.<String, Object>emptyMap() : m);
+    }
+
+    /** 全默认（enabled=false）：用于「没配飞书」时的空转装配。 */
+    public static ImConfig disabled() {
+        return new ImConfig(Collections.<String, Object>emptyMap());
+    }
+
+    /** 凭据齐不齐。装配层据此决定要不要真的起连接——缺凭据只降级，不打断 serve。 */
+    public boolean ready() {
+        return enabled && !appId.isBlank() && !appSecret.isBlank();
+    }
+
+    // ---------- 取值 ----------
+
+    public boolean enabled() {
+        return enabled;
+    }
+
+    public String appId() {
+        return appId;
+    }
+
+    public String appSecret() {
+        return appSecret;
+    }
+
+    public String transport() {
+        return transport;
+    }
+
+    public boolean websocket() {
+        return !"webhook".equalsIgnoreCase(transport);
+    }
+
+    public String domain() {
+        return domain;
+    }
+
+    public String verificationToken() {
+        return verificationToken;
+    }
+
+    public String encryptKey() {
+        return encryptKey;
+    }
+
+    public String dmMode() {
+        return dmMode;
+    }
+
+    public List<String> dmAllowlist() {
+        return dmAllowlist;
+    }
+
+    public List<String> groupAllowlist() {
+        return groupAllowlist;
+    }
+
+    public boolean requireMention() {
+        return requireMention;
+    }
+
+    public boolean respondToMentionAll() {
+        return respondToMentionAll;
+    }
+
+    public boolean serializeChat() {
+        return serializeChat;
+    }
+
+    public int historyTurns() {
+        return historyTurns;
+    }
+
+    public int sessionListLimit() {
+        return sessionListLimit;
+    }
+
+    public int pendingPollSeconds() {
+        return pendingPollSeconds;
+    }
+
+    public int textChunkChars() {
+        return textChunkChars;
+    }
+
+    public int streamThrottleMs() {
+        return streamThrottleMs;
+    }
+
+    public int streamThrottleChars() {
+        return streamThrottleChars;
+    }
+
+    public String streamInitialText() {
+        return streamInitialText;
+    }
+
+    public boolean shareWebSessions() {
+        return shareWebSessions;
+    }
+
+    /** 给日志用：绝不打 secret。 */
+    @Override
+    public String toString() {
+        return "ImConfig{enabled=" + enabled + ", appId=" + mask(appId) + ", secret=" + (appSecret.isEmpty() ? "empty" : "***")
+                + ", transport=" + transport + ", dmMode=" + dmMode + ", requireMention=" + requireMention
+                + ", allowlist=" + dmAllowlist.size() + "/" + groupAllowlist.size() + "}";
+    }
+
+    private static String mask(String s) {
+        if (s == null || s.isEmpty()) return "empty";
+        return s.length() <= 6 ? "***" : s.substring(0, 6) + "***";
+    }
+
+    // ---------- 宽松取值（任何畸形都退回默认） ----------
+
+    private static String str(Map<String, Object> m, String k, String def) {
+        Object v = m.get(k);
+        if (v == null) return def;
+        String s = String.valueOf(v).trim();
+        return s.isEmpty() ? def : s;
+    }
+
+    private static boolean bool(Map<String, Object> m, String k, boolean def) {
+        Object v = m.get(k);
+        if (v == null) return def;
+        if (v instanceof Boolean b) return b;
+        String s = String.valueOf(v).trim().toLowerCase();
+        if (s.isEmpty()) return def;
+        return s.equals("1") || s.equals("true") || s.equals("yes") || s.equals("on");
+    }
+
+    private static int integer(Map<String, Object> m, String k, int def) {
+        Object v = m.get(k);
+        if (v == null) return def;
+        if (v instanceof Number n) return n.intValue();
+        try {
+            return Integer.parseInt(String.valueOf(v).trim());
+        } catch (NumberFormatException bad) {
+            return def;   // 配置写错不能崩
+        }
+    }
+
+    private static List<String> list(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        if (v == null) return List.of();
+        List<String> out = new ArrayList<>();
+        if (v instanceof List<?> l) {
+            for (Object o : l) if (o != null && !String.valueOf(o).isBlank()) out.add(String.valueOf(o).trim());
+        } else {
+            for (String s : String.valueOf(v).split("[,;\\s]+")) if (!s.isBlank()) out.add(s.trim());
+        }
+        return List.copyOf(out);
+    }
+}

@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>dev.harnessj</groupId>
+        <artifactId>harness-j-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+        <relativePath>../../pom.xml</relativePath>
+    </parent>
+    <artifactId>harness-im-feishu</artifactId>
+    <name>harness-j :: im :: feishu impl</name>
+    <description>
+        飞书通道的可摘除实现（CR-11 的 d-impl）：全工程唯一允许 import com.lark.* 的模块
+        （由 DependencyGateTest 的第三方白名单单独放行）。经 META-INF/services 暴露
+        dev.harnessj.im.ImChannelProvider，核心模块只认契约接口，不认识本模块任何类。
+
+        产物是「外挂 jar」：harness-im 契约以 provided 存在、<b>不打进来</b>——serve 的主 jar 里已有
+        这些类，若本 jar 再带一份，ServiceLoader 取出的实例会被主 jar 的 ClassLoader 强转成
+        契约接口时抛 ClassCastException（同名不同 ClassLoader = 不同类）。只打 SDK 与本模块实现类。
+
+        未启用飞书时本模块的 jar 不进 classpath，SDK 及其传递依赖（guava/gson/httpclient）
+        完全不参与运行时 —— 这就是「飞书不是必须的」的物理落法。
+    </description>
+    <dependencies>
+        <!-- 契约层：编译期可见，运行时由主 jar 提供（见上面 ClassLoader 说明）。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-im</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <!-- 日志走 d-interface 门面：实现层也绝不直连 log4j2。
+             同样 provided —— 主 jar 已带 harness-log。 -->
+        <dependency>
+            <groupId>dev.harnessj</groupId>
+            <artifactId>harness-log</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <!-- 飞书官方 SDK（版本只在 harness-deps 声明）。jar 内 okhttp 已 relocate 到
+             com.lark.oapi.okhttp，不会与工程其它处冲突。 -->
+        <dependency>
+            <groupId>com.larksuite.oapi</groupId>
+            <artifactId>oapi-sdk</artifactId>
+        </dependency>
+    </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <shadedArtifactAttached>true</shadedArtifactAttached>
+                            <shadedClassifierName>all</shadedClassifierName>
+                            <!-- 主 jar 里没有入口类可跑，纯库外挂包。 -->
+                            <transformers>
+                                <!-- 必须：本模块的 META-INF/services/dev.harnessj.im.ImChannelProvider
+                                     要靠它保留下来（SDK 自带 services 也一并合并）。 -->
+                                <transformer
+                                        implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                            <filters>
+                                <!-- 双保险：即使 scope 写错，也不允许契约类进外挂包。 -->
+                                <filter>
+                                    <artifact>dev.harnessj:harness-im</artifact>
+                                    <excludes>
+                                        <exclude>**</exclude>
+                                    </excludes>
+                                </filter>
+                                <filter>
+                                    <artifact>dev.harnessj:harness-log</artifact>
+                                    <excludes>
+                                        <exclude>**</exclude>
+                                    </excludes>
+                                </filter>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>module-info.class</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

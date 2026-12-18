@@ -19,5 +19,6 @@
     <modules>
         <module>harness-log</module>
         <module>harness-probe</module>
+        <module>harness-im</module>
     </modules>
 </project>
