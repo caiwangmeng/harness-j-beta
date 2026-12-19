@@ -167,4 +167,62 @@ class HistoryFlattenerPairingTest {
         String text = out.stream().filter(Message::isObservation).findFirst().orElseThrow().text();
         assertFalse(text.isEmpty(), "不得回填空 observation");
     }
+
+    /**
+     * 幂等：{@code buildHistory} 已经 normalize 过一次，两个 Provider 内部还会再跑一次
+     * （AnthropicClient / OpenAICompatClient）。第二次必须是<b>纯 no-op</b>——否则每发一次请求
+     * 结果就被重排一遍，计量与真实 body 也会漂移。
+     */
+    @Test
+    void secondPassIsANoOpOnBrokenHistory() {
+        Message a = assistantWith(1L,
+                call("c1", "bash", new Part.ToolState.Completed(1L, null, "out1")),
+                call("c2", "bash", new Part.ToolState.Running(2L)),
+                call("c3", "grep", new Part.ToolState.Pending()));
+        List<Message> once = HistoryFlattener.normalize(List.of(
+                Message.user("u0", "开工"), a, Message.observation("o1", "c1", "out1"),
+                Message.user("u1", "继续")));
+        List<Message> twice = HistoryFlattener.normalize(once);
+        assertEquals(ids(once), ids(twice), "二次规范化改变了消息序列 → 不幂等");
+        assertEquals(texts(once), texts(twice), "二次规范化改变了内容");
+        // 且对非终态 part 的重写也要稳定：c2/c3 在第二次必须仍是 Failed(interrupted)
+        for (Message m : twice) {
+            for (Part.ToolCallPart tc : m.toolCalls()) {
+                if (tc.callId().equals("c2") || tc.callId().equals("c3")) {
+                    assertTrue(tc.state() instanceof Part.ToolState.Failed, tc.callId() + " 应已标为 Failed");
+                }
+            }
+        }
+    }
+
+    /** 重复结果（同一 callId 两条 observation）只留首条——多条 tool_result 同样会让 provider 400。 */
+    @Test
+    void duplicateObservationsCollapseToOne() {
+        Message a = assistantWith(1L, call("c1", "bash", new Part.ToolState.Completed(1L, null, "r1")));
+        var out = HistoryFlattener.normalize(List.of(a,
+                Message.observation("o1", "c1", "r1"), Message.observation("o2", "c1", "r1-again")));
+        assertPaired(out);
+        assertEquals(1, out.stream().filter(Message::isObservation).count());
+    }
+
+    /** 结果行排在 assistant <b>之前</b>（压缩残骸/历史导入）不得被误判成孤儿丢掉。 */
+    @Test
+    void observationAheadOfItsAssistantIsNotDropped() {
+        Message a = assistantWith(2L, call("c1", "bash", new Part.ToolState.Completed(1L, null, "r1")));
+        var out = HistoryFlattener.normalize(List.of(Message.observation("o1", "c1", "r1"), a));
+        assertPaired(out);
+        assertEquals("r1", out.stream().filter(Message::isObservation).findFirst().orElseThrow().text());
+    }
+
+    private static List<String> ids(List<Message> ms) {
+        List<String> r = new ArrayList<>();
+        for (Message m : ms) r.add(m.id());
+        return r;
+    }
+
+    private static List<String> texts(List<Message> ms) {
+        List<String> r = new ArrayList<>();
+        for (Message m : ms) r.add(m.role() + "|" + m.text());
+        return r;
+    }
 }

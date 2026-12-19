@@ -27,8 +27,9 @@ import java.util.*;
  * 真实 observation 就地跳过。副作用是天然抗乱序，代价是重排了本就该连续的消息 —— 属修正而非回归。
  *
  * <p><b>幂等</b>：本方法会被反复调用（{@code buildHistory} → 计量 → Provider 内部），
- * 因此对"已规范化的视图"再跑一次必须得到逐条相同的结果；合成结果的 id 由 callId 派生而非
- * {@code Ids.next()}，否则同一 tool_result 在两次请求里 id 不同，落库审计与快照 diff 全部对不上。
+ * 因此第二次跑在第一次的结果上必须不再增删消息、不再改内容。为此合成结果的 id 由 callId 派生
+ * 而非 {@code Ids.next()}——否则同一个 tool_result 在两次请求里 id 不同，落库审计与快照 diff 全部对不上。
+ * （唯一每次变的是 {@code Failed.at} 时间戳，与旧实现一致，不影响配对与内容。）
  */
 public final class HistoryFlattener {
 
