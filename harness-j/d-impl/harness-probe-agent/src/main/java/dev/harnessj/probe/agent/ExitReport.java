@@ -11,7 +11,7 @@ import java.time.format.DateTimeFormatter;
  *
  * <p>三条硬约束，都来自本工程的既有事实：
  * <ul>
- *   <li><b>必须快</b>：{@code bin/harness-j-stop} 是 {@code kill} → 等 20×0.25s → {@code kill -9}。
+ *   <li><b>必须快</b>：{@code bin/harness-j-stop.sh} 是 {@code kill} → 等 20×0.25s → {@code kill -9}。
  *       收尾超过 {@link ProbeDefaults#DEF_EXIT_GRACE_MS} 就是在给系统添乱，所以每步都用剩余预算把关，
  *       超了直接放弃；</li>
  *   <li><b>不保证跑到</b>：{@code -XX:+ExitOnOutOfMemoryError}（{@code bin/jvm-opts.sh}）是硬退出，

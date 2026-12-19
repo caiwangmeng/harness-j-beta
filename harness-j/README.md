@@ -141,19 +141,19 @@ java -jar harness-cli/target/harness-cli-*.jar --no-yolo
 
 ## JVM 参数（本机定档）
 
-`bin/harness-j` 与 `config/harness.sh` 经 `bin/jvm-opts.sh` 注入 JVM 参数（**必须落在 `-jar` 之前**，否则会被当成
+`bin/harness-j.sh` 与 `config/harness.sh` 经 `bin/jvm-opts.sh` 注入 JVM 参数（**必须落在 `-jar` 之前**，否则会被当成
 `String[] args` 传给 `Main`）。档位按本机 `macOS 12.7 x86_64 / 2核4线程 / 8GB` 实测标定：无参启动时 ergonomics 给的
 默认上限是 `MaxHeapSize=物理内存1/4=2G`，而本机长期只剩百来 MB 空闲，且实测空载 serve 只用 26MB 堆 / 33MB Metaspace
 —— 所以「封顶 + 能把内存还给系统」是主要目标。逐项理由见 `bin/jvm-opts.sh` 行内注释。
 
 | 档位 | 用于 | 关键项 |
 |---|---|---|
-| serve | `harness-j`（无参后台控制台）、`harness-j serve` | `-Xms96m -Xmx768m`、G1 + `G1HeapRegionSize=4m`（大字符串别成 humongous）、`SoftMaxHeapSize=384m` + `G1PeriodicGCInterval=300000`（大会话后周期 uncommit）、OOM 时 dump 到 `~/.harness/logs` 并 `+ExitOnOutOfMemoryError`（半死的 serve 占着 48080 会让脚本误判"已在运行"）、**JFR 常开**（`settings=default`，`maxsize=64m maxage=24h` → `~/.harness/logs/serve.jfr`，只读录像 <1% CPU） |
+| serve | `harness-j.sh`（无参后台控制台）、`harness-j.sh serve` | `-Xms96m -Xmx768m`、G1 + `G1HeapRegionSize=4m`（大字符串别成 humongous）、`SoftMaxHeapSize=384m` + `G1PeriodicGCInterval=300000`（大会话后周期 uncommit）、OOM 时 dump 到 `~/.harness/logs` 并 `+ExitOnOutOfMemoryError`（半死的 serve 占着 48080 会让脚本误判"已在运行"）、**JFR 常开**（`settings=default`，`maxsize=64m maxage=24h` → `~/.harness/logs/serve.jfr`，只读录像 <1% CPU） |
 | cli | `run/repl/sessions/bench/deps/compact…` | `-Xmx256m` + `UseSerialGC` + `TieredStopAtLevel=1` + `-Xshare:auto`：短进程优先省 CPU 与启动耗时（本机 `harness deps` 实测 5.6~6.5s → 4.2~4.4s）。**勿用 `-Xshare:on`**：本机 Temurin 21 映射 archive 失败会直接拒绝启动。崩溃现场（`hs_err_cli_pid%p.log` / heap dump）同样钉到 `~/.harness/logs`，不掉进 git 工作区 |
 
 两类共用系统属性：`-Djava.io.tmpdir/-Dorg.sqlite.tmpdir=~/.harness/tmp`（sqlite-jdbc 解的 native 库放 `/tmp` 会被
 macOS 三天清理掉，而常驻进程常常跑上旬）、`-Dstdout/stderr.encoding=UTF-8`、`-Duser.timezone=Asia/Shanghai`
-（与 `harness-j-log db` 的 `datetime(...,'localtime')` 对齐）、`-Dhttp.nonProxyHosts=localhost|127.*|[::1]|*.aliyuncs.com`
+（与 `harness-j-log.sh db` 的 `datetime(...,'localtime')` 对齐）、`-Dhttp.nonProxyHosts=localhost|127.*|[::1]|*.aliyuncs.com`
 （macOS 的 JDK 启动即读系统代理，实测会把百炼网关流量塞进 `127.0.0.1:7897`；国内网关直连更快，且代理软件退出后
 常驻进程不会再读新配置）、`-Djdk.httpclient.keepalive.timeout=30`（默认 1200s 会留陈旧连接，表现为首次调用 reset）。
 
@@ -162,11 +162,13 @@ macOS 三天清理掉，而常驻进程常常跑上旬）、`-Dstdout/stderr.enc
 `SqliteSessionStore` 全方法 `synchronized` 且锁内做 SQLite IO，JDK 21 会钉住载体线程；JDK 21 的 JFR
 还没有 `jdk.VirtualThreadPin` 事件，钉住只能靠它）、
 `HARNESS_TMP_DIR` / `HARNESS_LOG_DIR` / `HARNESS_TMP_KEEP_DAYS` / `MAVEN_OPTS`、
+日志落点 `HARNESS_LOG_TARGET`（log4j2 滚动文件）/ `HARNESS_LOG_FILE`（stderr 副本）/
+`HARNESS_RENDER_LOG`（stdout 渲染流）/ `HARNESS_SHELL_LOG_MAX` / `HARNESS_SHELL_LOG_KEEP`，
 探针相关见下节。
 
 验证：`jcmd <pid> VM.flags | tr ' ' '\n' | grep -E "MaxHeapSize|G1HeapRegion|SoftMax|PeriodicGC"`、
 `jcmd <pid> GC.heap_info`（看 committed 是否随周期 GC 回落）、`tail ~/.harness/logs/gc-*.log`、
-`harness-j-log probe`（进程自述）、`harness-j-log jfr`（录像概览）、`harness-j-log crash`（崩溃现场）。
+`harness-j-log.sh probe`（进程自述）、`harness-j-log.sh jfr`（录像概览）、`harness-j-log.sh crash`（崩溃现场）。
 
 ## 进程自述探针（harness-probe，可整层摘除）
 
@@ -180,13 +182,13 @@ Java 进程对自己的运行状态原本无话可说：GC 日志是 JVM 吐的�
 | 周期心跳 | 默认 60s 一条：`heap=used/committed/max(%) meta code direct buf fd threads gc cpu load`；数值没明显变化就静默，最长 10 拍仍打一条证明活着 |
 | 越水位 | `heap≥70%/85%`、committed 数倍于 used（uncommit 失效）、Metaspace/CodeCache/direct/fd 逼近上限、两拍间 GC 占墙钟 ≥10%、**死锁**（`findDeadlockedThreads`）、线程/fd 突增；同源 600s 冷却，不刷屏 |
 | 未捕获异常 | 装了 `Thread.setDefaultUncaughtExceptionHandler`：带线程名（虚拟线程未命名会显式标注）、异常类、顶部帧、有界栈；原处理器仍被调用 |
-| 退出遗言 | `exit up=… ticks=… alarms=… sources=… reason=shutdown-hook`，并反射收尾 `Logs.shutdown()`（log4j2 的 `bufferedIO` 否则会吞尾部日志）。收尾预算 200ms——绝不能让 `harness-j-stop` 升级到 `kill -9` |
+| 退出遗言 | `exit up=… ticks=… alarms=… sources=… reason=shutdown-hook`，并反射收尾 `Logs.shutdown()`（log4j2 的 `bufferedIO` 否则会吞尾部日志）。收尾预算 200ms——绝不能让 `harness-j-stop.sh` 升级到 `kill -9` |
 
 ```bash
 HARNESS_PROBE=off          # 全关（默认 serve：只挂常驻进程；on=连一次性命令一起挂）
 HARNESS_PROBE_INTERVAL=60  # 心跳秒数，0=只出启动横幅与告警
 HARNESS_PROBE_DIR=…        # 默认跟随 HARNESS_LOG_DIR（~/.harness/logs）
-harness-j-log probe [n]    # 读自述日志 + probe.json 快照
+harness-j-log.sh probe [n]    # 读自述日志 + probe.json 快照
 ```
 
 探针**不走**日志门面：门面的 Console appender 是在首次写入时才抓住 `System.err`，而 `RunLog.install()` 之后才
@@ -253,15 +255,28 @@ API：/api/{sessions,history,run,stop,approve,answer,event,stats}。
       改回系统临时目录：`HARNESS_TMP_DIR=$TMPDIR`，超期文件由 `HARNESS_TMP_KEEP_DAYS` 清理）；
     - CLI run/repl：boot 输出会自动并入 `harness-<sid>.log`，整个进程只产出这一份文件；
     - serve：每个会话独占一份文件，并发互不串台；进程级启动噪声落在 `harness-serve-boot-<ts>.log`。
-- 进程 stdout 镜像（nohup 落点）：`~/.harness-j.log`（`harness-j-log [行数|follow]`）
+    - 读法：`harness-j-log.sh sessions` 列最新几份，`harness-j-log.sh sess [sid]` 直接 tail（缺 sid 取最新）。
+      路径别靠猜：本命令会先读运行中进程的 `-Djava.io.tmpdir` 反推真实落点（不走 `bin/harness-j.sh`
+      启动时该属性未注入，会落到旧默认 `$TMPDIR/harness/logs`，实测两处并存过）。
+- **log4j2 滚动文件**（首选，无 ANSI、可 grep）：`~/.harness-j/harness.log`，20MB×5 自转
+      （`HARNESS_LOG_TARGET` 改路径；不解析出路径就退回 console-only——**没有默认文件路径**）；
+- 进程 stderr 落盘副本：`~/.harness-j.stderr.log`（`harness-j-log raw`）；
+- 进程 stdout 渲染流：`~/.harness-j.render.log`（`harness-j-log render`，带 ANSI，排 UI 才用）。
+  后两者由 shell 重定向写入、不会自转，故 `bin/harness-j.sh` 在每次启动时按
+  `HARNESS_SHELL_LOG_MAX`（默认 20MB）/`HARNESS_SHELL_LOG_KEEP`（默认 3 份）手动轮转。
+  **切勿把这两个指向 log4j2 那个文件**：轮转是 rename，shell 持旧 fd 会跟着 inode 写进 `.1`，表现为轮转后日志消失。
+- 历史遗留：改造前 stdout+stderr 混写 `~/.harness-j.log`，渲染碎片占 99% 行数（实测 36MB/29.7 万行里
+  只有 2361 行带时间戳），已停用但旧文件原样保留；回溯用 `grep -E '^20[0-9]{2}-' ~/.harness-j.log`。
 - JVM 侧产物：`~/.harness/logs/gc-<时间>.log`（轮转 5×20MB）、heap dump、`hs_err[_cli]_pid*.log`、
-  `serve.jfr`（录像，`harness-j-log jfr` 或 `jcmd <pid> JFR.dump name=harness-serve` 取段）
+  `serve.jfr`（录像，`harness-j-log.sh jfr` 或 `jcmd <pid> JFR.dump name=harness-serve` 取段）
 - **进程自述**（探针，见上节）：`~/.harness/logs/probe-<pid>.log`、`probe.json`（体征快照）、
-  `probe-state`（上次是否硬退出）——`harness-j-log probe` / `harness-j-log crash`
-- 事件溯源表: `<工作区>/.harness/harness.db`（`harness-j-log db`）
-- Span trace: `<工作区>/.harness/traces/*.json`（`harness-j-log trace`）
+  `probe-state`（上次是否硬退出）——`harness-j-log.sh probe` / `harness-j-log.sh crash`
+- 事件溯源表: `<工作区>/.harness/harness.db`（`harness-j-log.sh db`）
+- Span trace: `<工作区>/.harness/traces/*.json`（`harness-j-log.sh trace`）
 - 工具输出全文: `<工作区>/.harness/tool-output/`
-- 运行日志（门面 `dev.harnessj.log`，实现 log4j2 可换）：默认 stderr，被上面的 RunLog tee 一并落盘。
+- 运行日志（门面 `dev.harnessj.log`，实现 log4j2 可换）：stderr + 自己的滚动文件两写；stderr 那份
+      再被 RunLog tee 进会话文件，所以同一行最多出现在 3 处（`harness.log` / stderr 副本 / 会话文件）。
+      级别唯一真源是 `HARNESS_LOG`（默认 info），`--log-level` 与 `Logs.setLevelSpec` 会同步覆写 root。
     - 级别：`HARNESS_LOG=info,dev.harnessj.compaction=debug` 或 `harness --log-level ...`（前缀最长匹配）；
     - 换实现/关掉：`HARNESS_LOG_PROVIDER=simple|none`；另落滚动文件：`-Dharness.log.file=~/.harness-j/harness.log`；
     - 自带配置：`HARNESS_LOG_CONFIG=<路径|URL>`；第三方 jar 清单与日志绑定自检：`harness deps`。

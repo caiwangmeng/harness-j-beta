@@ -23,7 +23,7 @@ import java.util.List;
  * <p>回答三个过去没人能回答的问题：
  * <ol>
  *   <li><b>我是被怎么启动的</b>：生效的 JVM 参数只能从 {@code RuntimeMXBean#getInputArguments()} 读。
- *       {@code bin/harness-j:108} 那行 {@code [jvm]} 是 shell 打的，绕过 launcher 直接
+ *       {@code bin/harness-j.sh} 里那行 {@code [jvm]} 是 shell 打的，绕过 launcher 直接
  *       {@code java -jar} 就彻底没有；写进这里才有 Java 侧的存证；</li>
  *   <li><b>上次是怎么没的</b>：{@code -XX:+ExitOnOutOfMemoryError} 是硬退出，Java 层 shutdown hook
  *       不保证跑到——所以「有没有 exit 记录」本身就是证据（配合 {@code hs_err}/{@code .hprof} 文件）；</li>

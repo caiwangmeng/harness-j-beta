@@ -1,0 +1,43 @@
+# harness-j 运行配置（cli 的 Assemble 自动加载；也是 shell 可直接 source 的格式）
+# ⚠ 含密钥：本目录 .gitignore 已排除 harness.conf / harness.json；勿提交、勿外发。
+
+# ---------- Java 21 ----------
+JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
+
+# ---------- Agent 工作区 ----------
+# 新建会话默认目录 + .harness 数据目录所在处。固定它，避免"在家目录误启动一次
+# → 之后所有新会话都落在 /Users/apple"（2026-12-15 实测踩过，那次 serve 的 cwd 就是 ~）。
+# 换项目：改这里后 harness-j-stop && harness-j；或只在页面顶部逐会话指定目录。
+HARNESS_WORK_DIR=/Users/apple/soft/ai/harness-j-beta
+
+# ---------- JVM 参数（默认档位与逐项说明见 bin/jvm-opts.sh）----------
+# serve 常驻：-Xmx768m + G1 + SoftMaxHeapSize/周期 GC 归还内存 + GC 日志与 OOM dump 到 ~/.harness/logs
+# 一次性命令：-Xmx256m + SerialGC + TieredStopAtLevel=1（启动优先）
+# HARNESS_JAVA_OPTS=        # 整套替换
+# HARNESS_JAVA_OPTS_EXTRA=  # 追加；排障用 -Djdk.tracePinnedThreads=full
+
+# ---------- 模型 ----------
+# 已迁移到 opencode 风格的 JSON：config/harness.json（解析见 ModelConfig）
+# 合并链（后者深覆盖前者）：~/.config/harness/config.json → ~/.config/harness/harness.json
+#   → $HARNESS_CONFIG（排他单文件）→ 自 cwd 向上到 git root 每级 harness.json|harness.jsonc|.harness/harness.json|config/harness.json
+#   → $HARNESS_CONFIG_CONTENT（内联 JSON，最高优先级）；CLI 也可 -c <file>；字符串支持 {env:VAR}/{file:path} 占位。
+# 本文件仍保留 JAVA_HOME / ASR / 提示缓存等非模型项；若 JSON 缺失，下列 KEY=VALUE 仍可作为兜底。
+# HARNESS_PROVIDER=anthropic
+# HARNESS_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1
+# HARNESS_API_KEY=sk-xxxx
+# HARNESS_MODEL=auto
+
+# 单次 LLM 流超时/审批等待等在 EngineConfig 里，可按需在此追加 KEY=VALUE 扩展
+
+# ---------- Anthropic 提示缓存 ----------
+# 在 tools 末项与各 system 静态段（内核 / AGENTS.md / 动态尾）打 cache_control:ephemeral。
+# 默认 1=开；网关若不认该字段报 400，改成 0 即回退（顶栏「缓存写」应随之变 0）。
+HARNESS_PROMPT_CACHE=1
+
+# ---------- 语音输入（ASR）：本地 whisper.cpp，离线且不经云端 ----------
+HARNESS_ASR=whisper
+HARNESS_WHISPER_BIN=/Users/apple/soft/whisper.cpp/build/bin/whisper-cli
+HARNESS_WHISPER_MODEL=/Users/apple/soft/models/ggml-small-q5_1.bin
+HARNESS_WHISPER_THREADS=2      # 双核机器实测 t>2 无收益
+HARNESS_WHISPER_GPU=0          # 1=允许 GPU；老 Intel 核显走 Metal 反而慢 6 倍，故默认禁
+# HARNESS_WHISPER_PROMPT=以下是简体中文的普通话录音转写。   # 影响简体输出与错字率

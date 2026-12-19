@@ -145,7 +145,7 @@ public final class ImMount {
         ImChannelProvider provider = ImChannelLoader.byName(cfg.channel());
         if (provider == null) {
             log.warn("IM 已启用但没找到通道实现（可用={}）。请构建 d-impl/harness-im-feishu "
-                            + "并把产物 jar 放到 classpath（bin/harness-j 会自动挂）",
+                            + "并把产物 jar 放到 classpath（bin/harness-j.sh 会自动挂）",
                     ImChannelLoader.names());
             return;
         }

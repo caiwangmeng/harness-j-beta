@@ -3,7 +3,7 @@ package dev.harnessj.probe;
 /**
  * 体检快照的字段名（唯一真源）。
  *
- * <p>为什么要有这个类：探针写、`harness-j-log probe` 读、README 里举例，三处必须同名，否则改个字段名
+ * <p>为什么要有这个类：探针写、`harness-j-log.sh probe` 读、README 里举例，三处必须同名，否则改个字段名
  * 就等于悄悄改掉一个对外可见的观测口径（CR-1.4「可 grep 的稳定关键字」）。新增字段在这里加常量，
  * 命名规则：小驼峰、单位后缀显式（{@code Sec}/{@code Millis}/{@code Bytes}/{@code Ratio}）。
  *

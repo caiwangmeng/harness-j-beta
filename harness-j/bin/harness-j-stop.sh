@@ -1,11 +1,11 @@
 #!/bin/bash
-# harness-j-stop —— 停止后台的 harness-j Web 控制台，并清理残留的 JVM 探针进程
-#   harness-j-stop                 停主服务 + 清理残留 JVM 探针/一次性进程
-#   harness-j-stop --probe-only    只清理残留探针，保留 serve（不碰服务树下的活跃子进程）
-#   harness-j-stop --force         连服务树内的探针候选一并清理（可能打断并发会话正在跑的工具调用）
-#   harness-j-stop --jar           额外删除 runtime 目录下已无进程引用的陈旧 jar 副本
-#   harness-j-stop --all           连其它端口上的 harness serve 实例一并停（默认只停 $HARNESS_PORT）
-#   harness-j-stop --dry-run       只列出将要杀掉的进程，不实际动手（可与上面任意组合）
+# harness-j-stop.sh —— 停止后台的 harness-j Web 控制台，并清理残留的 JVM 探针进程
+#   harness-j-stop.sh                停主服务 + 清理残留 JVM 探针/一次性进程
+#   harness-j-stop.sh --probe-only    只清理残留探针，保留 serve（不碰服务树下的活跃子进程）
+#   harness-j-stop.sh --force         连服务树内的探针候选一并清理（可能打断并发会话正在跑的工具调用）
+#   harness-j-stop.sh --jar           额外删除 runtime 目录下已无进程引用的陈旧 jar 副本
+#   harness-j-stop.sh --all           连其它端口上的 harness serve 实例一并停（默认只停 $HARNESS_PORT）
+#   harness-j-stop.sh --dry-run       只列出将要杀掉的进程，不实际动手（可与上面任意组合）
 #
 # 探针进程的三种形态（都会被命中）：
 #   1) 挂了 -javaagent:harness-probe-agent-*.jar=mode=probe 的独立 JVM
@@ -17,7 +17,7 @@
 # 关于"停不掉/停错"的三个已踩事实（本轮加固点）：
 #   1) ~/.harness-j.pid 会丢或过时（手工 nohup、kill -9、stop 中途失败），只信 pid 文件就会
 #      出现"以为停了、其实旧进程还在用老工作区"。故 serve 识别一律三级兜底。
-#   2) 从页面里让 Agent 执行 harness-j-stop，脚本的父进程链就挂在这个 serve 上——
+#   2) 从页面里让 Agent 执行 harness-j-stop.sh，脚本的父进程链就挂在这个 serve 上——
 #      照旧逻辑 kill_tree 会把自己的宿主 JVM 连坐带走，表现为该轮静默暴死。必须自检祖先。
 #   3) 可能同时存在多个 serve（不同 HARNESS_PORT 起过测试实例），旧代码 head -1 只杀一个。
 
@@ -82,7 +82,7 @@ is_probe_cmd() {
   local c="$1"
   case "$c" in
     # 常驻服务本体：放行（规则 2/3 不得误伤）。
-    # 两种启动形态都要认（见 bin/harness-j 的 harness_launch）：
+    # 两种启动形态都要认（见 bin/harness-j.sh 的 harness_launch）：
     #   -jar X.jar serve …
     #   -cp X.jar:IM.jar dev.harnessj.cli.Main serve …   （挂了飞书通道实现）
     # 只放行 -jar 会让带 IM 的 serve 落到下面第 3 条规则被当探针杀掉。
@@ -152,7 +152,7 @@ serve_pids() {
   # 端口占用者（命令名校验留给调用方，避免把别的 java 当成 serve）
   for p in $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null); do echo "$p"; done
   # 全量扫命令行：兼容 `serve 48080` 与 `serve 48080 --dir …`，以及两种启动形态
-  # （-jar 与挂了飞书实现 jar 后的 -cp …dev.harnessj.cli.Main，见 bin/harness-j 的 harness_launch）。
+  # （-jar 与挂了飞书实现 jar 后的 -cp …dev.harnessj.cli.Main，见 bin/harness-j.sh 的 harness_launch）。
   # 默认只接受监听 $PORT 的实例——否则用 HARNESS_PORT=5000 起的测试服务会被顺手杀掉；
   # 要一并清理所有实例用 --all。
   n=$(ps -ww -eo pid=,command= 2>/dev/null \
@@ -173,7 +173,7 @@ ANC_SERVE=""      # 命中自身/祖先的 serve：只报告不动手
 for p in $(serve_pids | sort -un); do
   kill -0 "$p" 2>/dev/null || continue
   cmd=$(ps -ww -o command= -p "$p" 2>/dev/null | tr '\n\t' '  ')
-  # 认两种启动形态（见 bin/harness-j 的 harness_launch）：
+  # 认两种启动形态（见 bin/harness-j.sh 的 harness_launch）：
   #   -jar …harness-cli….jar serve …
   #   -cp  …harness-cli….jar:…harness-im-feishu…all.jar dev.harnessj.cli.Main serve …
   # 只认 -jar 的话，挂了飞书实现 jar 的 serve 会被这里 continue 跳过 → 停不掉。
@@ -191,7 +191,7 @@ done
 # 祖先实例永远只报告不动手（无论是否还有别的实例可停），否则从页面里停服会带走当前这轮对话
 if [ -n "$ANC_SERVE" ] && [ "$DRY" != 1 ]; then
   echo "注：pid$ANC_SERVE 是本脚本的祖先（你就跑在这个 serve 里），已跳过不停——" >&2
-  echo "    要停它请显式 kill$ANC_SERVE 或从系统终端执行 harness-j-stop" >&2
+  echo "    要停它请显式 kill$ANC_SERVE 或从系统终端执行 harness-j-stop.sh" >&2
 fi
 
 if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_ALL" ]; then
@@ -223,7 +223,7 @@ elif [ "$PROBE_ONLY" = 0 ]; then
   [ "$DRY" = 1 ] || rm -f "$PID_FILE"
   if [ -n "$ANC_SERVE" ]; then
     echo "harness-j serve 未停止：pid$ANC_SERVE 是本脚本的祖先（你就跑在这个服务里，杀掉会带走当前这轮对话）"
-    echo "  确认要停就显式执行：kill$ANC_SERVE   然后 cd <项目目录> && harness-j"
+    echo "  确认要停就显式执行：kill$ANC_SERVE   然后 cd <项目目录> && harness-j.sh"
   else
     echo "harness-j serve 未在运行"
   fi

@@ -1,8 +1,8 @@
 #!/bin/bash
-# harness-j —— Agent Harness 启动器
-#   harness-j                启动/复用后台 Web 控制台并自动打开浏览器
-#   harness-j <子命令...>    透传给 CLI，如: harness-j run -p "任务" / sessions / bench / serve 5000
-#   harness-j build          强制重新打包（jar 缺失时上述两种都会自动打包）
+# harness-j.sh —— Agent Harness 启动器（薄壳已于 2026-12-19 移除：命令名就是文件名）
+#   harness-j.sh                启动/复用后台 Web 控制台并自动打开浏览器
+#   harness-j.sh <子命令...>  透传给 CLI，如: harness-j.sh run -p "任务" / sessions / bench / serve 5000
+#   harness-j.sh build       强制重新打包（jar 缺失时上述两种都会自动打包）
 #
 # 工作区（新建会话的默认目录 + .harness 数据目录落在哪）优先级：
 #   HARNESS_WORK_DIR > HARNESS_WORKSPACE（兼容旧名） > 当前目录 $PWD
@@ -15,7 +15,7 @@ HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j-beta/harness-j}
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 把本目录自注册进 PATH 并 export：serve 是常驻进程，它的 PATH 冻结在"谁把它启动"那一刻；
 # Agent 派生的 bash 是非登录 shell 不读 rc 文件，PATH 里若只有失效的旧工程路径，
-# 会话里 harness-j / harness-j-stop 就找不到（2026-12-18 目录迁移后实测踩到）。
+# 会话里 harness-j.sh / harness-j-stop.sh 就找不到（2026-12-18 目录迁移后实测踩到）。
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) export PATH="$BIN_DIR:$PATH" ;; esac
 JAR="$HARNESS_J_HOME/harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar"
 # 从「每进程独立副本」启动，而不是直接跑 target 里的 jar：
@@ -49,7 +49,7 @@ harness_im_jar() {   # 存在则打印外挂 jar 路径，否则静默返回空�
 # 多挂 21MB classpath 只会拖慢每次调用。
 #
 # ⚠ 挂了 IM 就会把启动形态从 `-jar X` 换成 `-cp X:IM dev.harnessj.cli.Main`，
-#    serve_pid() 的 ps 匹配必须同时认这两种形态 —— 只改一处，harness-j-stop 就找不到进程，
+#    serve_pid() 的 ps 匹配必须同时认这两种形态 —— 只改一处，harness-j-stop.sh 就找不到进程，
 #    而 pid 文件在 kill -9 / 手工 nohup 后本来就不可信，那正是这条兜底存在的意义。
 harness_launch() {
   local jar="$1" mode="$2" im copy
@@ -66,12 +66,13 @@ harness_launch() {
 CONF="$HARNESS_J_HOME/config/harness.conf"
 # ---- 载入配置（JAVA_HOME / HARNESS_API_KEY / HARNESS_MODEL / HARNESS_WORK_DIR ...）----
 # harness.conf 是纯 source，同名 Key 会直接把外部环境变量冲掉——而"命令行临时指定"必须赢过
-# 常驻配置，否则 `HARNESS_PORT=5000 harness-j` 会被 conf 悄悄改回 48080、日志写进别人正在看的
+# 常驻配置，否则 `HARNESS_PORT=5000 harness-j.sh` 会被 conf 悄悄改回 48080、日志写进别人正在看的
 # 文件（实测踩过）。做法：先快照 → source → 回填非空原值。
 # JAVA_HOME 是例外：conf 写死 JDK 21 是有意的（本机系统默认 java 是 1.8），保持 conf 优先。
 _E_WORK="${HARNESS_WORK_DIR:-}"; _E_WSP="${HARNESS_WORKSPACE:-}"
 _E_PORT="${HARNESS_PORT:-}"; _E_PIDF="${HARNESS_PID_FILE:-}"
 _E_LOGF="${HARNESS_LOG_FILE:-}"; _E_LOGD="${HARNESS_LOG_DIR:-}"; _E_WEB="${HARNESS_WEB_DIR:-}"
+_E_LOGT="${HARNESS_LOG_TARGET:-}"; _E_REND="${HARNESS_RENDER_LOG:-}"
 if [ -f "$CONF" ]; then
   set -a; . "$CONF"; set +a
 fi
@@ -82,19 +83,51 @@ fi
 [ -n "$_E_LOGF" ] && HARNESS_LOG_FILE="$_E_LOGF"
 [ -n "$_E_LOGD" ] && HARNESS_LOG_DIR="$_E_LOGD"
 [ -n "$_E_WEB" ] && HARNESS_WEB_DIR="$_E_WEB"
+[ -n "$_E_LOGT" ] && HARNESS_LOG_TARGET="$_E_LOGT"
+[ -n "$_E_REND" ] && HARNESS_RENDER_LOG="$_E_REND"
 # conf 里的 HARNESS_WORK_DIR 只当 serve 的装配默认；一次性 CLI（run/bench/sessions…）仍以
 # 当前目录为准，否则 run 的"每目录一个会话"（Assemble.deriveId）会被 conf 固定死。
 _CONF_WORK="${HARNESS_WORK_DIR:-}"     # 此时只可能来自 conf（env 原值已在上面回填）
 _WORK_FROM_ENV="${_E_WORK:-$_E_WSP}"
 WEB_DIR="${HARNESS_WEB_DIR:-/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5}"
 PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
-LOG_FILE="${HARNESS_LOG_FILE:-$HOME/.harness-j.log}"
+# 三条流分三个落点，切勿合并（尤其别让下面两个与 HARNESS_LOG_TARGET 同名）：
+#   LOG_FILE    ← 进程 stderr（log4j2 副本 + 未被门面接管的裸 stderr）。
+#   RENDER_LOG  ← 进程 stdout（CLI 渲染流：token 碎片 + ANSI 色码）。
+#   HARNESS_LOG_TARGET ← log4j2 自己写的滚动文件（无 ANSI、20MB×5），排查优先看它。
+# 为什么不再复用 ~/.harness-j.log：那 36MB 是历史上 stdout+stderr 混写的产物，渲染碎片占了 99% 的行数，
+#   把真正要看的结构化日志挤没 —— 这就是"全局日志像没维护"的直接原因。旧文件按原样留着不碰
+#   （要做一次性回溯：grep -E '^20[0-9]{2}-' ~/.harness-j.log），新流各起一份干净的。
+# 为什么不能同文件：log4j2 轮转是 rename，shell 重定向持的是旧 fd，会跟着被改名的 inode 写到 .1 里去，
+#   表现为"轮转之后日志消失"。三类内容节奏不同，分开才守得住。
+LOG_FILE="${HARNESS_LOG_FILE:-$HOME/.harness-j.stderr.log}"
+RENDER_LOG="${HARNESS_RENDER_LOG:-$HOME/.harness-j.render.log}"
 PORT="${HARNESS_PORT:-48080}"
+
+# shell 重定向的两个文件不会自己轮转（只有 log4j2 那个会），长期跑实测涨到 36MB。
+# 这里在每次启动时按大小顺一次手：渲染流一天就能写几十 MB，光靠启动点轮转对常驻不跑的
+# 情形不够，但 serve 重启是本来就会发生的，够用且比在 shell 里起后台 watchdog 干净。
+HARNESS_SHELL_LOG_KEEP="${HARNESS_SHELL_LOG_KEEP:-3}"     # 保留几份历史（0=不轮转）
+HARNESS_SHELL_LOG_MAX="${HARNESS_SHELL_LOG_MAX:-20971520}" # 阈值 20MB，与 log4j2 的 SizeBased 对齐
+rotate_shell_log() {   # $1=文件；只在超限且允许轮转时动
+  local f="$1" sz i
+  [ "${HARNESS_SHELL_LOG_KEEP:-3}" -gt 0 ] 2>/dev/null || return 0
+  [ -f "$f" ] || return 0
+  sz=$(wc -c <"$f" 2>/dev/null | tr -dc '0-9')
+  [ "${sz:-0}" -gt "${HARNESS_SHELL_LOG_MAX:-20971520}" ] || return 0
+  i="$HARNESS_SHELL_LOG_KEEP"
+  while [ "$i" -gt 1 ]; do
+    [ -f "$f.$((i - 1))" ] && mv -f "$f.$((i - 1))" "$f.$i"
+    i=$((i - 1))
+  done
+  mv -f "$f" "$f.1"
+  return 0
+}
 
 # ---- 工作区：HARNESS_WORK_DIR > HARNESS_WORKSPACE(旧名) > $PWD ----
 WORK_DIR="${HARNESS_WORK_DIR:-${HARNESS_WORKSPACE:-$PWD}}"
 # 来源标注：HARNESS_WORK_DIR 会被 serve 继承进 Agent 的 bash 环境，所以在会话里敲
-# harness-j status 看到的"期望"往往来自上层服务，而不是本地 cd —— 不写明来源就成了谜。
+# harness-j.sh status 看到的"期望"往往来自上层服务，而不是本地 cd —— 不写明来源就成了谜。
 if [ -n "$_E_WORK" ]; then
   WORK_SRC="环境变量 HARNESS_WORK_DIR（本次显式指定，或继承自上层 serve）"
 elif [ -n "$_E_WSP" ]; then
@@ -141,7 +174,7 @@ fi
 # ---- JVM 参数（本机 2核4线程/8GB 定档；逐项说明见 bin/jvm-opts.sh）----
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jvm-opts.sh"
 
-# ---- Maven 打包（jar 缺失时自动构建；HARNESS_AUTO_BUILD=0 关闭，harness-j build 强制重建）----
+# ---- Maven 打包（jar 缺失时自动构建；HARNESS_AUTO_BUILD=0 关闭，harness-j.sh build 强制重建）----
 build_hint() {
   echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && ${JAVA_HOME:+JAVA_HOME=\"$JAVA_HOME\" }mvn -q package -DskipTests"
 }
@@ -223,7 +256,7 @@ if [ "${1:-}" = "build" ]; then
 fi
 if [ "${1:-}" = "status" ]; then
   CUR=$(serve_pid || true)
-  echo "harness-j status"
+  echo "harness-j.sh status"
   echo "  期望工作区 : $WORK_DIR   ← $WORK_SRC"
   echo "  端口       : $PORT"
   if [ -f "$PID_FILE" ]; then
@@ -237,9 +270,12 @@ if [ "${1:-}" = "status" ]; then
     CWD_NOW=$(proc_cwd "$CUR")
     echo "  serve      : pid $CUR 存活"
     echo "  实际 cwd   : ${CWD_NOW:-未取到}   $( [ "$CWD_NOW" = "$WORK_DIR" ] && echo '(与工作区一致)' || echo '(与工作区不一致!)')"
-    echo "  停止       : harness-j-stop"
+    echo "  停止       : harness-j-stop.sh"
   fi
-  echo "  日志       : $LOG_FILE"
+  echo "  日志       : ${HARNESS_LOG_TARGET:-$HOME/.harness-j/harness.log}  ← 结构化(带时间戳·可 grep)"
+  echo "               $LOG_FILE  ← stderr 副本"
+  echo "               $RENDER_LOG  ← stdout 渲染流(带 ANSI)"
+  echo "               读法: harness-j-log.sh [n|follow|sessions]"
   exit 0
 fi
 
@@ -281,28 +317,33 @@ if [ -n "$CUR" ]; then
   echo "    本次期望 ($WORK_SRC)  $WORK_DIR"
   if [ "${HARNESS_RESTART:-0}" = "1" ]; then
     echo "  HARNESS_RESTART=1 → 自动重启到新工作区"
-    "$BIN_DIR/harness-j-stop" || true
+    "$BIN_DIR/harness-j-stop.sh" || true
   else
     echo "  换工作区请重启服务（会中断正在跑的会话）："
-    echo "      harness-j-stop && cd $WORK_DIR && harness-j"
-    echo "    或一条命令：HARNESS_RESTART=1 harness-j"
+    echo "      harness-j-stop.sh && cd $WORK_DIR && harness-j.sh"
+    echo "    或一条命令：HARNESS_RESTART=1 harness-j.sh"
     echo "  只想沿用现有服务就忽略本提示；逐会话切目录可在页面顶部改（POST /api/workdir）"
     exit 3
   fi
 fi
 ensure_jar || exit 1
 if port_busy_by_other "${CUR:-}"; then
-  echo "端口 $PORT 已被非 harness 进程占用，可先执行 harness-j-stop 或用 HARNESS_PORT=5000 harness-j"; exit 1
+  echo "端口 $PORT 已被非 harness 进程占用，可先执行 harness-j-stop.sh 或用 HARNESS_PORT=5000 harness-j.sh"; exit 1
 fi
 
 export HARNESS_WEB_DIR="$WEB_DIR"
 # 后台启动 serve：cd 到工作区（决定 dataDir），同时显式 --dir 传给装配，两者不再依赖调用者 pwd
 harness_jvm_opts serve
+# 轮转必须在 nohup 之前：子进程长期持有 fd，mv 之后再 rotate 会让它继续写被改名的旧 inode。
+rotate_shell_log "$LOG_FILE"
+rotate_shell_log "$RENDER_LOG"
 echo "[jvm] ${HARNESS_JVM_OPTS[*]}" >>"$LOG_FILE"
 harness_launch "$JAR" serve
 echo "[launch] ${HARNESS_LAUNCH[*]}" >>"$LOG_FILE"
+# stdout(渲染流) 与 stderr(log4j2) 分文件落：混写时 ANSI 碎片会把结构化日志挤没（详见上面 LOG_FILE 注释）。
 ( cd "$WORK_DIR" && exec nohup "$JAVA_BIN" "${HARNESS_JVM_OPTS[@]}" \
-    "${HARNESS_LAUNCH[@]}" serve "$PORT" --dir "$WORK_DIR" >>"$LOG_FILE" 2>&1 ) &
+    "${HARNESS_LAUNCH[@]}" serve "$PORT" --dir "$WORK_DIR" \
+    >>"$RENDER_LOG" 2>>"$LOG_FILE" ) &
 echo $! > "$PID_FILE"
 
 # 等待就绪（最多 25s）
@@ -311,9 +352,9 @@ for _ in $(seq 1 50); do
   sleep 0.5
 done
 if ! curl -s -m 1 "http://localhost:$PORT/" >/dev/null 2>&1; then
-  echo "启动失败，查看日志：tail -50 $LOG_FILE"; exit 1
+  echo "启动失败，查看日志：tail -50 ${HARNESS_LOG_TARGET:-$HOME/.harness-j/harness.log}（结构化）/ $LOG_FILE（stderr）/ $RENDER_LOG（渲染流）"; exit 1
 fi
 
 echo "harness-j 已启动  pid=$(cat "$PID_FILE")  工作区=$WORK_DIR"
-echo "  →  http://localhost:$PORT   (日志: ${LOG_FILE}，停止: harness-j-stop)"
+echo "  →  http://localhost:$PORT   (日志: ${HARNESS_LOG_TARGET:-$HOME/.harness-j/harness.log}，停止: harness-j-stop.sh)"
 open "http://localhost:$PORT"

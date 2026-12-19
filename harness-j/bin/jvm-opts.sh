@@ -1,4 +1,4 @@
-# harness-j —— JVM 参数装配（被 bin/harness-j 与 config/harness.sh source；bash 3.2 兼容）
+# harness-j —— JVM 参数装配（被 bin/harness-j.sh 与 config/harness.sh source；bash 3.2 兼容）
 # 本机基线：macOS 12.7 x86_64 / i5-5257U 2核4线程 / 8GB（实测空闲 174MB、swap 剩 474MB）
 #           Temurin 21.0.13.1；空载 serve 进程 RSS 54MB、committed 堆 26MB、YGC 80 次 0.36s、FGC 0。
 # 无参启动时 JVM ergonomics 默认给 MaxHeapSize=物理内存1/4=2G，对本机偏大 → 下面显式封顶并让堆可归还。
@@ -14,13 +14,26 @@
 
 HARNESS_TMP_DIR="${HARNESS_TMP_DIR:-$HOME/.harness/tmp}"     # sqlite-jdbc 解 libsqlitejdbc.dylib 的地方
 HARNESS_LOG_DIR="${HARNESS_LOG_DIR:-$HOME/.harness/logs}"    # GC 日志 / heap dump / hs_err
-mkdir -p "$HARNESS_TMP_DIR" "$HARNESS_LOG_DIR" 2>/dev/null
+# 日志主目录：log4j2 的结构化滚动日志与 serve 的 stdout/stderr 镜像都归这里（与 .harness-j.log 同族）。
+HARNESS_LOG_HOME="${HARNESS_LOG_HOME:-$HOME/.harness-j}"
+# log4j2 RollingFile 的落点。注意变量名：门面读的是 HARNESS_LOG_TARGET（或 -Dharness.log.file），
+# 而 shell 重定向用的是 HARNESS_LOG_FILE —— 两者不同名是历史上"以为开了文件日志其实没开"的根因，
+# 见 d-impl/harness-log-log4j2/.../Log4j2Provider.java 的 file()。设了它才会装载 console-file.xml。
+HARNESS_LOG_TARGET="${HARNESS_LOG_TARGET:-$HARNESS_LOG_HOME/harness.log}"
+mkdir -p "$HARNESS_TMP_DIR" "$HARNESS_LOG_DIR" "$HARNESS_LOG_HOME" 2>/dev/null
 # RunLog 的会话日志现在落在 $HARNESS_TMP_DIR/harness/logs，系统不再回收 → 本地按天数收（0=关）
 HARNESS_TMP_KEEP_DAYS="${HARNESS_TMP_KEEP_DAYS:-14}"
-if [ "$HARNESS_TMP_KEEP_DAYS" -gt 0 ] 2>/dev/null && [ -d "$HARNESS_TMP_DIR/harness/logs" ]; then
-  find "$HARNESS_TMP_DIR/harness/logs" -name 'harness-*.log' -type f \
-       -mtime +"$HARNESS_TMP_KEEP_DAYS" -delete 2>/dev/null
-fi
+# 兼容期再扫一遍旧默认落点 $TMPDIR/harness/logs：不走 bin/harness-j.sh 的启动（IDE、裸 java -jar、
+# e2e 脚本在 /private/tmp/xxx 里直起进程）不会注入 -Djava.io.tmpdir，RunLog 就会写到那儿，
+# 而那份既不在活跃目录、也不在任何回收路径下 —— 实测攒下过 42 个无人管的孤儿文件。
+# 注意：这是对 $TMPDIR 的删除动作，只按 HARNESS_TMP_KEEP_DAYS 阈值走；不想让它碰临时目录就设 0。
+_RJ="${TMPDIR:-/tmp}"; _RJ="${_RJ%/}/harness/logs"   # TMPDIR 末自带 '/'，不去掉会拼成 /tmpharness/logs
+for _rl in "$HARNESS_TMP_DIR/harness/logs" "$_RJ"; do
+  [ "$HARNESS_TMP_KEEP_DAYS" -gt 0 ] 2>/dev/null || break
+  [ -d "$_rl" ] || continue
+  find "$_rl" -name 'harness-*.log' -type f -mtime +"$HARNESS_TMP_KEEP_DAYS" -delete 2>/dev/null
+done
+unset _rl _RJ
 
 # ---- 两类模式共用的系统属性 ----
 # java.io.tmpdir / org.sqlite.tmpdir：/tmp 里 3 天未访问的文件会被 macOS 清理，而常驻 serve 常常跑上旬，
@@ -37,6 +50,7 @@ fi
 HARNESS_OPTS_NET=(
   "-Djava.io.tmpdir=$HARNESS_TMP_DIR"
   "-Dorg.sqlite.tmpdir=$HARNESS_TMP_DIR"
+  "-Dharness.log.file=$HARNESS_LOG_TARGET"
   "-Duser.timezone=Asia/Shanghai"
   -Dstdout.encoding=UTF-8
   -Dstderr.encoding=UTF-8
@@ -63,7 +77,7 @@ HARNESS_OPTS_SERVE=(
   -XX:SoftMaxHeapSize=384m      # 软上限：突发仍可用到 Xmx，但空闲时愿意缩回去
   -XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent  # 大会话结束后每 5 分钟做一次并发周期 GC 并 uncommit，把 RAM 还给系统
   -XX:+HeapDumpOnOutOfMemoryError "-XX:HeapDumpPath=$HARNESS_LOG_DIR"
-  -XX:+ExitOnOutOfMemoryError   # 半死不活的 serve 会占着端口，让 bin/harness-j 误判「已在运行」并打开打不开的页面
+  -XX:+ExitOnOutOfMemoryError   # 半死不活的 serve 会占着端口，让 bin/harness-j.sh 误判「已在运行」并打开打不开的页面
   "-XX:ErrorFile=$HARNESS_LOG_DIR/hs_err_pid%p.log"  # 默认写 cwd（＝Agent 工作区＝git 仓库），崩溃日志会污染 git status
   # GC 日志：轮转 5×20MB。刻意不带 safepoint（本机 2s 就一条 Cleanup，一天十几 MB，会把真正的 GC 历史挤出去）；
   # 要看停顿抖动时用 HARNESS_JAVA_OPTS_EXTRA="-Xlog:safepoint:file=$HOME/.harness/logs/safe.log" 单独加。

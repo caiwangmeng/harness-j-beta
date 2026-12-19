@@ -1,0 +1,22 @@
+# 换行策略：仓库内一律 LF，入库时吃掉 CRLF（与全局 core.autocrlf=input 一致，写死防别人 Windows 默认配置污染）
+* text=auto eol=lf
+
+# Shell 脚本：显式声明为文本，杜绝任何"二进制 diff"的可能（这些脚本必须保持 LF，
+# 否则 shebang 后带 \r 会让 bash 报 "bad interpreter"，比看不到 diff 更致命）
+# bin/ 现为「.sh 真身 + 无扩展名薄壳」两层：真身给 IDE 看（.sh 命中 Shell Script 插件，
+# diff 是文本），薄壳保住命令名（PATH 靠 bin/harness-j 这个名字解析）。两类都得是文本。
+*.sh              text eol=lf diff=bash
+harness-j         text eol=lf diff=bash
+harness-j-*       text eol=lf diff=bash
+
+# 可执行位不归 .gitattributes 管（它只影响 text/binary 判定）。bin/ 下三个启动脚本
+# 曾被工具整体重写时把 755 掉成 644，导致 `which harness-j` 直接失效——修法是
+# `git update-index --chmod=+x <文件>` + 本地 chmod，不要指望这里兜底。
+
+# 真正需要 binary 的
+*.jar         binary
+*.png         binary
+*.jpg         binary
+*.zip         binary
+*.bin         binary
+*.example     binary

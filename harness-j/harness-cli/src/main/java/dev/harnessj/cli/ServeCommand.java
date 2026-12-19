@@ -85,7 +85,7 @@ public final class ServeCommand {
 
     /**
      * @param workDirArg 装配级工作区（新建会话的默认目录）。null/空 = 沿用 {@code user.dir}。
-     *                   这里必须由调用方（bin/harness-j）显式给，否则「在家目录误启动一次」就会
+     *                   这里必须由调用方（bin/harness-j.sh）显式给，否则「在家目录误启动一次」就会
      *                   永久污染之后所有新建会话的 workdir——实测踩过，页面新会话全落在 /Users/apple。
      */
     public ServeCommand(int port, String webDirArg, String workDirArg) {

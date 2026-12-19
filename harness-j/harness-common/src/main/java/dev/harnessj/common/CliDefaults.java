@@ -78,7 +78,7 @@ public final class CliDefaults {
      * 会让之后每个新建会话都落在 /Users/apple（实测踩过）。脚本侧用它把意图显式传进来。
      */
     public static final String DEF_WORK_DIR_ENV = "HARNESS_WORK_DIR";
-    /** 工作区环境变量名（历史别名，与 harness-j-log 保持一致，优先级低于 HARNESS_WORK_DIR）。 */
+    /** 工作区环境变量名（历史别名，与 harness-j-log.sh 保持一致，优先级低于 HARNESS_WORK_DIR）。 */
     public static final String DEF_WORKSPACE_ENV = "HARNESS_WORKSPACE";
     /** web 目录推断的兄弟路径。 */
     public static final String DEF_WEB_DIR_SIBLING = "harness-front/harness-h5";

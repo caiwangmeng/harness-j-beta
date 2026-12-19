@@ -17,8 +17,27 @@ JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
 # HARNESS_JAVA_OPTS=        # 整套替换（连内置系统属性一起不要），自己兜全责时用
 # HARNESS_JAVA_OPTS_EXTRA=  # 在默认档位后追加（同 -D 后者赢）。排障例：-Djdk.tracePinnedThreads=full
 # HARNESS_TMP_DIR=          # 默认 ~/.harness/tmp（sqlite-jdbc 解 native 库处，别放 /tmp：系统会清）
-# HARNESS_LOG_DIR=          # 默认 ~/.harness/logs（GC 日志 / heap dump / hs_err）
-# HARNESS_TMP_KEEP_DAYS=14  # ~/.harness/tmp/harness/logs 下会话运行日志的保留天数（0=不清理）
+#                           # 副作用：RunLog 的会话日志落在 <此目录>/harness/logs/harness-<sid>.log
+# HARNESS_LOG_DIR=          # 默认 ~/.harness/logs（GC 日志 / heap dump / hs_err / JFR）
+# HARNESS_TMP_KEEP_DAYS=14  # 会话运行日志保留天数（0=不清理）。会同时清 ~/.harness/tmp 与旧默认
+#                           # 落点 $TMPDIR/harness/logs 两处（后者只收录未走 bin/harness-j.sh 启动的残留）
+
+# ---------- 日志落点（三个文件，别指望它们同名）----------
+# 排障时最容易踩的坑是"以为开了文件日志其实没开"：log4j2 的 RollingFile 只在解析出
+# harness.log.file / HARNESS_LOG_TARGET 时才装载，解析不出就是 console-only（无默认路径）。
+# 而 shell 重定向用的是另一组变量，名字相近但完全不同——所以务必看清下面对照表。
+# HARNESS_LOG_TARGET=$HOME/.harness-j/harness.log
+#       ↑ log4j2 结构化日志（带时间戳/级别/线程，无 ANSI，20MB×5 自动轮转）。首选看这个。
+#         等价写法：HARNESS_JAVA_OPTS_EXTRA="-Dharness.log.file=/path/to/log"
+# HARNESS_LOG_FILE=$HOME/.harness-j.stderr.log
+#       ↑ serve 进程 stderr 的落盘副本（log4j2 的 Console appender 走 stderr，故与上是同一批
+#         内容的两份拷贝）。留着是因为它还能抓到未被门面接管的裸 stderr。
+# HARNESS_RENDER_LOG=$HOME/.harness-j.render.log
+#       ↑ serve 进程 stdout 的落盘副本（CLI 渲染流：token 碎片 + ANSI 色码）。只有排 UI 才用。
+# HARNESS_SHELL_LOG_MAX=20971520   # 上面两个 shell 落盘副本的轮转阈值（shell 重定向不会自转）
+# HARNESS_SHELL_LOG_KEEP=3         # 保留几份历史（0=不轮转，会无限增长）
+# 读法一律走 harness-j-log（默认输出结构化日志；raw / render / sessions 分别是上面三份）。
+# 历史遗留：改造前 stdout+stderr 混写 ~/.harness-j.log，渲染碎片占 99% 行数，已停用但文件保留。
 # MAVEN_OPTS=               # 默认 -Xmx512m（自动打包时的 mvn 进程）
 
 # ---------- 进程自述探针（d-impl/harness-probe-agent，-javaagent；整层可摘）----------

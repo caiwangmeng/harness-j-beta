@@ -76,7 +76,7 @@
                 <version>${project.version}</version>
             </dependency>
             <!-- IM 通道两段式（CR-11）：契约 harness-im 可被核心依赖；实现 harness-im-feishu
-                 只以 META-INF/services 激活，且其 SDK jar 走外挂 classpath（见 bin/harness-j），
+                 只以 META-INF/services 激活，且其 SDK jar 走外挂 classpath（见 bin/harness-j.sh），
                  故工程内无人 compile 依赖它。 -->
             <dependency>
                 <groupId>dev.harnessj</groupId>

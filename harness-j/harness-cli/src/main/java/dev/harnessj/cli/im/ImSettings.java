@@ -91,7 +91,7 @@ public final class ImSettings {
     static List<Path> candidates(Path workDir, Path dataDir) {
         List<Path> out = new ArrayList<>();
         add(out, System.getenv(ImDefaults.ENV_CONFIG));
-        // HARNESS_J_HOME 由 bin/harness-j 导出；没导出时从工作区往上找 self/feishu。
+        // HARNESS_J_HOME 由 bin/harness-j.sh 导出；没导出时从工作区往上找 self/feishu。
         Path home = child(System.getenv("HARNESS_J_HOME"), "../" + REL_PATH);
         if (home != null) out.add(home);
         if (dataDir != null) out.add(sibling(dataDir.getParent(), "feishu.json"));

@@ -5,7 +5,7 @@ package dev.harnessj.probe;
  *
  * <p>这是 CR-5「常量集中在 harness-common」的<b>有意例外</b>：{@code d-impl/harness-probe-agent} 必须能
  * 被整层摘除，摘掉之后「字段叫什么、开关是什么、阈值多少」这些对外口径仍需有唯一真源，否则文档与
- * {@code harness-j-log probe} 会各说各话。故常量随契约走，实现方只读不定义。
+ * {@code harness-j-log.sh probe} 会各说各话。故常量随契约走，实现方只读不定义。
  *
  * <p>本机基线（见 {@code bin/jvm-opts.sh} 头）：2核4线程 / 8GB / serve 档 {@code -Xmx768m -XX:SoftMaxHeapSize=384m}
  * {@code -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}。阈值按「值得人看一眼」定，不按「出事了」定。
@@ -38,7 +38,7 @@ public final class ProbeDefaults {
     public static final String PROP_DIR = "harness.probe.dir";
 
     // ---- 产物 ----
-    /** 体征快照（原子覆盖，供 harness-j-log probe / 脚本读；进程死了文件还在）。 */
+    /** 体征快照（原子覆盖，供 harness-j-log.sh probe / 脚本读；进程死了文件还在）。 */
     public static final String SNAPSHOT_FILE = "probe.json";
     /** 进程级自述日志 {@code probe-<pid>.log}。刻意不走日志门面：门面在 RunLog.install() 之后才绑流， */
     /** premain 阶段写门面会把整个进程的日志从会话文件里摘出去（见 CR-11.2 与 README「日志在哪里」）。 */
@@ -64,7 +64,7 @@ public final class ProbeDefaults {
     public static final int DEF_QUIET_TICKS = 10;             // 但最长每 10 拍仍打一条，证明进程还活着
 
     // ---- 收尾 ----
-    /** 退出钩子的总预算：超时直接放弃，绝不能让 harness-j-stop 从 kill 升级到 kill -9。 */
+    /** 退出钩子的总预算：超时直接放弃，绝不能让 harness-j-stop.sh 从 kill 升级到 kill -9。 */
     public static final long DEF_EXIT_GRACE_MS = 200;
     /** 崩溃现场认领的回看窗口：比本进程启动时间更早的不算「上次崩的」。 */
     public static final String CRASH_GLOB_HSERR = "hs_err";

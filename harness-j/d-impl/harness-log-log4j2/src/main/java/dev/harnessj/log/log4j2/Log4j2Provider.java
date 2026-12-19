@@ -215,7 +215,15 @@ public final class Log4j2Provider implements LogProvider {
         }
     }
 
-    /** {@code -Dharness.log.file} → {@code $HARNESS_LOG_FILE} → 默认 {@code ~/.harness-j/harness.log}。 */
+    /**
+     * {@code -Dharness.log.file} → {@code $HARNESS_LOG_TARGET} → 解析不出就是 {@code null}。
+     *
+     * <p><b>没有默认路径</b>：返回 null 时 {@code initialize()} 走 console-only 配置，
+     * RollingFile 整个不装载。别指望"什么都不配也会落文件"——实测这样静默过很久。
+     *
+     * <p>环境变量名是 {@code HARNESS_LOG_TARGET}，<b>不是</b> {@code HARNESS_LOG_FILE}：后者是
+     * bin/harness-j.sh 里 shell 重定向的落点，两者同名会让人以为开了文件日志而实际没开。
+     */
     private static String file() {
         String f = first(System.getProperty(PROP_FILE), System.getenv("HARNESS_LOG_TARGET"));
         if (f == null || f.isBlank() || f.equalsIgnoreCase("off") || f.equalsIgnoreCase("none")) return null;

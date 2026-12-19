@@ -610,7 +610,7 @@ enableThinking，建议改选项模式）、成本货币字段单位、`TestCase
 
 1. **构建期**：`harness-im-feishu` 不在 `d-impl` 默认 `<modules>`，需 `-Pfeishu` 才构建 → 默认 `mvn package` 不下载 21MB SDK；
 2. **打包期**：SDK **不进** `harness-cli` fat jar（实测主 jar 18M、外挂 jar 27M 分离）；
-3. **启动期**：`bin/harness-j` 的 `harness_launch` 仅在飞书实现 jar 存在时改用 `-cp 主jar:实现jar`，否则保持原 `-jar` 形态（`serve_pid()`/`harness-j-stop` 三种形态均已适配并实测）；
+3. **启动期**：`bin/harness-j.sh` 的 `harness_launch` 仅在飞书实现 jar 存在时改用 `-cp 主jar:实现jar`，否则保持原 `-jar` 形态（`serve_pid()`/`harness-j-stop.sh` 三种形态均已适配并实测）；
 4. **运行期**：配置缺失 / `enabled:false` / `HARNESS_FEISHU=off` 任一成立 → `ImSettings` 直接返回 disabled（`off` 时**连凭据文件都不读**），契约类不加载、不订阅事件、不建表。实测禁用态飞书日志 **0 行**、`/api/*` 全 200。
 
 ### 8.3 与 Web 共享 session 的机制
