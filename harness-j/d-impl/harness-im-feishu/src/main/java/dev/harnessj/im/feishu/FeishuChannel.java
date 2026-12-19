@@ -214,8 +214,12 @@ public final class FeishuChannel implements ImChannel {
         try {
             // 卡片按钮带 chat_id + 操作人 open_id，是补 open→chat 映射的第二条路
             //（比菜单事件强：它有 chat_id）。人在卡片上点一下，之后菜单点击就找得到会话了。
+            // 但<b>只认已确认为单聊的 chat</b>：卡片可能被转发进群，群里的按钮点一下就把
+            // 群 id 记成"这个人的当前会话入口"，下一次菜单点击（事件里没有 chat_id）就会把
+            // 本该私发的会话列表/审批内容打进那个群 —— 这正是 dmChats 这张表存在的理由。
             String operator = ev.getOperatorId();
-            if (operator != null && !operator.isBlank() && ev.getChatId() != null && !ev.getChatId().isBlank()) {
+            if (operator != null && !operator.isBlank() && ev.getChatId() != null
+                    && !ev.getChatId().isBlank() && Boolean.TRUE.equals(dmChats.get(ev.getChatId()))) {
                 h.onSenderSeen(operator, ev.getChatId());
             }
             Map<String, String> value = new LinkedHashMap<>();

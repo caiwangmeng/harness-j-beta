@@ -28,5 +28,16 @@
   "text_chunk_chars": 3500,
   "stream_throttle_ms": 600,
   "stream_throttle_chars": 120,
-  "stream_initial_text": "🤔 已收到，正在处理…"
+  "stream_initial_text": "🤔 已收到，正在处理…",
+
+  "_菜单_说明": "机器人自定义菜单在【开发者后台 → 应用能力 → 机器人 → 自定义菜单】里加，响应动作选「推送事件」，事件标识照下面四组抄（大小写不敏感，但必须逐字相同）。展示形式选「悬浮菜单」需飞书 7.22+；菜单只在单聊渲染，群里不出现；发布版本后约 5 分钟才生效。这里配的是【服务端如何响应】，配错不会报错、只会点了没反应，所以事件标识也可以在 /im.html 页面上直接抄。",
+  "menu_enabled": true,
+  "menu_new_session_keys": ["new_session", "/new"],
+  "menu_list_session_keys": ["list_sessions", "/sessions"],
+  "menu_console_keys": ["open_console", "/console"],
+  "menu_help_keys": ["help", "/help"],
+
+  "_网页应用_说明": "会话管理台（/im.html，搜索/重命名/切换/推卡片）。web_base_url 留空则由 serve 用实际监听端口拼本机地址；发给飞书的链接会套成 AppLink，web_app_mode 决定打开形态：sidebar-semi=半屏侧边栏（默认，不打断聊天窗口）、sidebar=整侧栏、window=独立窗口。刻意留空字符串则不套 AppLink、直接发裸 http 地址（在电脑浏览器里用更方便）。",
+  "web_base_url": "",
+  "web_app_mode": "sidebar-semi"
 }

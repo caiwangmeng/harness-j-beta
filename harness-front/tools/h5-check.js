@@ -71,13 +71,20 @@ function load(spec) {
   return m;
 }
 
+/* 入口清单：index.html 与 im.html 各一个 <script type="module">，两个都要检。
+ * 只查 main.js 时 im.js 完全不在自检范围内（表现为"改了管理台页面，自检全绿"——
+ * 静默漏检比报错危险，这是本文件开头就写下的立场）。第 3 个参数可覆盖，逗号分隔。 */
+const ROOTS = (process.argv[3] || 'main.js,im.js').split(',').map((f) => './' + f.trim());
+
 (async () => {
   setTimeout(() => { console.log('WATCHDOG 45s 未完成'); process.exit(3); }, 45000).unref?.();
-  const root = load('./main.js');
-  await root.link((spec) => Promise.resolve(load(spec)));
-  console.log(`OK 链接：${cache.size}/${FILES.length} 个模块全部解析，每个 import 名都有对应 export`);
-  await root.evaluate(ctx, { breakOnSigint: false });
-  console.log('OK 求值：boot() 执行完毕 —— 无 TDZ、无对 import 绑定赋值');
+  for (const r of ROOTS) {
+    const root = load(r);
+    await root.link((spec) => Promise.resolve(load(spec)));
+    console.log(`OK 链接 ${r}：累计 ${cache.size}/${FILES.length} 个模块已解析，每个 import 名都有对应 export`);
+    await root.evaluate(ctx, { breakOnSigint: false });
+    console.log(`OK 求值 ${r}：boot 执行完毕 —— 无 TDZ、无对 import 绑定赋值`);
+  }
   // window/globalThis/Symbol/constructor 是宿主探测；timeout/breakOnSigint 是 Node 的
   // SourceTextModule.evaluate(options) 反查沙箱全局自身的选项名 —— 都是脚手架噪音，非模块代码引用
   const noise = new Set(['window', 'globalThis', 'Symbol', 'constructor', 'timeout', 'breakOnSigint', 'inspect', 'then']);

@@ -287,7 +287,19 @@ async function loadSessions() {
   // 列表是 innerHTML='' 整块重建的，计时节点随之换掉：把读数重贴到新节点上，
   // 否则运行中每刷新一次会话列表，顶栏/侧栏的秒表就空白一秒。
   renderTiming();
+  // 深链优先：?session=xxx 让 IM 管理台（js/im.js）能把人直接送到某条对话。
+  // 侧边栏里点链接是整窗导航，若只到首页、还要人在列表里再找一遍，等于丢掉刚建立的上下文。
+  // 必须命中列表里的真实 id 才切（打错的链接就退回默认的"打开第一条"，不会停在空白会话上）。
+  const deep = deepSession();
+  if (deep && !state.session && (list || []).some((s) => s.id === deep)) { selectSession(deep); return; }
   if (!state.session && list && list.length) selectSession(list[0].id);
+}
+
+/** ?session= 取值。手写解析而不用 URLSearchParams：本文件其余部分都只用最基础的浏览器 API。 */
+function deepSession() {
+  const m = /[?&]session=([^&#]+)/.exec(location.search || '');
+  if (!m) return '';
+  try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
 }
 
 /**

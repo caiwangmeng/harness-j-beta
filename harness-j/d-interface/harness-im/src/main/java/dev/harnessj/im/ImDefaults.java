@@ -40,8 +40,16 @@ public final class ImDefaults {
     public static final String KEY_MENU_NEW_SESSION_KEYS = "menu_new_session_keys";
     public static final String KEY_MENU_LIST_SESSION_KEYS = "menu_list_session_keys";
     public static final String KEY_MENU_HELP_KEYS = "menu_help_keys";
+    /** 菜单项「会话管理台」的事件标识别名（点开回一条侧边栏网页应用链接）。 */
+    public static final String KEY_MENU_CONSOLE_KEYS = "menu_console_keys";
     /** 会话列表卡片上「打开网页管理台」的基址；留空则由 serve 用本机端口拼。 */
     public static final String KEY_WEB_BASE_URL = "web_base_url";
+    /**
+     * 网页应用的打开方式（AppLink 的 {@code mode}）。飞书支持 sidebar / sidebar-semi /
+     * window / appCenter，不同客户端版本支持的取值不完全一样，写错只会退回普通窗口打开，
+     * 因此做成可配而不是硬编码。留空 = 不套 AppLink，直接发裸 http 链接（网页/群里都能点）。
+     */
+    public static final String KEY_WEB_APP_MODE = "web_app_mode";
 
     // ---------- 环境变量兜底（排障时不想改配置文件也能临时接上） ----------
 
@@ -95,7 +103,24 @@ public final class ImDefaults {
     public static final String MENU_EVENT_LIST_SESSIONS = "list_sessions";
     /** 帮助。 */
     public static final String MENU_EVENT_HELP = "help";
+    /** 打开网页会话管理台（回一条 AppLink 侧边栏链接）。 */
+    public static final String MENU_EVENT_CONSOLE = "open_console";
     /** 飞书事件名（订阅用）。 */
     public static final String EVENT_BOT_MENU = "application.bot.menu_v6";
+
+    // ---------- 网页应用（侧边栏会话管理台） ----------
+
+    /** 侧边栏网页应用的页面路径（相对 webDir，由 serve 静态伺服）。 */
+    public static final String WEB_APP_PATH = "/im.html";
+    /** AppLink 前缀：卡片/消息里的裸 http 链接只会开普通窗口，套上它才能落到侧边栏。 */
+    public static final String DEF_APPLINK_PREFIX = "https://applink.feishu.cn/client/web_url/open";
+    /** 默认侧边栏（半屏）模式：不打断当前聊天窗口，手机上也能用。 */
+    public static final String DEF_WEB_APP_MODE = "sidebar-semi";
+    /** 可选的 AppLink 打开模式（写错时飞书只退回默认窗口打开，不报错，所以要在这里做归一）。 */
+    public static final String APP_MODE_SIDEBAR = "sidebar";
+    public static final String APP_MODE_SIDEBAR_SEMI = "sidebar-semi";
+    public static final String APP_MODE_WINDOW = "window";
+    /** 大小写特殊（驼峰）：飞书文档里就是 appCenter，别顺手改成小写，会被判非法 mode。 */
+    public static final String APP_MODE_APP_CENTER = "appCenter";
 }
 

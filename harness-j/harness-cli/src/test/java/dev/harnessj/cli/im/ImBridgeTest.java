@@ -2,6 +2,7 @@ package dev.harnessj.cli.im;
 
 import dev.harnessj.event.EventBus;
 import dev.harnessj.im.ImConfig;
+import dev.harnessj.im.ImDefaults;
 import dev.harnessj.im.ImInbound;
 import dev.harnessj.permission.ApprovalManager;
 import dev.harnessj.permission.QuestionManager;
@@ -31,7 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ImBridgeTest {
 
     /** 最小宿主：只记录调用，不参与真实 run（网络与引擎都在别处测）。 */
-    private static final class FakeRunner implements Runner {
+    private static class FakeRunner implements Runner {
         String lastPrompt;
         boolean started = true;
         boolean stopCalled;
@@ -268,5 +269,340 @@ class ImBridgeTest {
         // 想关掉：写 enabled: false 必须赢过 load 的 putIfAbsent
         Map<String, Object> off = ImSettings.parseLenient("APP ID: cli_x\nApp Secret：y\nenabled: false\n");
         assertFalse(ImConfig.fromMap(off).enabled(), "显式 enabled:false 必须能关（putIfAbsent 不覆盖已有值）");
+    }
+
+    // ==================== 网页应用（侧边栏会话管理台） ====================
+
+    /**
+     * 管理台链接必须是 AppLink 包装后的地址，且带上 chat。
+     *
+     * <p>两个静默失效点：① 裸 http 链接在飞书客户端里开成独立浏览器窗口（需求要的是侧边栏），
+     * 页面看着"能打开"其实形态全错；② 少带 chat 时页面不知道该给哪条聊天切会话，
+     * 用户得在窄栏里自己认出 open_id —— 等于功能没做。
+     */
+    @Test
+    void consoleUrlWrapsAppLinkAndCarriesChat() {
+        ImBindings bs = ImBindings.load(null);
+        EventBus bus = new EventBus();
+        ImConfig cfg = ImConfig.fromMap(Map.of(
+                "enabled", true, "app_id", "cli_x", "app_secret", "y", "web_app_mode", "sidebar"));
+        ImBridge bridge = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus), cfg, bs);
+        bridge.setWebBase("http://127.0.0.1:48080/");   // 尾斜杠要能消化掉
+
+        String url = bridge.consoleUrl("oc_abc123");
+        assertTrue(url.startsWith("https://applink.feishu.cn/client/web_url/open?mode=sidebar&url="),
+                "应套 AppLink 且保留 mode，实际 " + url);
+        assertTrue(url.contains("%2Fim.html"), "页面路径必须被转义进 url 参数，实际 " + url);
+        assertTrue(url.contains("oc_abc123"), "必须带上 chat，否则页面不知道该切哪条绑定");
+        assertFalse(url.contains("48080//"), "基址尾斜杠不该拼出双斜杠");
+    }
+
+    /** web_app_mode 留空 = 发裸链接（有人就在电脑浏览器里用，套 AppLink 反而打不开）。 */
+    @Test
+    void blankAppModeSendsPlainUrl() {
+        ImBindings bs = ImBindings.load(null);
+        EventBus bus = new EventBus();
+        ImBridge bridge = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus), ImConfig.disabled(), bs);
+        bridge.setWebBase("http://127.0.0.1:48080");
+        assertEquals("http://127.0.0.1:48080/im.html?chat=oc_plain", bridge.consoleUrl("oc_plain"));
+        // 拿不到基址时必须给空串：卡片拿空串就不建按钮，否则会贴一条打不开的死链
+        ImBridge noBase = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus), ImConfig.disabled(), bs);
+        assertEquals("", noBase.consoleUrl("oc_plain"), "serve 地址未知时不得生成链接");
+    }
+
+    /**
+     * AppLink mode 写错只会被飞书静默退回普通窗口（不报错、无日志），所以归一必须在这层做，
+     * 且<b>未知值不能原样透传</b>——透传等于把同一个静默失效留给线上。
+     */
+    @Test
+    void appModeIsNormalizedNotPassedThrough() {
+        assertEquals("sidebar", ImConfig.fromMap(Map.of("web_app_mode", "SideBar")).webAppMode());
+        assertEquals("sidebar-semi", ImConfig.fromMap(Map.of("web_app_mode", "semi")).webAppMode());
+        assertEquals("window", ImConfig.fromMap(Map.of("web_app_mode", "WINDOW")).webAppMode());
+        assertEquals("sidebar-semi", ImConfig.fromMap(Map.of("web_app_mode", "抽屉")).webAppMode(),
+                "无法识别的写法应退回默认而不是原样发给飞书");
+        assertEquals("", ImConfig.disabled().webAppMode(), "没配就该是空（=不套 AppLink）");
+    }
+
+    /** 菜单别名分组：管理台这一组必须能被认出来（否则点了菜单只落 default 分支，回一句"没实现"）。 */
+    @Test
+    void menuConsoleGroupResolvesBuiltInAndAlias() {
+        ImConfig c = ImConfig.fromMap(Map.of("menu_console_keys", "console,open_web"));
+        assertEquals(ImConfig.GROUP_CONSOLE, c.menuGroup("open_console"));
+        assertEquals(ImConfig.GROUP_CONSOLE, c.menuGroup("CONSOLE"));
+        assertEquals(ImConfig.GROUP_CONSOLE, c.menuGroup("open_web"));
+        // 内置名永远有效：别名是加法不是替换（改了配置也不会把默认写法弄失灵）
+        assertTrue(c.menuConsoleKeys().contains(ImDefaults.MENU_EVENT_CONSOLE));
+        // 且不与既有分组打架
+        assertEquals(ImConfig.GROUP_NEW, c.menuGroup(ImDefaults.MENU_EVENT_NEW_SESSION));
+        assertEquals(ImConfig.GROUP_LIST, c.menuGroup(ImDefaults.MENU_EVENT_LIST_SESSIONS));
+        assertNull(c.menuGroup("没配过的名字"));
+    }
+
+    /** 管理台左栏一行数据：绑定、命名、使用史、待办数都要在同一次取数里给齐。 */
+    @Test
+    void chatsExposesBindingsForConsole(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        String chat = "oc_console_row";
+        String sid = bs.resolve(chat, () -> ImBindings.sessionIdFor(chat));
+        bs.bindOpenId("ou_me1", chat);
+        bs.setName(sid, "飞书这条");
+        SessionStore store = new InMemorySessionStore();
+        store.create(sid, "/tmp", "mock");
+        EventBus bus = new EventBus();
+        ImBridge bridge = new ImBridge(new FakeRunner(), store, new ApprovalManager(bus),
+                new QuestionManager(bus), ImConfig.disabled(), bs);
+
+        List<ImBridge.ChatRow> rows = bridge.chats();
+        assertEquals(1, rows.size());
+        ImBridge.ChatRow r = rows.get(0);
+        assertEquals(chat, r.chat());
+        assertEquals(sid, r.session());
+        assertEquals("飞书这条", r.sessionLabel(), "用户命名优先于引擎标题");
+        assertTrue(r.history().contains(sid), "使用史必须包含当前会话（页面靠它做「切回去」）");
+        assertEquals(1, r.openIds().split(" ").length, "反向学到的 open_id 要能显示（排障靠它认人）");
+
+        Map<String, String> meta = bridge.consoleMeta();
+        assertEquals("false", meta.get("mounted"), "未 attach 通道时 mounted 必须是 false");
+        assertTrue(meta.get("menuNew").contains("new_session"), "别名要回显，供开发者后台逐字抄");
+        assertNotNull(meta.get("menuConsole"));
+    }
+
+    /** 手工绑定只做形状校验（真校验不了 id 归属），但畸形输入必须挡住并说清去哪儿拿。 */
+    @Test
+    void manualBindRejectsMalformedIds(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        EventBus bus = new EventBus();
+        ImBridge bridge = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus), ImConfig.disabled(), bs);
+        assertNotNull(bridge.bindOpenChat("", "oc_1234567890"), "空 open_id 必须拒");
+        assertNotNull(bridge.bindOpenChat("ou_1234567890", "chat_x"), "非 oc_ 前缀的 chat 必须拒");
+        assertNull(bridge.bindOpenChat("ou_1234567890", "oc_1234567890"), "两个都像样就该接受");
+        assertEquals("oc_1234567890", bs.chatOfOpenId("ou_1234567890"));
+        // 未连接时 nudge 要如实报错，而不是"点了没反应"
+        assertNotNull(bridge.nudge("oc_1234567890", "sessions"), "通道没起来必须返回错误信息");
+    }
+
+    /**
+     * 推卡片必须把失败说回来。
+     *
+     * <p>钉的是"假成功"：管理台点「发到飞书」后，人不会立刻回头盯飞书窗口。若通道不在位时
+     * 还返回成功，页面就写着"已发送"而实际什么都没发 —— 排障入口最坏的失效形态。
+     */
+    @Test
+    void pushReportsFailureWithoutChannel() {
+        ImBridge bridge = bridgeWith(new FakeRunner());
+        assertNotNull(bridge.pushSessions("oc_nochannel"), "通道未接入必须返回错误文案");
+        assertNotNull(bridge.pushSessions(""), "空 chat 也要挡住");
+    }
+
+    /**
+     * 绑定指向一条已不存在的会话时，管理台这一行仍要出得来、且如实标出来。
+     *
+     * <p>这是会真实发生的状态：会话被外部手段清掉（换库/清库/直接删 .db），而
+     * {@code ImBindings.peek} 只看映射不看库。页面若把它当不存在，用户就看到"我明明绑过，
+     * 列表里却找不到"——正是本需求要治的那类静默失效；如实显示成"已删"才能排掉。
+     */
+    @Test
+    void chatsTolerateDanglingBinding(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        bs.rebind("oc_gone", "fs_deleted");
+        bs.rebind("oc_ok", "fs_alive");
+        bs.rebind("oc_blank", "   ");       // rebind 的守卫应把它挡掉（映射表不接受空目标）
+        EventBus bus = new EventBus();
+        SessionStore store = new InMemorySessionStore();
+        store.create("fs_alive", "/tmp", "mock");
+        ImBridge bridge = new ImBridge(new MapBackedRunner(), store,
+                new ApprovalManager(bus), new QuestionManager(bus), ImConfig.disabled(), bs);
+        List<ImBridge.ChatRow> rows = bridge.chats();
+        assertEquals(2, rows.size(), "空目标不该进映射，两条有效绑定都要给出");
+        assertTrue(rows.stream().noneMatch(r -> "oc_blank".equals(r.chat())), "空白 session 必须被 rebind 挡下");
+        ImBridge.ChatRow dangling = rows.stream()
+                .filter(r -> r.chat().equals("oc_gone")).findFirst().orElseThrow();
+        assertEquals("fs_deleted", dangling.sessionLabel(), "查不到会话时退回 id 本身，不给空");
+        assertFalse(dangling.running(), "没落库的会话不该被算成运行中");
+    }
+
+    /** 行为等同 ServeCommand 那个 lambda：busy 查 ConcurrentHashMap，null 键会抛。 */
+    private static final class MapBackedRunner extends FakeRunner {
+        private final java.util.concurrent.ConcurrentHashMap<String, Boolean> busy =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        @Override
+        public boolean busy(String sessionId) {
+            return Boolean.TRUE.equals(busy.get(sessionId));   // get(null) → NPE，正是被测的坑
+        }
+    }
+
+    /**
+     * 点「新建会话」后必须回一张<b>卡片</b>（需求原话），不是纯文本，且带得走"接下来做什么"。
+     *
+     * <p>为什么要拿假通道接住出站：这条链路此前只有真机能验，而它一旦退回纯文本或漏掉按钮，
+     * 现象是"手机上想切回旧会话只能手打 /switch <序号>"——功能没坏但基本不可用。
+     */
+    @Test
+    void newSessionRepliesWithCard(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        EventBus bus = new EventBus();
+        SessionStore store = new InMemorySessionStore();
+        ImBridge bridge = new ImBridge(new FakeRunner(), store, new ApprovalManager(bus),
+                new QuestionManager(bus), ImConfig.disabled(), bs);
+        CapturingChannel ch = new CapturingChannel();
+        bridge.attach(ch);
+        // 菜单事件里没有 chat_id，只认"这个人在哪条单聊说过话"——没学到映射时它会整条丢弃
+        //（宁可不发，也不能把会话列表猜发到某个群里）。所以先喂一条入站把映射建立起来。
+        bridge.onSenderSeen("ou_newsession", "oc_newchat");
+
+        bridge.onMenuEvent("ou_newsession", "new_session");
+
+        assertNotNull(ch.card, "菜单新建会话必须回卡片");
+        assertTrue(ch.card.title().contains("已开启新会话"), "标题要直接说明结果，实际：" + ch.card.title());
+        String flat = ch.card.asText();
+        assertTrue(flat.contains("工作区"), "要带上工作区，否则人不知道新会话落在哪个目录：" + flat);
+        boolean hasList = ch.card.buttons().stream().anyMatch(b -> "sessions".equals(b.value().get("action")));
+        boolean hasNew = ch.card.buttons().stream().anyMatch(b -> "newSession".equals(b.value().get("action")));
+        assertTrue(hasList && hasNew, "卡片要给出「看列表切回去」与「再开一条」两个入口，实际按钮数："
+                + ch.card.buttons().size());
+        // 绑定要落到那条<b>单聊 chat</b> 上（菜单事件只有 open_id，靠映射找回 chat）。
+        // 少这一步就是"点了新建、发出去的话还接在老对话后面"——本需求最核心的那条坑。
+        String bound = bs.peek("oc_newchat");
+        assertNotNull(bound, "菜单新建后，这条单聊必须已经指向新会话");
+        assertTrue(bound.startsWith("fs-"), "IM 会话前缀应为 fs-，实际 " + bound);
+        assertTrue(ch.card.asText().contains(bound), "卡片上显示的会话 id 必须与绑定一致，否则人无法核对");
+    }
+
+    /**
+     * 只记下出站内容的假通道（不联网）。
+     *
+     * <p>卡片是 IM 侧最主要的出站形态，而 push 那条链路"成没成功"直接决定管理台说什么，
+     * 所以两个开关要能分别制造失败：只让 sendCard 抛 → 验降级到纯文本仍算成功；
+     * 两个都抛 → 验错误被如实回传（而不是回一句"已发送"）。
+     */
+    private static final class CapturingChannel implements dev.harnessj.im.ImChannel {
+        dev.harnessj.im.ImCard card;
+        String text;
+        boolean failCard;
+        boolean failText;
+
+        @Override
+        public String name() {
+            return "fake";
+        }
+
+        @Override
+        public void start(dev.harnessj.im.ImHost host) {
+        }
+
+        @Override
+        public boolean isConnected() {
+            return true;
+        }
+
+        @Override
+        public void sendText(String chatId, String text) throws Exception {
+            if (failText) throw new IllegalStateException("text down");
+            this.text = text;
+        }
+
+        @Override
+        public String sendCard(String chatId, dev.harnessj.im.ImCard card) throws Exception {
+            if (failCard) throw new IllegalStateException("card down");
+            this.card = card;
+            return "om_fake";
+        }
+
+        @Override
+        public void updateCard(String messageId, dev.harnessj.im.ImCard card) {
+        }
+
+        @Override
+        public ImReply openReply(String chatId) {
+            return null;
+        }
+
+        @Override
+        public String botOpenId() {
+            return "ou_bot";
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
+    /** 菜单「会话管理台」必须回一条**带侧边栏链接**的卡片（这是"网页应用"三项里唯一的 IM 入口）。 */
+    @Test
+    void menuConsoleSendsCardWithAppLinkButton(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        EventBus bus = new EventBus();
+        ImBridge bridge = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus),
+                ImConfig.fromMap(Map.of("enabled", true, "app_id", "cli_x", "app_secret", "y",
+                        "web_app_mode", "sidebar")), bs);
+        CapturingChannel ch = new CapturingChannel();
+        bridge.attach(ch);
+        bridge.setWebBase("http://127.0.0.1:48080");
+        bridge.onSenderSeen("ou_console", "oc_console");
+
+        bridge.onMenuEvent("ou_console", "open_console");
+
+        assertNotNull(ch.card, "菜单点管理台必须有回执，否则表现就是「点了没反应」");
+        dev.harnessj.im.ImCard.Button link = ch.card.buttons().stream()
+                .filter(dev.harnessj.im.ImCard.Button::isLink).findFirst().orElse(null);
+        assertNotNull(link, "卡片上必须有跳链按钮：" + ch.card.asText());
+        assertTrue(link.url().startsWith("https://applink.feishu.cn/client/web_url/open?mode=sidebar"),
+                "必须套 AppLink 才落在侧边栏，实际 " + link.url());
+        assertTrue(link.url().contains("oc_console"), "链接要带 chat，页面才不用人选：" + link.url());
+        // 降级面：拿不到网页基址时不得贴死链（linkButton 自己会跳过，卡片仍要发出去）
+        bridge.setWebBase("");
+        ch.card = null;
+        bridge.onMenuEvent("ou_console", "open_console");
+        assertNull(ch.card, "基址未知时不该发一张带死链的卡片");
+        assertTrue(String.valueOf(ch.text).contains("拿不到网页地址"), "但要在纯文本里说清原因：" + ch.text);
+    }
+
+    /**
+     * 推卡片的三态：已发出 / 卡片坏了退纯文本（仍算成功）/ 两条都坏（必须报出来）。
+     *
+     * <p>中间那态最容易被写错：早先直接复用 {@code channelSend}，它把异常吞掉后自己降级，
+     * 于是调用方<b>永远</b>看到成功——管理台显示"已发送"而飞书里什么都没有。
+     */
+    @Test
+    void pushDistinguishesSentDegradedAndFailed(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        EventBus bus = new EventBus();
+        ImBridge bridge = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus), ImConfig.disabled(), bs);
+        CapturingChannel ch = new CapturingChannel();
+        bridge.attach(ch);
+        bs.rebind("oc_push", "fs_push");
+        assertNull(bridge.pushSessions("oc_push"), "通道正常时应算已发出");
+        assertNotNull(ch.card, "正常路径要发卡片");
+
+        ch.card = null;
+        ch.failCard = true;
+        assertNull(bridge.pushSessions("oc_push"), "卡片失败但纯文本到了，仍算发出（人在窗口里能收到）");
+        assertNotNull(ch.text, "必须真的降级成文本，而不是悄悄什么都不发");
+
+        ch.text = null;
+        ch.failText = true;
+        String err = bridge.pushSessions("oc_push");
+        assertNotNull(err, "两条路都失败时必须返回错误");
+        assertTrue(err.contains("都失败"), "要说清是两条路都不通，实际：" + err);
+    }
+
+    /** 反查 open_id 的辅助方法：一对多是真实存在的（同一条单聊可被多个 operator 事件学到）。 */
+    @Test
+    void opensOfIsReverseLookup(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        bs.bindOpenId("ou_a", "oc_shared");
+        bs.bindOpenId("ou_b", "oc_shared");
+        bs.bindOpenId("ou_c", "oc_other");
+        assertEquals(2, bs.opensOf("oc_shared").size());
+        assertEquals(List.of(), bs.opensOf(null));
+        assertEquals(List.of(), bs.opensOf("oc_none"), "没学到就该是空表，不是 null");
     }
 }

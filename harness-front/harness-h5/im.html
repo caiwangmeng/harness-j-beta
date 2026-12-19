@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>harness-j · 会话管理台（IM）</title>
+<!-- 飞书侧边栏网页应用（AppLink mode=sidebar）。刻意不复用 index.html 的那套 js/css：
+     侧边栏宽度只有 300~400px，聊天控制台（SSE + 流式渲染 + 速览栏）在这个宽度里跑不起来，
+     而且它 boot 时会 selectSession 抢当前会话，与本页的"管理"动作互相打断。
+     只借 base.css 的设计 token（配色/字体变量），布局自己一份。 -->
+<link rel="stylesheet" href="css/base.css?v=32">
+<link rel="stylesheet" href="css/im.css?v=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⇄</text></svg>">
+</head>
+<body>
+<div id="app">
+  <aside id="left">
+    <div class="brand">⇄ 会话管理台
+      <span class="badges"><span id="status" class="badge off">…</span><span id="ver" class="badge mute"></span></span>
+    </div>
+    <div id="hint" class="hint hidden"></div>
+
+    <div class="sec">谁在用哪条会话</div>
+    <div id="chats" class="chats"></div>
+
+    <div class="sec">开发者后台该配的事件标识</div>
+    <dl class="kv">
+      <dt>新建会话</dt><dd id="menuNew" class="mono"></dd>
+      <dt>会话列表</dt><dd id="menuList" class="mono"></dd>
+      <dt>管理台</dt><dd id="menuConsole" class="mono"></dd>
+      <dt>侧边栏模式</dt><dd id="appMode" class="mono"></dd>
+      <dt>网页基址</dt><dd id="base" class="mono"></dd>
+      <dt>机器人</dt><dd id="bot" class="mono"></dd>
+    </dl>
+    <p class="tip">菜单项在 <b>开发者后台 → 应用能力 → 机器人 → 自定义菜单</b> 里加，
+      响应动作选「推送事件」，事件标识照上表抄（大小写不敏感，但必须逐字相同）。
+      发布版本后<b>约 5 分钟</b>才生效；菜单只在<b>单聊</b>渲染，群里不出现。</p>
+    <div id="fresh" class="fresh"></div>
+  </aside>
+
+  <main id="right">
+    <div class="bar">
+      <input id="q" placeholder="搜索会话：名称 / id / 工作目录" autocomplete="off" spellcheck="false">
+      <button id="refresh" type="button" title="重新拉取（每 8 秒也会自动刷一次）">⟳</button>
+      <button id="newBtn" class="pri" type="button" title="新建一条会话并绑定到左栏选中的聊天">＋ 新建</button>
+      <button id="pushBtn" type="button" title="把会话列表卡片发到这条聊天">推卡片</button>
+      <button id="linkBtn" type="button" title="把「在侧边栏打开本页」的链接卡片发到这条聊天">发链接</button>
+    </div>
+    <div id="sessions" class="sessions"></div>
+    <footer class="foot">
+      这里只做管理：切换绑定、改名、搜索、看谁占着哪条会话。<b>发起任务请回聊天窗口或主控制台</b>
+      ——起一轮的唯一入口是 <code>/api/run</code>（同会话单 run 的 busy 表在那儿），本页刻意不开第二条。
+      <a href="/index.html">打开主控制台 →</a>
+    </footer>
+  </main>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script type="module" src="js/im.js?v=1"></script>
+</body>
+</html>

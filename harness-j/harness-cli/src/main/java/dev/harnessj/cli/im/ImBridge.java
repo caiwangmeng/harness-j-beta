@@ -4,6 +4,7 @@ import dev.harnessj.common.CliDefaults;
 import dev.harnessj.im.ImCard;
 import dev.harnessj.im.ImChannel;
 import dev.harnessj.im.ImConfig;
+import dev.harnessj.im.ImDefaults;
 import dev.harnessj.im.ImHost;
 import dev.harnessj.im.ImInbound;
 import dev.harnessj.permission.ApprovalManager;
@@ -118,10 +119,12 @@ public final class ImBridge implements ImHost {
         switch (cmd) {
             case "help" -> replyMd(in.chatId(), help());
             case "status" -> replyMd(in.chatId(), statusText(sid));
-            case "sessions", "ls" -> sendSessions(in.chatId(), sid);
+            case "sessions", "ls", "list" -> sendSessions(in.chatId(), sid);
             case "history", "h" -> sendHistory(in.chatId(), sid, arg);
             case "switch" -> doSwitch(in.chatId(), arg);
             case "new" -> doNew(in.chatId());
+            // 网页应用入口（与机器人菜单「会话管理台」同一个 doConsole，两条入口一份实现）。
+            case "console", "web", "im" -> doConsole(in.chatId());
             case "rename" -> doRename(in.chatId(), sid, arg);
             case "stop" -> {
                 runner.stop(sid);
@@ -153,6 +156,7 @@ public final class ImBridge implements ImHost {
                 /history [轮数] — 最近几轮摘要，默认 %d 轮
                 /new — 新建并切到一条会话
                 /switch <会话序号或 id> — 切会话
+                /console — 回一条「会话管理台」链接（飞书侧边栏网页应用：搜索/重命名/删除）
                 直接发文字 — 发新指令；会话正忙时自动作为追加消息注入
                 /stop — 停止当前会话
                 /thinking on|off — 慢思考开关
@@ -160,6 +164,7 @@ public final class ImBridge implements ImHost {
                 /pending — 待我处理（审批+提问）
                 /approve <id> [always] · /reject <id> — 审批文本口令兜底
                 /answer <id> <回答> — 回答模型提问
+                /rename <名称> — 给当前会话改名
                 /compact — 手动压缩上下文
                 """.formatted(cfg.historyTurns());
     }
@@ -208,12 +213,25 @@ public final class ImBridge implements ImHost {
     private void doNew(String target) {
         String sid = newSession(target);
         // 只回一句"已新建"是不够的：人不清楚新会话与旧会话的差别，会以为机器人没反应。
-        // 带上会话标题与工作区，一眼就能确认"我现在站在哪儿"。
+        // 需求原话是"回一张卡片告诉用户已开启新会话，请提问"，所以这里给卡片而不是纯文本：
+        // 手机上打字麻烦，把"看列表/回旧会话/开管理台"做成按钮比写一串斜杠命令有用得多。
+        // 旧卡片发不出去时 channelSend 会自动降级成 asText() 纯文本，不会一条都不剩。
         Session s = store.session(sid).orElse(null);
         String wd = s == null || s.workDir() == null || s.workDir().isBlank()
                 ? runner.defaultWorkDir() : s.workDir();
-        reply(target, "✅ 已开启新会话 " + sid + "\n工作区：" + wd + "\n直接发文字即可开始；"
-                + "发 /sessions 或点菜单可回到旧会话。");
+        ImCard.Builder b = ImCard.of("已开启新会话，请提问").template(ImCard.T_OK)
+                .kv("会话", sid)
+                .kv("标题", s == null || s.title() == null || s.title().isBlank() ? "（默认）" : ImView.cut(s.title(), 40))
+                .kv("工作区", wd)
+                .kv("慢思考", Boolean.TRUE.equals(runner.thinkingOf(sid)) ? "开" : "关")
+                .text("直接发文字就会在这条新会话里开工；会话正忙时再发的消息会作为追加指令注入。")
+                .div();
+        b.button("📃 会话列表（可切回旧的）", "sessions");
+        b.button("➕ 再开一条", "newSession");
+        String console = consoleUrl(target);
+        if (!console.isEmpty()) b.linkButton("🖥 管理台", console);
+        b.footer("不想点按钮就发文字：/sessions 看列表 · /switch <序号> 切回去 · /rename <名称> 改名");
+        channelSend(target, b.build());
     }
 
     /** 建会话 + 落绑定 + 回一句确认，返回新会话 id。 */
@@ -350,37 +368,71 @@ public final class ImBridge implements ImHost {
      */
     private void sendSessions(String chatId, String currentSid) {
         try {
-            int limit = cfg.sessionListLimit();
-            List<Session> mine = orderedSessions(chatId, limit);
-            String now = currentSid == null ? "" : currentSid;
-            ImCard.Builder b = ImCard.of("会话列表（" + mine.size() + " 条）")
-                    .text("点一行即可切换。当前：" + label(now, 30));
-            int i = 0;
-            for (Session s : mine) {
-                i++;
-                boolean cur = s.id().equals(now);
-                String mark = cur ? "▶ " : "";
-                String t = label(s.id(), 26);
-                String meta = s.turns() + " 轮 · $" + String.format(java.util.Locale.ROOT, "%.4f", s.totalCost())
-                        + " · " + ImView.when(s.updatedAt()) + (runner.busy(s.id()) ? " · 运行中" : "");
-                // 一行一个按钮（rowButton）：普通 button 在飞书里是横排，
-                // 十几条会话挤成三五行会把标题压成几个字，那就不叫列表了。
-                b.rowButton(mark + i + ". " + ImView.cut(t, 26), "switchSession",
-                        "session", s.id(), "meta", meta);
-            }
-            if (mine.isEmpty()) b.text("还没有会话。直接发一句指令即可开始。");
-            b.div();
-            b.button("➕ 新建会话", "newSession");
-            b.button("🔄 刷新列表", "sessions");
-            // 网页入口：卡片列表只能"看+切"，重命名/删除/搜索这种真正的列表操作得走网页
-            //（侧边栏网页应用）。base 拿不到时 linkButton 自动不建按钮，不会贴一条死链。
-            String base = webBase();
-            if (!base.isEmpty()) b.linkButton("🖥 打开会话管理台（重命名/删除/搜索）", base + "/im.html");
-            b.footer("手机上懒得点按钮就发文字：/new · /sessions · /switch <序号> · /rename <名称>");
-            channelSend(chatId, b.build());
+            String err = writeSessions(chatId, currentSid);
+            if (err != null) reply(chatId, err);
         } catch (Exception e) {
             log.warn("会话列表推送失败 chat={}: {}", chatId, brief(e));
             reply(chatId, "取会话列表失败：" + brief(e));
+        }
+    }
+
+    /**
+     * 渲染并发出会话列表卡片，返回错误信息（null=已发出）。
+     *
+     * <p>为什么把"失败原因"交回调用方而不是只 reply 一句：网页管理台点了「推卡片」后，
+     * 人不会立刻回头盯飞书窗口——如果这里只是内部吞掉，页面就会显示"已发送"而实际什么都没发，
+     * 这是排障入口最坏的假成功。聊天路径（{@link #sendSessions}）忽略返回值、照旧回一句文字。
+     */
+    private String writeSessions(String chatId, String currentSid) {
+        int limit = cfg.sessionListLimit();
+        List<Session> mine = orderedSessions(chatId, limit);
+        String now = currentSid == null ? "" : currentSid;
+        ImCard.Builder b = ImCard.of("会话列表（" + mine.size() + " 条）")
+                .text("点一行即可切换。当前：" + label(now, 30));
+        int i = 0;
+        for (Session s : mine) {
+            i++;
+            boolean cur = s.id().equals(now);
+            String mark = cur ? "▶ " : "";
+            String t = label(s.id(), 26);
+            String meta = s.turns() + " 轮 · $" + String.format(java.util.Locale.ROOT, "%.4f", s.totalCost())
+                    + " · " + ImView.when(s.updatedAt()) + (runner.busy(s.id()) ? " · 运行中" : "");
+            // 一行一个按钮（rowButton）：普通 button 在飞书里是横排，
+            // 十几条会话挤成三五行会把标题压成几个字，那就不叫列表了。
+            b.rowButton(mark + i + ". " + ImView.cut(t, 26), "switchSession",
+                    "session", s.id(), "meta", meta);
+        }
+        if (mine.isEmpty()) b.text("还没有会话。直接发一句指令即可开始。");
+        b.div();
+        // 动作按钮刻意不占整行：列表行已经一屏十几条，再叠两条大按钮会把"当前在哪条会话"
+        // 挤出首屏。短标签横排即可（飞书单容器上限 5 个，见 FeishuCards）。
+        b.button("➕ 新建会话", "newSession");
+        b.button("🔄 刷新列表", "sessions");
+        // 网页应用（侧边栏）：卡片列表只能"看+切"，重命名/删除/搜索这种真正的列表操作得走网页。
+        // 链接刻意带上 chat_id —— 飞书侧边栏打开后不必再手选"我在跟哪条聊天说话"。
+        // base 拿不到时 linkButton 自动不建按钮，不会贴一条死链。
+        String console = consoleUrl(chatId);
+        if (!console.isEmpty()) b.linkButton("🖥 会话管理台（搜索 / 重命名 / 删除）", console);
+        b.footer("手机上懒得点按钮就发文字：/new · /sessions · /switch <序号> · /rename <名称>");
+        ImCard card = b.build();
+        ImChannel c = channel;
+        if (c == null) return "IM 通道未接入，发不出去";
+        if (!c.isConnected()) return "长连接当前不通（见 serve 日志的飞书行），没发出去";
+        // 不复用 channelSend()：它把异常吞掉后自己降级成纯文本，调用方永远看到"成功"。
+        // 聊天路径那样降级没问题（人就在窗口里，收到文字也算收到），但管理台要点明
+        // "到底有没有到飞书"，所以这里自己发、自己判，并把降级这件事也回话给调用方。
+        try {
+            c.sendCard(chatId, card);
+            return null;
+        } catch (Exception cardBad) {
+            log.debug("会话列表卡片发送失败，退回纯文本 chat={}: {}", ImBindings.briefId(chatId), brief(cardBad));
+        }
+        try {
+            c.sendText(chatId, card.asText());
+            return null;
+        } catch (Exception textBad) {
+            log.warn("会话列表卡片与纯文本都发不出去 chat={}: {}", ImBindings.briefId(chatId), brief(textBad));
+            return "发不出去（卡片与文本两条路都失败）：" + brief(textBad);
         }
     }
 
@@ -529,13 +581,83 @@ public final class ImBridge implements ImHost {
                 case dev.harnessj.im.ImConfig.GROUP_LIST ->
                         sendSessions(target, bindings.peek(target));
                 case dev.harnessj.im.ImConfig.GROUP_HELP -> replyMd(target, help());
+                case dev.harnessj.im.ImConfig.GROUP_CONSOLE -> doConsole(target);
                 default -> reply(target, "我还没实现菜单项「" + eventKey + "」的服务端逻辑。"
                         + "可用 /help 看指令，或在 serve 侧的 config 里把它映射到已有动作"
-                        + "（menu_new_session_keys / menu_list_session_keys / menu_help_keys）。");
+                        + "（menu_new_session_keys / menu_list_session_keys / menu_console_keys / menu_help_keys）。");
             }
         } catch (Throwable t) {
             log.error(t, "IM 菜单事件处理失败 event={}", eventKey);
         }
+    }
+
+    /**
+     * 网页应用（侧边栏会话管理台）的入口链接。
+     *
+     * <p>裸 http 链接在飞书客户端里会开成独立浏览器窗口，需求文档要的是"侧边栏"，
+     * 所以套一层 AppLink（{@code web_url/open?mode=…&url=…}）。两条都发：AppLink 只在
+     * 飞书<b>客户端内</b>可解析，裸地址是电脑浏览器/手机端飞书打不开侧边栏时的兜底。
+     *
+     * <p>带上 chat：侧边栏一打开就知道在给哪条聊天选会话，不必让人先认自己的 open_id。
+     *
+     * @return 空串表示拿不到网页基址（此时卡片不贴死链）
+     */
+    String consoleUrl(String chatId) {
+        String base = webBase();
+        if (base.isEmpty()) return "";
+        String page = base + ImDefaults.WEB_APP_PATH
+                + (chatId == null || chatId.isBlank() ? "" : "?chat=" + urlEncode(chatId));
+        String mode = cfg.webAppMode();
+        if (mode.isEmpty()) return page;
+        return ImDefaults.DEF_APPLINK_PREFIX + "?mode=" + mode + "&url=" + urlEncode(page);
+    }
+
+    /** AppLink 的 url 参数必须整体转义（chat_id 安全，但 page 里有 :?/= 这些子参数分隔符）。 */
+    private static String urlEncode(String s) {
+        try {
+            return java.net.URLEncoder.encode(s, java.nio.charset.StandardCharsets.UTF_8)
+                    .replace("+", "%20");
+        } catch (Exception bad) {
+            return s;
+        }
+    }
+
+    /**
+     * 菜单「会话管理台」：回一条带侧边栏链接的卡片（{@link #consoleUrl} 是唯一拼链处）。
+     *
+     * <p>为什么用卡片而不是 markdown 消息：markdown 里的链接在飞书单聊会变成纯文本
+     * （不渲染 <a>），而卡片按钮是唯一"点了就跳"的形态；同时把裸地址放进 code 块，
+     * 侧边栏模式在低版本客户端不生效时人还能复制。
+     */
+    private void doConsole(String target) {
+        String url = consoleUrl(target);
+        if (url.isEmpty()) {
+            // 只说"拿不到地址"是不够的：用户分不清是 serve 没起、还是配置写错。
+            // 也不在这里猜端口（port=0 时由系统分配），照抄一个 48080 反而是新的误导。
+            reply(target, "还拿不到网页地址：serve 未就绪，或配置里的 web_base_url 写坏了。"
+                    + "看启动横幅的「harness-j serve: http://localhost:<端口>」那一行确认端口，"
+                    + "页面路径是 /im.html。");
+            return;
+        }
+        String sid = bindings.peek(target);
+        ImCard.Builder b = ImCard.of("会话管理台（侧边栏网页应用）")
+                .text("卡片列表只能看和切；搜索、重命名、删除、以及谁在用哪条会话，都在这个页面里。")
+                .kv("当前会话", sid == null ? "（还没绑）" : label(sid, 40))
+                .kv("本条聊天", ImBindings.briefId(target));
+        b.linkButton("🖥 在飞书侧边栏打开", url);
+        b.div();
+        b.text("侧边栏不生效时（旧客户端）复制这个地址到浏览器：" + plainPage(target));
+        b.button("🔄 刷新会话列表", "sessions");
+        b.footer("页面打不开多半是这条 chat 还没被学到：先在单聊里随便发一句话（/sessions 也行）。");
+        channelSend(target, b.build());
+    }
+
+    /** AppLink 之外再给一条裸地址（code 块里可长按复制，浏览器直接开）。 */
+    private String plainPage(String chatId) {
+        String base = webBase();
+        if (base.isEmpty()) return "（serve 地址未知）";
+        return base + ImDefaults.WEB_APP_PATH
+                + (chatId == null || chatId.isBlank() ? "" : "?chat=" + chatId);
     }
 
     // ==================== 审批 / 提问 ====================
@@ -683,9 +805,20 @@ public final class ImBridge implements ImHost {
         }
     }
 
-    /** 配置里的"卡片发送者"入口：把当前会话列表推给某个 chat（网页管理台的「发到飞书」按钮用）。 */
-    void pushSessions(String chatId) {
-        sendSessions(chatId, bindings.peek(chatId));
+    /**
+     * 网页管理台的「发到飞书」：把会话列表卡片推给某条 chat，返回错误信息（null=已发出）。
+     *
+     * <p>为什么这里要把失败交回调用方，而聊天路径（{@link #sendSessions}）自己回一句就行：
+     * 点了按钮的人不会立刻回头盯飞书窗口。若这里只内部吞掉，页面就显示"已发送"而实际什么都没发
+     * —— 排障入口最坏的就是这种假成功。
+     */
+    String pushSessions(String chatId) {
+        try {
+            return writeSessions(chatId, bindings.peek(chatId));
+        } catch (Throwable t) {
+            log.warn("会话列表推送失败 chat={}: {}", ImBindings.briefId(chatId), brief(t));
+            return "取会话列表失败：" + brief(t);
+        }
     }
 
     /**
@@ -734,6 +867,125 @@ public final class ImBridge implements ImHost {
         int n = bindings.forget(sessionId);
         if (n > 0) log.info("IM 绑定已清理 session={} 摘掉 {} 条 chat", sessionId, n);
         return n;
+    }
+
+    /**
+     * 手工补一条 open_id→chat 映射（网页管理台的「我自己填」入口）。
+     *
+     * <p>为什么需要：菜单事件只有 open_id，映射完全靠"这个人先在单聊里发过一句话"学到。
+     * 首次配置时人往往正卡在"菜单点了没反应"上，而这恰恰是因为还没有映射 ——
+     * 死循环。给他一条从飞书开发者后台/API 调试台抄来的 id 手工绑定的路，是唯一的破局口。
+     *
+     * @return 错误信息；null=成功
+     */
+    String bindOpenChat(String openId, String chatId) {
+        if (openId == null || !openId.startsWith("ou_") || openId.length() < 8) {
+            return "open_id 看起来不对（应以 ou_ 开头，取自开发者后台事件体或 /status）";
+        }
+        if (chatId == null || !chatId.startsWith("oc_") || chatId.length() < 8) {
+            return "chat_id 看起来不对（应以 oc_ 开头，取自单聊会话的 URL 或消息事件体）";
+        }
+        bindings.bindOpenId(openId, chatId);
+        log.info("IM 手工绑定 open={} → chat={}", ImBindings.briefId(openId), ImBindings.briefId(chatId));
+        return null;
+    }
+
+    /**
+     * 网页管理台把一条提醒主动发到某个 chat（"我改完配置了，重新推一张卡片给我"）。
+     *
+     * <p>只做只读推送，不起 run：起 run 的入口必须唯一（{@code Runner.run}），
+     * 而管理台没有"发什么指令"这个语义，硬塞一个输入框反而诱导人在这里绕开 busy 表。
+     *
+     * @return 错误信息；null=已发出
+     */
+    String nudge(String chatId, String what) {
+        ImChannel c = channel;
+        if (c == null || !c.isConnected()) return "IM 通道未连接（先在单聊里发一句话，或看 serve 日志的飞书行）";
+        if (chatId == null || chatId.isBlank()) return "缺少 chat（这条 open_id 还没被学到）";
+        String kind = what == null ? "sessions" : what.trim().toLowerCase();
+        if ("console".equals(kind) || "web".equals(kind)) {
+            doConsole(chatId);
+            return null;
+        }
+        if ("pending".equals(kind)) {
+            sendPending(chatId);
+            return null;
+        }
+        sendSessions(chatId, bindings.peek(chatId));
+        return null;
+    }
+
+    /**
+     * 网页管理台（侧边栏）的左栏数据：一条 chat 一行。
+     *
+     * <p><b>为什么以 chat 为轴而不是以 session 为轴</b>：飞书单聊的 chat_id 恒定一条，
+     * 需求要的是「这条聊天现在对着哪条会话、以前用过哪些会话」。会话本身的全量列表
+     * 页面已经有 {@code /api/sessions}，这里只补 IM 侧才有的那三件事（绑定、命名、历史序），
+     * 免得出现第二份会话渲染口径。
+     *
+     * <p>{@code openIds} 是反向学到的人：手工绑定与排障时要能看出「这条 chat 是谁的」。
+     */
+    List<ChatRow> chats() {
+        Map<String, Integer> waitA = approvals.counts();
+        Map<String, Integer> waitQ = questions.counts();
+        List<ChatRow> out = new ArrayList<>();
+        for (Map.Entry<String, String> e : bindings.snapshot().entrySet()) {
+            String chat = e.getKey();
+            String sid = e.getValue();
+            // busy 只问引擎，不校验 sid 是否还在库里：绑定指向已删会话是可达状态（见测试），
+            // 此时 busy 返回 false、label 退回 id —— 页面要能把这行露出来标成"已删"，
+            // 而不是当它不存在（"我明明绑过，列表里找不到"正是本需求要治的静默失效）。
+            boolean run = sid != null && !sid.isBlank() && runner.busy(sid);
+            int a = sid == null ? 0 : waitA.getOrDefault(sid, 0);
+            int q = sid == null ? 0 : waitQ.getOrDefault(sid, 0);
+            StringBuilder opens = new StringBuilder();
+            for (String o : bindings.opensOf(chat)) {
+                if (opens.length() > 0) opens.append(' ');
+                opens.append(ImBindings.briefId(o));
+            }
+            out.add(new ChatRow(chat, ImBindings.briefId(chat), sid, label(sid, 40),
+                    ImView.cut(bindings.touchedAt(chat), 32), bindings.history(chat),
+                    run, a + q, opens.toString()));
+        }
+        // 正在跑的那条排前面：侧边栏很窄，一屏只放得下两三行，先看到自己在用的才有用。
+        out.sort((x, y) -> Boolean.compare(!y.running(), !x.running()));
+        return List.copyOf(out);
+    }
+
+    /**
+     * 网页管理台的配置回显（一行话说明「后台菜单该填什么事件标识」）。
+     *
+     * <p>为什么摊到页面上而不是只写在 config 注释里：菜单项是在飞书开发者后台配的，
+     * 事件标识必须与服务端认得的别名<b>逐字相同</b>，而这份别名又能被 config 改掉。
+     * 让人在页面上直接抄，比让他去翻 example.json 更不容易配错 —— 配错的表现是
+     * 「点了毫无反应」，属于最难自查的那一类。
+     */
+    Map<String, String> consoleMeta() {
+        Map<String, String> m = new java.util.LinkedHashMap<>();
+        m.put("mounted", String.valueOf(channel != null));
+        m.put("connected", String.valueOf(channel != null && channel.isConnected()));
+        m.put("channel", channel == null ? "-" : channel.name());
+        m.put("bot", channel == null ? "" : ImBindings.briefId(nullToEmpty(channel.botOpenId())));
+        m.put("base", webBase());
+        m.put("appMode", cfg.webAppMode());
+        m.put("menuEnabled", String.valueOf(cfg.menuEnabled()));
+        m.put("menuNew", String.join(" / ", cfg.menuNewSessionKeys()));
+        m.put("menuList", String.join(" / ", cfg.menuListSessionKeys()));
+        m.put("menuConsole", String.join(" / ", cfg.menuConsoleKeys()));
+        m.put("menuHelp", String.join(" / ", cfg.menuHelpKeys()));
+        m.put("listLimit", String.valueOf(cfg.sessionListLimit()));
+        m.put("shareWeb", String.valueOf(cfg.shareWebSessions()));
+        return m;
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
+    }
+
+    /** 网页管理台左栏的一行（一条 IM chat 的绑定视图）。 */
+    public record ChatRow(String chat, String chatBrief, String session, String sessionLabel,
+                          String lastActive, List<String> history, boolean running,
+                          int waiting, String openIds) {
     }
 
     /** 供 ServeCommand 注入网页基址：配置没写时用真实监听端口拼，卡片上的链接才不会是死链。 */

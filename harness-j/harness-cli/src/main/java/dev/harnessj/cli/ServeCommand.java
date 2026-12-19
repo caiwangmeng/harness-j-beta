@@ -57,6 +57,8 @@ import java.util.concurrent.TimeUnit;
  * POST /answer {id,answers:[..]|answer,session?}  按题序累加；收齐全部问题才唤醒引擎
  * GET  /api/pending?session=   挂起审批 pending[] + 挂起提问 questions[]（可重放）
  * GET  /event[?session=]    SSE 流（TextDelta/ThinkingDelta/ToolCallStarted/Done、PermissionAsked/RunDone...）
+ * GET  /api/im              IM 会话管理台（飞书侧边栏 im.html）取数：绑定视图 + 会话列表 + 配置回显
+ * POST /api/im {action,…}   管理台动作 switch/new/rename/push/nudge/bind/unbind（渲染与校验在 cli.im.ImConsole）
  * </pre>
  */
 public final class ServeCommand {
@@ -1044,13 +1046,37 @@ public final class ServeCommand {
             runPrompt.remove(sid);
             // 该会话的文件 CAS 基准一并清掉：不然删掉的会话条目会一直攒在进程级表里
             dev.harnessj.tool.builtin.FileStates.forgetSession(sid);
-            json(ex, 200, "{\"deleted\":" + app.store().deleteSession(sid) + ",\"session\":\"" + esc(sid) + "\"}");
+            // IM 绑定也必须跟着摘：chat→session 那张表只看映射不看库（ImBindings.peek 如此），
+            // 留着它，这个 chat 之后发的每条消息都会落进一条不存在的会话 —— 表现为
+            // 「机器人在飞书里突然再也不回话」，且没有任何报错。删除是 Web 侧发起的，
+            // 所以由这里负责收尾（bindings 在未启用飞书时是空表，调它安全无副作用）。
+            int freed = im == null ? 0 : im.forgetSession(sid);
+            if (freed > 0) log.info("会话已删除，同步摘掉 {} 条 IM 绑定 sid={}", freed, sid);
+            // imFreed 只在真摘掉东西时才输出：未启用飞书时它恒为 0，多这一个字段就会让
+            // /api/delete 的响应与接入飞书之前不再是逐字节一致（那是"可摘除"的验收试金石）。
+            json(ex, 200, "{\"deleted\":" + app.store().deleteSession(sid) + ",\"session\":\"" + esc(sid)
+                    + "\"" + (freed > 0 ? ",\"imFreed\":" + freed : "") + "}");
         });
 
         server.createContext("/api/asr-status", ex -> {
             AsrEngine.Status st = asr().status();
             json(ex, 200, "{\"ready\":" + st.ready() + ",\"engine\":\"" + esc(st.engine())
                     + "\",\"model\":\"" + esc(st.model()) + "\",\"reason\":\"" + esc(st.reason()) + "\"}");
+        });
+
+        // IM 网页应用（飞书侧边栏会话管理台）：一条 chat 一行的绑定视图 + 会话搜索/重命名/切换。
+        // 渲染与动作全在 cli.im.ImConsole 里，本处只留这一个挂载点（CR-11.3：删掉这段即彻底摘除）。
+        server.createContext("/api/im", ex -> {
+            // im 字段在 server.start() 之后才由 mountIm() 赋值（端口要先定下来才能拼卡片链接），
+            // 所以这里必须判空 —— 否则"启动瞬间有人打这个接口"会 NPE 成 500。
+            dev.harnessj.cli.im.ImMount m = im;
+            if (m == null) {
+                json(ex, 200, "{\"ok\":false,\"mounted\":false,\"error\":\"IM 装配尚未完成\"}");
+                return;
+            }
+            json(ex, 200, "POST".equals(ex.getRequestMethod())
+                    ? m.consoleAction(body(ex))
+                    : m.consoleOverview());
         });
 
         // 语音 → 文字：请求体就是音频裸字节（MediaRecorder 的 webm/opus 或 wav），识别结果只回填输入框
@@ -1513,7 +1539,14 @@ public final class ServeCommand {
         // 把真实监听地址交给 IM：会话列表卡片上的「打开会话管理台」按钮要用它拼链接。
         // 只能在 server 起来之后拿得到端口（port=0 时由系统分配），故放这里而不是构造期。
         im.setWebBase("http://127.0.0.1:" + boundPort);
-        if (im.mounted()) System.out.println("  im:   " + im.describe());
+        // 横幅刻意只在"配置启用过 IM"时才提它：禁用态必须零飞书字样——
+        // 《20261218_飞书停用与禁用》的验收判据是"禁用态飞书日志/输出 0 行、Web/CLI 逐字节一致"，
+        // 顺手加一行"提示你去配飞书"就会把那条试金石弄脏（每次启动都刷一行，看着像禁了但有副作用）。
+        if (im.enabled()) {
+            System.out.println("  im:   " + im.describe()
+                    + " · 会话管理台 http://localhost:" + boundPort + "/im.html"
+                    + (im.mounted() ? "" : "（未连上长连接，管理台仍可搜索/重命名）"));
+        }
     }
 
     private static boolean isHomeDir(Path p) {

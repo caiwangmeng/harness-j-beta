@@ -1,0 +1,304 @@
+/* harness-h5 · IM 会话管理台（im.html 专用，与聊天控制台的 css/*.css 无交集）
+ *
+ * 为什么单独一个文件而不塞进现有切片：那些切片是"逐字节等价"校验的基线
+ * （tools/h5-css-equal.js 比对拆分前后），往里加规则会把校验搞成"必须解释新增"。
+ * 与 done.css 同一套做法：新域新文件。
+ *
+ * 宽度假设：飞书侧边栏 300~420px，浏览器整窗 1200px+。所以布局是
+ * 「左栏窄条 + 右栏列表」在宽屏并排，<760px 时上下堆叠 —— 手机上飞书会用整窗打开。 */
+
+/* 变量全部继承 base.css（暗色 :root + 亮色 @media），这里只补自己的语义色，
+   绝不写死颜色值，否则亮色模式下必然出现深底黑字。 */
+:root {
+  --im-chat-w: 232px;
+  --im-gap: 8px;
+}
+
+#app {
+  display: flex;
+  flex-direction: row;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ---------------- 左栏 ---------------- */
+#left {
+  width: var(--im-chat-w);
+  flex: 0 0 var(--im-chat-w);
+  border-right: 1px solid var(--border);
+  background: var(--panel);
+  padding: 10px 10px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.brand {
+  font-weight: 650;
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.badges { display: flex; gap: 4px; margin-left: auto; }
+.badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--dim);
+  background: var(--panel2);
+  white-space: nowrap;
+}
+.badge.on { color: var(--accent2); border-color: var(--accent2); background: var(--diff-add-bg); }
+.badge.warn { color: var(--warn); border-color: var(--warn-line, var(--warn)); background: var(--warn-bg); }
+.badge.off { color: var(--err); border-color: var(--err-line, var(--err)); background: var(--err-bg); }
+.badge.mute { color: var(--faint); }
+
+.hint {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line, var(--warn));
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.sec {
+  font-size: 11px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--faint);
+  margin-top: 2px;
+}
+.chats { display: flex; flex-direction: column; gap: 4px; }
+.chat {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--panel2);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 6px 7px;
+  cursor: pointer;
+  font: inherit;
+}
+.chat:hover { background: var(--panel3); }
+.chat.on { border-color: var(--accent); background: var(--accent-soft-bg); }
+.cdot { width: 6px; height: 6px; border-radius: 50%; margin-top: 6px; flex: 0 0 6px; background: var(--faint); }
+.cdot.run { background: var(--accent); animation: im-pulse 1.4s ease-in-out infinite; }
+.cdot.wait { background: var(--warn); }
+@keyframes im-pulse { 50% { opacity: .35; } }
+.cmain { display: flex; flex-direction: column; min-width: 0; }
+.cmain b {
+  font-weight: 600;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmain i { font-style: normal; font-size: 10.5px; color: var(--dim); }
+
+.bindform {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px dashed var(--border);
+  padding-top: 8px;
+  margin-top: 2px;
+}
+.bttl { font-size: 10.5px; color: var(--faint); }
+.bindform input {
+  font: 11px/1.4 var(--mono);
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+}
+.bindform button {
+  font-size: 11.5px;
+  padding: 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel3);
+  color: var(--text);
+  cursor: pointer;
+}
+.bindform button:hover { border-color: var(--accent); color: var(--accent); }
+
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; font-size: 11px; }
+.kv dt { color: var(--dim); white-space: nowrap; }
+.kv dd { color: var(--text); overflow-wrap: anywhere; }
+.mono { font-family: var(--mono); font-size: 10.5px; }
+.tip { font-size: 10.5px; line-height: 1.6; color: var(--dim); }
+.tip b { color: var(--ink-2); }
+.fresh { font-size: 10px; color: var(--faint); margin-top: auto; }
+
+/* ---------------- 右栏 ---------------- */
+#right {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.bar {
+  display: flex;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex-wrap: wrap;
+}
+.bar input {
+  flex: 1 1 160px;
+  min-width: 120px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font: 12.5px/1.4 inherit;
+}
+.bar input:focus { outline: none; border-color: var(--accent); }
+.bar button {
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel2);
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bar button:hover { border-color: var(--accent); color: var(--accent); }
+.bar button.pri { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+
+.sessions { flex: 1 1 auto; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.curchat {
+  font-size: 11.5px;
+  color: var(--dim);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.curchat b { color: var(--text); font-family: var(--mono); font-size: 11px; }
+.curchat.warn { color: var(--warn); border-color: var(--warn-line, var(--warn)); background: var(--warn-bg); }
+.cnt { font-size: 10.5px; color: var(--faint); padding: 0 2px; }
+
+.hist { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 2px; }
+.hlb { font-size: 10.5px; color: var(--faint); }
+.chip {
+  font: 11px/1.3 var(--mono);
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--chip-bg);
+  color: var(--ink-2);
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip:hover { border-color: var(--accent); color: var(--accent); }
+.chip.on { border-color: var(--accent); background: var(--accent-soft-bg); color: var(--accent); }
+.chip.gone { color: var(--err); text-decoration: line-through; }
+
+.sess {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sess.current { border-color: var(--accent); background: var(--accent-soft-bg); }
+.sess.busy { border-left: 3px solid var(--accent); }
+.srow { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+/* min-width:0 是必需的：flex 项默认 min-width:auto，长标题（模型写的动辄几十字）会把整行
+   顶宽而不是省略号截断，实测 snm 超出容器 346px —— 于是卡片右侧的角标被推出可视区。 */
+.snm { flex: 0 1 auto; min-width: 0; font-weight: 600; font-size: 13px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sflags { margin-left: auto; display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; flex: 0 0 auto; }
+.f {
+  font-style: normal;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: var(--dim);
+  background: var(--panel2);
+  white-space: nowrap;
+}
+.f.run { color: var(--accent); border-color: var(--accent-line); }
+.f.wait { color: var(--warn); border-color: var(--warn-line, var(--warn)); background: var(--warn-bg); }
+.f.fs { color: var(--purple); border-color: var(--border); }
+.f.taken { color: var(--err); border-color: var(--err-line, var(--err)); background: var(--err-bg); }
+.smeta { font-size: 10.5px; color: var(--dim); font-family: var(--mono); overflow-wrap: anywhere; }
+.ops { display: flex; gap: 5px; flex-wrap: wrap; }
+.op {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel2);
+  color: var(--text);
+  cursor: pointer;
+}
+.op:hover { border-color: var(--accent); color: var(--accent); }
+.op.primary { border-color: var(--accent-line); color: var(--accent); }
+.op:disabled { opacity: .45; cursor: not-allowed; }
+
+.foot {
+  border-top: 1px solid var(--border);
+  padding: 7px 10px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--dim);
+  background: var(--panel);
+}
+.foot code { font-family: var(--mono); color: var(--md-code); }
+.foot a { color: var(--secondary); text-decoration: none; }
+.foot a:hover { text-decoration: underline; }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: 86vw;
+  padding: 7px 13px;
+  border-radius: 7px;
+  font-size: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel3);
+  color: var(--text);
+  box-shadow: 0 6px 22px #0006;
+  z-index: 20;
+}
+.toast.ok { border-color: var(--accent2); color: var(--accent2); }
+.toast.err { border-color: var(--err); color: var(--err); background: var(--err-bg); }
+.toast.warn { border-color: var(--warn); color: var(--warn); background: var(--warn-bg); }
+.toast.hidden { display: none; }
+/* 全局 .hidden 由 composer.css 提供，但本页刻意不引那一套切片（它是聊天控制台专用），
+   所以这里自带一份 —— 漏了它，#hint 与 #toast 的 hidden 会失效（提示条永远挂在页面上）。 */
+.hidden { display: none !important; }
+
+/* 侧边栏/手机：左栏变成顶部一条横向滑动的 chat 选择器 */
+@media (max-width: 760px) {
+  #app { flex-direction: column; }
+  #left {
+    width: auto;
+    flex: 0 0 auto;
+    max-height: 42vh;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+}

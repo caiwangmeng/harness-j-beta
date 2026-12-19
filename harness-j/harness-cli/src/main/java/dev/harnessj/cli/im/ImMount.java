@@ -36,6 +36,13 @@ public final class ImMount {
     private ImReporter reporter;
     /** chat→session 映射：即使通道没起来也要留着给网页管理台读（它不依赖飞书连接）。 */
     private ImBindings bindings = ImBindings.load(null);
+    /**
+     * 生效中的通道配置（未启用时是 {@link ImConfig#disabled()}）。
+     *
+     * <p>刻意留一份：网页管理台要在<b>通道没起来</b>时也能回显"后台菜单该填哪个事件标识"，
+     * 否则用户最容易卡住的那一步（菜单点了没反应）反而查不到依据。
+     */
+    private volatile ImConfig cfg = ImConfig.disabled();
     /** serve 报来的访问地址；mount 之前先存着，bridge 建好后立刻补发（否则卡片永远没有网页按钮）。 */
     private volatile String webBase = "";
 
@@ -74,12 +81,11 @@ public final class ImMount {
         return bindings.chatOf(sessionId);
     }
 
-    /** 把会话列表卡片推到这条 chat（网页上的「发到飞书」）。返回 false=通道未接入。 */
-    public boolean pushSessions(String chatId) {
+    /** 把会话列表卡片推到这条 chat（网页上的「发到飞书」）。返回错误信息，null=已发出。 */
+    public String pushSessions(String chatId) {
         ImBridge b = bridge;
-        if (b == null) return false;
-        b.pushSessions(chatId);
-        return true;
+        if (b == null) return "IM 通道未接入，发不出去";
+        return b.pushSessions(chatId);
     }
 
     /** 网页新建会话并绑定；未接入时返回 null（调用方据此报错，不静默）。 */
@@ -109,6 +115,95 @@ public final class ImMount {
     public int forgetSession(String sessionId) {
         return bindings.forget(sessionId);
     }
+
+    /**
+     * 网页管理台的 chat 行数据。
+     *
+     * <p>与 {@link #boundChats()} 的分工：那个只给绑定快照（轻量、未接入也能读，
+     * 因为它是纯 {@link ImBindings} 投影）；本方法要跑 busy 判定与待办计数，
+     * <b>只有 bridge 在时才有效</b>，未接入时返回空表，由页面显示"IM 未接入"。
+     */
+    public List<ImBridge.ChatRow> chats() {
+        ImBridge b = bridge;
+        return b == null ? List.of() : b.chats();
+    }
+
+    /** 网页管理台的配置回显（菜单别名、侧边栏模式、通道连通性）。未接入时也能读，方便照抄别名去配后台。 */
+    public Map<String, String> consoleMeta() {
+        ImBridge b = bridge;
+        if (b != null) return b.consoleMeta();
+        // 通道没起来时没有 bridge，但"该填什么事件标识"这件事照样要能查到 ——
+        // 用户此刻多半正在排查"菜单点了没反应"，缺这份回显就只能去翻源码。
+        Map<String, String> m = new java.util.LinkedHashMap<>();
+        ImConfig cfg = this.cfg;
+        m.put("mounted", "false");
+        m.put("connected", "false");
+        m.put("channel", cfg.channel());
+        m.put("bot", "");
+        m.put("base", webBase);
+        m.put("appMode", cfg.webAppMode());
+        m.put("menuEnabled", String.valueOf(cfg.menuEnabled()));
+        m.put("menuNew", String.join(" / ", cfg.menuNewSessionKeys()));
+        m.put("menuList", String.join(" / ", cfg.menuListSessionKeys()));
+        m.put("menuConsole", String.join(" / ", cfg.menuConsoleKeys()));
+        m.put("menuHelp", String.join(" / ", cfg.menuHelpKeys()));
+        m.put("listLimit", String.valueOf(cfg.sessionListLimit()));
+        m.put("shareWeb", String.valueOf(cfg.shareWebSessions()));
+        return m;
+    }
+
+    /** 未接入时返回错误信息而不是静默：页面要能说出"为什么这里没数据"。 */
+    public String bindOpen(String openId, String chatId) {
+        ImBridge b = bridge;
+        if (b == null) return "IM 通道未接入，无需绑定";
+        return b.bindOpenChat(openId, chatId);
+    }
+
+    /** 主动把卡片/链接推到某条 chat（网页上的「重新发给我」）。返回错误信息，null=已发出。 */
+    public String nudge(String chatId, String what) {
+        ImBridge b = bridge;
+        if (b == null) return "IM 通道未接入";
+        return b.nudge(chatId, what);
+    }
+
+    // ---------- 管理台后端面（ServeCommand 只认这三个方法） ----------
+
+    /** {@code GET /api/im}。 */
+    public String consoleOverview() {
+        return console().overviewJson();
+    }
+
+    /** {@code POST /api/im}。 */
+    public String consoleAction(com.fasterxml.jackson.databind.JsonNode body) {
+        return console().actionJson(body);
+    }
+
+    /**
+     * 管理台的取数器。懒建而不是在 {@link #mount} 里 new：挂载失败/未启用时也要能用
+     * （搜索与重命名不依赖飞书连接，见 {@link ImConsole} 的类注释），而它需要的
+     * store/approvals 只在 mount 参数里出现一次，存成字段会把"未启用也留状态"这条弄脏。
+     */
+    private ImConsole console() {
+        ImConsole c = console;
+        if (c == null) {
+            synchronized (this) {
+                c = console;
+                if (c == null) {
+                    c = new ImConsole(this, heldStore, heldApprovals, heldQuestions, heldRunner);
+                    console = c;
+                }
+            }
+        }
+        return c;
+    }
+
+    /** mount 期间记下、供管理台取数用（未启用飞书时全是 null，管理台走不到这里）。 */
+    private volatile Runner heldRunner;
+    private volatile SessionStore heldStore;
+    private volatile ApprovalManager heldApprovals;
+    private volatile QuestionManager heldQuestions;
+    private volatile ImConsole console;
+
     private Thread poller;
     private volatile boolean stopped;
 
@@ -123,9 +218,29 @@ public final class ImMount {
     public static ImMount mount(Runner runner, SessionStore store, EventBus bus,
                                 ApprovalManager approvals, QuestionManager questions,
                                 Path workDir, Path dataDir) {
+        return mount(runner, store, bus, approvals, questions, workDir, dataDir, null);
+    }
+
+    /**
+     * 同一件事，但配置由调用方给（{@code null}= 走 {@link ImSettings#load}）。
+     *
+     * <p>留这个口子的唯一理由是让管理台能被单测覆盖：{@code ImSettings.load} 会往磁盘上找
+     * {@code self/feishu/feishu_config.json}，测试跑它等于<b>读开发机上的真实凭据</b>，
+     * 结果还随那台机器配没配飞书而变（今天绿、明天红）。配置装载与装配过程本就该分两层。
+     */
+    static ImMount mount(Runner runner, SessionStore store, EventBus bus,
+                         ApprovalManager approvals, QuestionManager questions,
+                         Path workDir, Path dataDir, ImConfig forced) {
         ImMount m = new ImMount();
+        // 先记下这四个再进 doMount：管理台在<b>飞书没接通</b>时也要能搜索/重命名（那是引擎能力，
+        // 与长连接无关），而 doMount 会在"未启用/没实现 jar/握手失败"三条路上提前 return。
+        // 放到 doMount 内部去赋值，就等于让排障页面在最需要它的时候恰好没数据。
+        m.heldRunner = runner;
+        m.heldStore = store;
+        m.heldApprovals = approvals;
+        m.heldQuestions = questions;
         try {
-            m.doMount(runner, store, bus, approvals, questions, workDir, dataDir);
+            m.doMount(runner, store, bus, approvals, questions, workDir, dataDir, forced);
         } catch (Throwable t) {
             // 到这里说明连"读配置"这步都炸了（磁盘故障之类）。如实说，但绝不上抛。
             log.warn("IM 通道装配失败，本次仅 Web/CLI 可用: {}", t.toString());
@@ -135,8 +250,11 @@ public final class ImMount {
 
     private void doMount(Runner runner, SessionStore store, EventBus bus,
                          ApprovalManager approvals, QuestionManager questions,
-                         Path workDir, Path dataDir) {
-        ImConfig cfg = ImSettings.load(workDir, dataDir);
+                         Path workDir, Path dataDir, ImConfig forced) {
+        ImConfig cfg = forced != null ? forced : ImSettings.load(workDir, dataDir);
+        // 先存进字段再判 enabled：管理台的别名回显在未启用时也要有依据（见 consoleMeta）。
+        // 只有真的读到配置才覆盖，disabled() 的默认值不该把上一次装载的结果盖掉。
+        this.cfg = cfg;
         if (!cfg.enabled()) {
             // 没启用是绝大多数人的默认状态，用 debug：每次启动都提示一行 info 是噪音。
             log.debug("IM 通道未启用（配置 {}）", ImSettings.configHint(workDir, dataDir));
@@ -272,6 +390,17 @@ public final class ImMount {
     public ImMount withWebBase(String base) {
         setWebBase(base);
         return this;
+    }
+
+    /**
+     * 配置里是否启用过 IM（与 {@link #mounted()} 不同：启用了但握手失败也算 true）。
+     *
+     * <p>横幅靠它决定"要不要提飞书"：未启用时不该出现任何飞书字样——
+     * 《20261218_飞书停用与禁用》的验收判据就是"禁用态零飞书痕迹、Web/CLI 逐字节一致"，
+     * 顺手加一行"提示你去配飞书"就把那条试金石弄脏了。
+     */
+    public boolean enabled() {
+        return cfg.enabled();
     }
 
     /** 一行状态，serve 横幅里只在启用时打印。 */

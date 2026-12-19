@@ -44,7 +44,10 @@ public final class ImConfig {
     private final List<String> menuNewSessionKeys;
     private final List<String> menuListSessionKeys;
     private final List<String> menuHelpKeys;
+    private final List<String> menuConsoleKeys;
     private final String webBaseUrl;
+    /** AppLink 打开模式（{@code ImDefaults.APP_MODE_*}）；空串=不套 AppLink，发裸链接。 */
+    private final String webAppMode;
 
     private ImConfig(Map<String, Object> m) {
         this.enabled = bool(m, ImDefaults.KEY_ENABLED, false);
@@ -76,10 +79,34 @@ public final class ImConfig {
         this.menuNewSessionKeys = keys(m, ImDefaults.KEY_MENU_NEW_SESSION_KEYS, ImDefaults.MENU_EVENT_NEW_SESSION);
         this.menuListSessionKeys = keys(m, ImDefaults.KEY_MENU_LIST_SESSION_KEYS, ImDefaults.MENU_EVENT_LIST_SESSIONS);
         this.menuHelpKeys = keys(m, ImDefaults.KEY_MENU_HELP_KEYS, ImDefaults.MENU_EVENT_HELP);
+        this.menuConsoleKeys = keys(m, ImDefaults.KEY_MENU_CONSOLE_KEYS, ImDefaults.MENU_EVENT_CONSOLE);
         // 空串要归一成 ""：str() 缺省会退回 def，这里 def 传 "" 拿不到"未配置"与"配了空串"的区别，
         // 而 ImBridge 要靠空串决定自己拼本机地址，故直接取原始值。
         Object w = m.get(ImDefaults.KEY_WEB_BASE_URL);
         this.webBaseUrl = w == null ? "" : String.valueOf(w).trim();
+        // 空=不套 AppLink（发裸链接）；显式写了值就必须是飞书认得的 mode，否则宁可退回默认值：
+        // AppLink 的 mode 写错时飞书<b>不报错</b>，只是静默按普通窗口打开，
+        // 表现是"侧边栏打不开"却查不到任何异常——归一在这里做掉比让实现层猜便宜。
+        String mode = rawStr(m, ImDefaults.KEY_WEB_APP_MODE);
+        this.webAppMode = mode.isEmpty() ? "" : normalizeAppMode(mode);
+    }
+
+    /** 原样取字符串（空串就是空串，不退回默认）：web_base_url / web_app_mode 都靠"空"表达"未配置"。 */
+    private static String rawStr(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        return v == null ? "" : String.valueOf(v).trim();
+    }
+
+    /** AppLink mode 归一：大小写/中划线不敏感，未知值退回默认（sidebar-semi）而不是原样透传。 */
+    private static String normalizeAppMode(String raw) {
+        String k = raw.toLowerCase().replace('_', '-').strip();
+        return switch (k) {
+            case "sidebar", "side" -> ImDefaults.APP_MODE_SIDEBAR;
+            case "sidebar-semi", "semi", "side-semi" -> ImDefaults.APP_MODE_SIDEBAR_SEMI;
+            case "window", "win" -> ImDefaults.APP_MODE_WINDOW;
+            case "appcenter", "app-center" -> ImDefaults.APP_MODE_APP_CENTER;
+            default -> ImDefaults.DEF_WEB_APP_MODE;
+        };
     }
 
     /** 事件标识别名列表：用户后台里可能填成 /new、new 之类，允许多别名，缺省用内置名。 */
@@ -217,12 +244,17 @@ public final class ImConfig {
         return menuHelpKeys;
     }
 
+    public List<String> menuConsoleKeys() {
+        return menuConsoleKeys;
+    }
+
     /** event_key 落在哪一组；都不属于返回 null。大小写与首尾空白不敏感。 */
     public String menuGroup(String eventKey) {
         String k = eventKey == null ? "" : eventKey.trim().toLowerCase();
         if (k.isEmpty()) return null;
         if (containsIgnoreCase(menuNewSessionKeys, k)) return GROUP_NEW;
         if (containsIgnoreCase(menuListSessionKeys, k)) return GROUP_LIST;
+        if (containsIgnoreCase(menuConsoleKeys, k)) return GROUP_CONSOLE;
         if (containsIgnoreCase(menuHelpKeys, k)) return GROUP_HELP;
         return null;
     }
@@ -230,6 +262,8 @@ public final class ImConfig {
     public static final String GROUP_NEW = "new";
     public static final String GROUP_LIST = "list";
     public static final String GROUP_HELP = "help";
+    /** 打开侧边栏网页应用（会话管理台）。 */
+    public static final String GROUP_CONSOLE = "console";
 
     private static boolean containsIgnoreCase(List<String> l, String k) {
         for (String s : l) if (s != null && s.trim().equalsIgnoreCase(k)) return true;
@@ -239,6 +273,11 @@ public final class ImConfig {
     /** 网页管理台基址；空串表示"由宿主按本机端口拼"。 */
     public String webBaseUrl() {
         return webBaseUrl;
+    }
+
+    /** AppLink 打开模式；空串=不套 AppLink（发裸 http 链接）。取值已归一，见 {@code normalizeAppMode}。 */
+    public String webAppMode() {
+        return webAppMode;
     }
 
     /** 给日志用：绝不打 secret。 */

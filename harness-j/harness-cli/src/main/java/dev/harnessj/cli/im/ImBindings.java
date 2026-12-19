@@ -173,6 +173,27 @@ public final class ImBindings {
     }
 
     /**
+     * 反向：某个 chat 是由哪些 open_id 学到的（网页管理台把 chat 缩略显示时要能说出"这是谁"）。
+     *
+     * <p>之所以是一对多：同一条单聊理论上会被多个 operator 事件学到（换设备/换账号点开同一
+     * 会话），只留最后一条会让排障时看不出"映射被谁改写过"。
+     */
+    public List<String> opensOf(String chatId) {
+        if (chatId == null || chatId.isBlank()) return List.of();
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, String> e : openToChat.entrySet()) {
+            if (chatId.equals(e.getValue())) out.add(e.getKey());
+        }
+        return List.copyOf(out);
+    }
+
+    /** 最近活跃时刻（ISO 文本，仅网页管理台展示用；没记过返回空串）。 */
+    public String touchedAt(String chatId) {
+        String v = chatId == null ? null : touched.get(chatId);
+        return v == null ? "" : v;
+    }
+
+    /**
      * 把菜单期间用 open_id 暂建的绑定，迁到真正的单聊 chat_id 上。
      *
      * <p><b>为什么必须迁</b>：菜单事件里没有 chat_id，第一次点「新建会话」时我们只能把会话

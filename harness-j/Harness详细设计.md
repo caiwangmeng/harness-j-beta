@@ -627,8 +627,23 @@ enableThinking，建议改选项模式）、成本货币字段单位、`TestCase
 
 ### 8.5 已支持能力
 
-入站：自由文本（新任务/运行中注入）、`/help` `/status` `/sessions` `/history [n]` `/switch` `/new` `/stop` `/thinking` `/dir` `/pending` `/approve` `/reject` `/answer` `/compact`。
+入站：自由文本（新任务/运行中注入）、`/help` `/status` `/sessions`（别名 `/ls` `/list`） `/history [n]` `/switch` `/new` `/console`（别名 `/web` `/im`） `/stop` `/thinking` `/dir` `/pending` `/approve` `/reject` `/answer` `/rename` `/compact`。
 出站：审批卡片（once/always/reject + 倒计时）、提问卡片（多题逐题 `answerNext`）、工具失败、运行异常、最终回答（`CardStreamController` 流式 patch 同一条消息）、一轮汇总；审批另有 45s `snapshot` 兜底轮询（事件只推一次，错过即挂到超时）。
+
+### 8.5.1 会话入口三件套（对齐 aily 体验，2026-12-19）
+
+飞书自建机器人只有「自定义菜单」这一个按钮位置，且事件体里**只有 open_id 没有 chat_id**，
+所以"新建 / 列表 / 管理"必须三处分工，缺一不可：
+
+| 入口 | 落点 | 能做到 | 做不到 |
+|---|---|---|---|
+| 机器人自定义菜单 | `FeishuMenuHook`（反射注入通道 dispatcher）→ `ImBridge.onMenuEvent` | 按 `event_key` 分派四个动作：新建会话 / 列卡片 / 回管理台链接 / 帮助 | 菜单本身**只会推事件**——"新建会话"是我们收到 `menu_v6` 后自己建 session 再回执做出来的，飞书不提供任何原生入口 |
+| 会话列表卡片 | `ImBridge.writeSessions` + `card.action.trigger` 回调 | 一行一切换、新建、跳管理台 | 搜索/重命名/删除（卡片只有按钮） |
+| **网页应用（侧边栏）** | `im.html` + `cli.im.ImConsole`（`GET/POST /api/im`） | 搜索、重命名、切换、看"谁占着哪条会话"、手工绑定、直达对话 | 起 run（唯一入口仍是 `/api/run` 的 busy 表） |
+
+链接形态：`https://applink.feishu.cn/client/web_url/open?mode=<web_app_mode>&url=<转义后的 …/im.html?chat=oc_…>`
+——裸 http 只会开独立浏览器窗口；`mode` 写错飞书**不报错**、静默退回普通窗口，故在 `ImConfig` 归一。
+菜单事件标识与 `web_app_mode` 都直接显示在该页左栏（配错的表现是"点了没反应"，只能靠抄）。
 
 ### 8.6 已知边界
 
@@ -636,3 +651,24 @@ enableThinking，建议改选项模式）、成本货币字段单位、`TestCase
 - 历史「展开全文」目前走 `/history [n]` 取更多轮，未做 `/api/raw` 的按 seq 回源分页；工具输出原文与思考过程不进 IM（§2.4 人类视图缩略）。
 - 卡片按钮依赖 `card.action.trigger` 经长连接推送，SDK 有 `CardActionHandler` 但**该路径需真机点击验证**。
 - 配置模板 `config/feishu_config.example.json`（标准 JSON）；同时兼容 `APP ID: xxx` 手写文本（只认 app_id/app_secret，要开关请用 JSON）。
+- 自定义菜单：只在**单聊**渲染（群里不出现，群要靠 @ + 命令）；事件体没有 `chat_id`，投递目标靠
+  `ImBindings` 学到的 open→chat 映射，**从没私聊过的人点菜单会被静默丢弃**（只记 info 日志）——
+  管理台页因此保留「手工绑定」入口。菜单发布后约 5 分钟生效，`menu_v6` 需反射注入 dispatcher
+  （SDK 的 `ChannelEventDispatcherFactory` 不注册它，见 `FeishuMenuHook`）。
+- `im.html` 不挂 SSE，靠 8s 轮询（与主控制台同拍）；**不提供删除会话**——删除只在主控制台，
+  那里有"运行中拒绝删"的 busy 闸，同一件事不做两个入口。
+- AppLink 的 `mode` 实际表现（侧边栏宽度、旧客户端行为）**未真机确认**；不支持时飞书静默按
+  普通窗口打开，可把 `web_app_mode` 改成 `window`，或置空发裸链接。
+
+### 8.7 装配层新增：`ImConsole`（网页应用后端面）
+
+`/api/im` 的渲染与动作全部落在 `harness-cli/dev.harnessj/cli/im/ImConsole.java`，
+`ServeCommand` 里只留**三行**路由 + 一个判空。这么放是为 8.2 的第四条开关服务的：
+若把上百行飞书专用 JSON 写进 `ServeCommand`，"删掉挂载点即彻底摘除"就做不到——
+摘不干净会留下悬空引用，而那条约束的验收方式是**逐字节比对禁用态行为**。
+
+未启用飞书时该页面**照样可用**（搜索/重命名是引擎能力，与长连接无关），因为取数只依赖
+`SessionStore` + `ImBindings`（后者未接入时是空表）；涉及通道的动作才由 `ImMount` 返回
+明确文案（`IM 通道未接入`）。这不是偷懒，而是用户最需要它的时刻恰恰是"还没接通、正在照着
+页面抄事件标识"的时候。测试因此显式喂 `ImConfig.disabled()` 而非走 `ImSettings.load()`
+——真实配置在 `self/feishu/` 下，测试读它等于读开发机凭据（见《20261219_飞书会话管理台-实施记录》§2.5）。
