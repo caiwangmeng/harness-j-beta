@@ -271,6 +271,33 @@ class ImBridgeTest {
         assertFalse(ImConfig.fromMap(off).enabled(), "显式 enabled:false 必须能关（putIfAbsent 不覆盖已有值）");
     }
 
+    /**
+     * 本次新增的两个开关必须也能走<b>文本格式</b>配置。
+     *
+     * <p>不是假想需求：现网的 {@code self/feishu/feishu_config.json} 实际就是
+     * {@code APP ID: xxx} 这种手写文本（内容不是 JSON，json 解析直接失败走 parseLenient）。
+     * 若新键只在 JSON 分支生效，表现就是"我明明写了 web_app_mode，页面却显示 ——"，
+     * 而且这条静默无报错（normalizeKey 把未知键原样留下、list() 又把逗号串拆开，
+     * 整条链路没有任何一环会抱怨）。
+     */
+    @Test
+    void newWebKeysWorkInLenientTextConfig() {
+        Map<String, Object> m = ImSettings.parseLenient(
+                "APP ID: cli_x\nApp Secret：y\nweb_app_mode: sidebar\nmenu_console_keys: console, open_web\n");
+        assertNotNull(m);
+        m.putIfAbsent("enabled", true);
+        ImConfig c = ImConfig.fromMap(m);
+        assertEquals("sidebar", c.webAppMode(), "文本格式里的 web_app_mode 要生效");
+        // 别名生效，且内置名 open_console 仍在（别名是加法不是替换）
+        assertTrue(c.menuConsoleKeys().contains("console"));
+        assertTrue(c.menuConsoleKeys().contains(ImDefaults.MENU_EVENT_CONSOLE));
+        assertEquals(ImConfig.GROUP_CONSOLE, c.menuGroup("console"));
+        assertEquals(ImConfig.GROUP_CONSOLE, c.menuGroup("open_console"), "内置名永远有效");
+        // 文本里没写 web_app_mode 时应是空串（=发裸链接），而不是被默认值顶掉
+        assertEquals("", ImConfig.fromMap(ImSettings.parseLenient("APP ID: cli_x\nApp Secret：y\n"))
+                .webAppMode());
+    }
+
     // ==================== 网页应用（侧边栏会话管理台） ====================
 
     /**
