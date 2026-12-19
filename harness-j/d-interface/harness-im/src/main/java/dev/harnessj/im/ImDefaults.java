@@ -35,6 +35,15 @@ public final class ImDefaults {
     public static final String KEY_STREAM_THROTTLE_CHARS = "stream_throttle_chars";
     public static final String KEY_STREAM_INITIAL_TEXT = "stream_initial_text";
     public static final String KEY_SHARE_WEB_SESSIONS = "share_web_sessions";
+    /**
+     * 是否把「单次工具调用失败」单独推一张卡片到聊天窗口。默认 <b>false</b>。
+     *
+     * <p>失败信息本身不丢：全量留在 trace、Web 端与模型上下文里，本轮收尾的
+     * {@code ⚠️ 本轮结束} 与最终回答也照常出。这个开关管的只是"要不要为每一次工具报错
+     * 单独插一条消息"——探索型任务里模型多半会自己重试掉，逐条推只会把真正要看的
+     * 审批/提问挤下去（对齐设计文档 §2.4「人类视图缩略、模型视图全量」）。
+     */
+    public static final String KEY_PUSH_TOOL_ERROR = "push_tool_error";
     // 机器人自定义菜单（application.bot.menu_v6）。菜单本身在开发者后台配置，这里只管服务端如何响应。
     public static final String KEY_MENU_ENABLED = "menu_enabled";
     public static final String KEY_MENU_NEW_SESSION_KEYS = "menu_new_session_keys";

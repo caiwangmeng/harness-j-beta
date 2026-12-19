@@ -5,6 +5,7 @@ import dev.harnessj.event.EventBus;
 import dev.harnessj.event.Events;
 import dev.harnessj.im.ImCard;
 import dev.harnessj.im.ImChannel;
+import dev.harnessj.im.ImDefaults;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -17,8 +18,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>推什么、不推什么，口径来自设计文档 §2.4「人类视图缩略、模型视图全量」：
  * <ul>
- *   <li>推：审批/提问（要人动手）、工具失败、最终回答、一轮汇总；</li>
- *   <li>不推：思考过程、成功的工具调用原文、上下文水位——这些是排障材料，属于页面/日志的职责，
+ *   <li>推：审批/提问（要人动手）、运行级异常、最终回答（流式 + 一轮汇总）；</li>
+ *   <li>不推：思考过程、成功的工具调用原文、<b>单次工具失败的独立卡片</b>（{@code push_tool_error}
+ *       默认 false）、上下文水位——这些是排障材料，属于页面/日志的职责，
  *       发到群里只会把真正要看的审批挤下去。</li>
  * </ul>
  *
@@ -51,7 +53,8 @@ public final class ImReporter {
         bus.subscribe(Events.PermissionResolved.class, bridge::onPermissionResolved);
         bus.subscribe(Events.QuestionReplied.class, bridge::onQuestionReplied);
         bus.subscribe(Events.ErrorOccurred.class, this::onError);
-        log.info("IM Reporter 已挂载（审批/提问/失败/最终回答会推送到已绑定的会话）");
+        log.info("IM Reporter 已挂载（审批/提问/运行异常/最终回答会推送到已绑定的会话；单次工具失败默认不推，"
+                + "如需恢复请配 {}=true）", ImDefaults.KEY_PUSH_TOOL_ERROR);
     }
 
     // ---------- 流式输出 ----------
@@ -116,9 +119,20 @@ public final class ImReporter {
                 + (e.traceFile() == null || e.traceFile().isBlank() ? "" : " · trace 已存");
     }
 
-    /** 工具失败必须让群里看见——这是任务跑偏的最早信号；成功只在一行摘要里出现（且默认不推）。 */
+    /**
+     * 工具失败卡片：默认<b>不推</b>（{@code push_tool_error=false}），失败细节仍进 trace/Web 端与模型上下文。
+     *
+     * <p>关掉的原因是刷屏：探索型任务里模型多半会自己重试掉单次报错（路径没猜对、命令缺参数），
+     * 而 IM 通道是"人看"的视图，逐条 danger 卡片会把真正要动手的审批/提问顶出屏幕。
+     * 真出大事时仍有一条兜底：{@link #summary} 在 stopReason 含 error/abort/overflow 时会打 ⚠️，
+     * 运行级异常另有 {@link #onError} 单独推卡片。要恢复旧行为就在飞书配置里写 {@code push_tool_error: true}。
+     */
     private void onToolDone(Events.ToolCallDone e) {
         if (!e.isError() || e.sessionId() == null || !bridge.bound(e.sessionId())) return;
+        if (!bridge.config().pushToolError()) {
+            log.debug("IM 已按 push_tool_error=false 略过工具失败推送 sid={} tool={}", e.sessionId(), e.name());
+            return;
+        }
         String out = e.outputPreview() == null ? "" : ImView.oneLine(e.outputPreview(), 240);
         bridge.sendCard(e.sessionId(), ImCard.of("工具执行失败")
                 .template(ImCard.T_DANGER)

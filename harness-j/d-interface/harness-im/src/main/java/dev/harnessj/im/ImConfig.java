@@ -40,6 +40,8 @@ public final class ImConfig {
     private final int streamThrottleChars;
     private final String streamInitialText;
     private final boolean shareWebSessions;
+    /** 工具单次失败是否单独推卡片；默认 false（口径见 {@link ImDefaults#KEY_PUSH_TOOL_ERROR}）。 */
+    private final boolean pushToolError;
     private final boolean menuEnabled;
     private final List<String> menuNewSessionKeys;
     private final List<String> menuListSessionKeys;
@@ -73,6 +75,9 @@ public final class ImConfig {
         this.streamThrottleChars = Math.max(10, integer(m, ImDefaults.KEY_STREAM_THROTTLE_CHARS, ImDefaults.DEF_STREAM_THROTTLE_CHARS));
         this.streamInitialText = str(m, ImDefaults.KEY_STREAM_INITIAL_TEXT, ImDefaults.DEF_STREAM_INITIAL_TEXT);
         this.shareWebSessions = bool(m, ImDefaults.KEY_SHARE_WEB_SESSIONS, true);
+        // 默认不推工具失败：IM 是"人看"的通道，逐条报错会把审批挤下去；
+        // 想回到旧行为（每次失败都插一条 danger 卡片）在配置里写 push_tool_error: true。
+        this.pushToolError = bool(m, ImDefaults.KEY_PUSH_TOOL_ERROR, false);
         // 菜单默认开：菜单项在开发者后台配置，服务端不认 event_key 时也只是记一行 debug，
         // 关掉它反而会让"已配好菜单但服务端不响应"这种最难排的情况静默发生。
         this.menuEnabled = bool(m, ImDefaults.KEY_MENU_ENABLED, true);
@@ -225,6 +230,11 @@ public final class ImConfig {
 
     public boolean shareWebSessions() {
         return shareWebSessions;
+    }
+
+    /** 单次工具调用失败是否单独推一条卡片（默认 false；失败详情仍在 trace/Web 端与模型上下文里）。 */
+    public boolean pushToolError() {
+        return pushToolError;
     }
 
     /** 是否响应机器人自定义菜单事件。 */

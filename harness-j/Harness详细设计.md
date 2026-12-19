@@ -628,7 +628,9 @@ enableThinking，建议改选项模式）、成本货币字段单位、`TestCase
 ### 8.5 已支持能力
 
 入站：自由文本（新任务/运行中注入）、`/help` `/status` `/sessions`（别名 `/ls` `/list`） `/history [n]` `/switch` `/new` `/console`（别名 `/web` `/im`） `/stop` `/thinking` `/dir` `/pending` `/approve` `/reject` `/answer` `/rename` `/compact`。
-出站：审批卡片（once/always/reject + 倒计时）、提问卡片（多题逐题 `answerNext`）、工具失败、运行异常、最终回答（`CardStreamController` 流式 patch 同一条消息）、一轮汇总；审批另有 45s `snapshot` 兜底轮询（事件只推一次，错过即挂到超时）。
+出站：审批卡片（once/always/reject + 倒计时）、提问卡片（多题逐题 `answerNext`）、运行异常、最终回答（`CardStreamController` 流式 patch 同一条消息）、一轮汇总（stopReason 含 error/abort/overflow 时打 ⚠️）；审批另有 45s `snapshot` 兜底轮询（事件只推一次，错过即挂到超时）。
+
+单次工具调用失败**默认不单独推卡片**（`push_tool_error=false`，2026-12-20）：探索型任务里模型多半自己就重试掉了，逐条 danger 卡片会把真正要动手的审批/提问顶出屏幕，违背 §2.4「人类视图缩略、模型视图全量」。失败细节并不丢——仍进 Web 端、trace 与模型上下文；运行级异常另有独立卡片。恢复旧行为：`self/feishu/feishu_config.json` 写 `"push_tool_error": true`。落点在 `ImReporter.onToolDone`（EventBus 订阅者，与 `TerminalReporter` 平级，引擎不感知）。
 
 ### 8.5.1 会话入口三件套（对齐 aily 体验，2026-12-19）
 
