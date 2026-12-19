@@ -27,7 +27,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class HistoryFlattenerPairingTest {
 
     private static Message assistantWith(long at, Part.ToolCallPart... calls) {
-        return new Message("a1", Message.Role.ASSISTANT, null, List.of(calls), null,
+        return assistantWith("a1", at, calls);
+    }
+
+    private static Message assistantWith(String id, long at, Part.ToolCallPart... calls) {
+        return new Message(id, Message.Role.ASSISTANT, null, List.of(calls), null,
                 Message.FINISH_TOOL_CALLS, false, at);
     }
 
@@ -205,13 +209,35 @@ class HistoryFlattenerPairingTest {
         assertEquals(1, out.stream().filter(Message::isObservation).count());
     }
 
-    /** 结果行排在 assistant <b>之前</b>（压缩残骸/历史导入）不得被误判成孤儿丢掉。 */
+    /** 结果行排在 assistant <b>之前</b>（压缩残骸/历史导入）不得被丢，且必须挪到 assistant <b>之后</b>。 */
     @Test
-    void observationAheadOfItsAssistantIsNotDropped() {
+    void observationAheadOfItsAssistantIsMovedAfterIt() {
         Message a = assistantWith(2L, call("c1", "bash", new Part.ToolState.Completed(1L, null, "r1")));
         var out = HistoryFlattener.normalize(List.of(Message.observation("o1", "c1", "r1"), a));
         assertPaired(out);
         assertEquals("r1", out.stream().filter(Message::isObservation).findFirst().orElseThrow().text());
+        int ai = -1, oi = -1;
+        for (int i = 0; i < out.size(); i++) {
+            if (out.get(i).role() == Message.Role.ASSISTANT && ai < 0) ai = i;
+            if (out.get(i).isObservation() && oi < 0) oi = i;
+        }
+        assertTrue(oi > ai, "tool_result 排在 tool_use 之前 → provider 报 tool_result without tool_use（ai="
+                + ai + " oi=" + oi + "）");
+    }
+
+    /**
+     * 同一 callId 在两条 assistant 里重复出现（重放残留/手工导入）：provider 会看到两个同 id 的
+     * tool_use 却只有一个结果 → 只保留首个声明，否则同样 400。
+     */
+    @Test
+    void duplicateToolUseAcrossMessagesIsDeduped() {
+        Message a1 = assistantWith(1L, call("c1", "bash", new Part.ToolState.Completed(1L, null, "r1")));
+        Message a2 = assistantWith(2L, call("c1", "bash", new Part.ToolState.Completed(1L, null, "r1")));
+        var out = HistoryFlattener.normalize(List.of(a1, Message.observation("o1", "c1", "r1"), a2));
+        assertPaired(out);
+        List<String> declared = new ArrayList<>();
+        for (Message m : out) for (Part.ToolCallPart tc : m.toolCalls()) declared.add(tc.callId());
+        assertEquals(List.of("c1"), declared, "重复的 tool_use 必须只留首个");
     }
 
     private static List<String> ids(List<Message> ms) {

@@ -1,0 +1,126 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 774-895 行，严格连续切片，内容未改一字）
+ * 右缘对话速览栏（需求 c）：热区 / 小把手 / 面板 / 条目 / 影子条目 / 底部状态行。
+ *  * 行为见 js/rail.js。最后一条 @media (max-width:760px) 关掉整个浮层（触屏没有 hover）。
+ */
+/* ================= 右缘速览栏（需求 c） =================
+ * 默认不可见、不占布局宽度：#rail 只是一个绝对定位的浮层宿主（pointer-events:none，
+ * 绝不挡正文点击），里面真正吃事件的只有 ①右缘 14px 热区 .rail-hot ②小把手 .rail-tab
+ * ③展开后的面板本体。鼠标进入热区 → JS 给 #rail 打 .open → 面板滑出。
+ *
+ * 为什么用 JS 而不是纯 CSS :hover：#rail 自身是 pointer-events:none，
+ * `#rail:hover` 不会命中（hover 只落在命中链上的元素），所以开合交给 rail.js
+ * 的 mouseenter/mouseleave 打 .open —— 顺带触屏点把手也能走同一条路径。
+ * #main 是 position:relative，面板相对它定位，天然避开左侧会话栏。 */
+#rail {
+  position: absolute; top: 46px; right: 0; bottom: 0; width: 296px; z-index: 6;
+  pointer-events: none;
+}
+/* 右缘热区：一条 14px 的带子，靠内侧给一点弱提示，不然没人知道那儿能展开。
+   bottom 收到 120px：#rail 铺到 main 底部，不切断就会把 #composer 右缘也变成热区——
+   鼠标去点发送/麦克风时顺带弹出一块面板，属于凭空多出来的干扰。 */
+#rail .rail-hot {
+  position: absolute; right: 0; top: 0; bottom: 120px; width: 14px; pointer-events: auto;
+  /* 用主题变量而不是写死灰色：亮色下 #888 这种中灰会在白底上留下一条脏边 */
+  background: linear-gradient(to left, var(--border-strong), transparent 70%);
+  opacity: .5; cursor: pointer;
+}
+#rail .rail-hot:hover { opacity: 1; }
+#rail.open .rail-hot { background: none; opacity: 1; }
+/* 小把手：贴在热区中段，默认压到近乎不可见（常驻就违反"默认不展示"） */
+#rail .rail-tab {
+  position: absolute; right: 0; top: 42%; z-index: 2; pointer-events: auto;
+  width: 20px; height: 46px; padding: 0; cursor: pointer;
+  border: 1px solid var(--border); border-right: none; border-radius: 8px 0 0 8px;
+  background: var(--panel2); color: var(--dim); font: 11px var(--mono);
+  /* 「入口」可发现、「侧栏内容」默认不展示 —— 这两件事要分开。
+     透明度压到 .16 实测图标对比度仅 1.17（等于没有入口），.85 + --dim ≈ 3.4
+     才够 WCAG 对非文本控件的 3:1：仍是页面上最弱的一层视觉，但眼睛能找到。
+     展开后由 .open 提到 1。 */
+  opacity: .85; transition: opacity .18s ease, color .15s ease;
+}
+#rail .rail-tab:hover, #rail.open .rail-tab { opacity: 1; }
+#rail .rail-tab:hover { color: var(--accent); }
+/* bottom 让开「↓ 最新」悬浮按钮（.jump 占 main 底 104~134px）：
+   速览 z-index 比它高，不留空隙就会把那颗按钮整个盖住、点不到。 */
+#rail .rail-panel {
+  position: absolute; right: 0; top: 8px; bottom: 146px; width: min(280px, 34vw); pointer-events: none;
+  display: flex; flex-direction: column; overflow: hidden;
+  /* 半透 + 毛玻璃：浮层必然压到正文右缘（.wrap 是居中的 820px），
+     实心面板会让那块文字"凭空消失"，透出轮廓才知道下面还有内容 */
+  background: var(--panel);
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  backdrop-filter: blur(6px) saturate(1.1); -webkit-backdrop-filter: blur(6px) saturate(1.1);
+  border: 1px solid var(--border); border-right: none;
+  border-radius: 10px 0 0 10px; box-shadow: -8px 0 24px #00000059;
+  transform: translateX(104%); opacity: 0;
+  transition: transform .16s ease, opacity .12s ease;
+}
+#rail.open .rail-panel { transform: none; opacity: 1; pointer-events: auto; }
+#rail .rail-hd {
+  flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 12px 7px; border-bottom: 1px solid var(--border-subtle);
+  font: 11px var(--mono); color: var(--dim); letter-spacing: 1px;
+}
+#rail .rail-hd .rail-sub {
+  flex: 1 1 auto; min-width: 0; display: block; color: var(--faint);
+  letter-spacing: 0; font-size: 10px;
+}
+/* 一键收/展（只动推理块与工具卡，问答正文不参与） */
+#rail .rail-all {
+  flex: none; border: 1px solid var(--border); border-radius: 5px; background: transparent;
+  /* 文案由 syncFoldAll() 首帧之后才填，不定宽就会出现"先一个小方块、再撑成四字"的抖动 */
+  min-width: 5.4em; text-align: center;
+  color: var(--muted); font: 10px var(--mono); padding: 1px 6px; cursor: pointer;
+}
+#rail .rail-all:hover { color: var(--accent); border-color: var(--accent); }
+#rail .rail-list { flex: 1 1 auto; overflow-y: auto; padding: 6px 8px 10px; }
+#rail .rail-empty { font: 11px var(--mono); color: var(--faint); padding: 10px 6px; text-align: center; }
+#rail .rail-i {
+  display: flex; gap: 7px; align-items: flex-start; width: 100%; text-align: left;
+  background: transparent; border: none; border-radius: 7px; padding: 5px 7px; cursor: pointer;
+  font: 12px/1.45 -apple-system, "PingFang SC", sans-serif; color: var(--dim);
+}
+#rail .rail-i:hover { background: var(--panel2); color: var(--text); }
+#rail .rail-i i {
+  flex: none; font: 9.5px var(--mono); font-style: normal; line-height: 15px;
+  padding: 0 5px; border-radius: 4px; border: 1px solid var(--border-strong); color: var(--faint);
+}
+#rail .rail-i.u i { color: var(--secondary); border-color: var(--q-line); background: var(--q-bg); }
+#rail .rail-i.a i { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft-bg); }
+#rail .rail-i span {
+  min-width: 0; overflow: hidden; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+/* 一条回答 = 一组的分隔，眼睛能按轮分组扫 */
+#rail .rail-i.a { border-bottom: 1px dashed var(--border-subtle); padding-bottom: 7px; margin-bottom: 4px; }
+#rail .rail-i.a:last-child { border-bottom: none; }
+/* 当前视口所在轮：左侧一条细轴，不抢正文注意力 */
+#rail .rail-i.on { background: var(--panel2); color: var(--text); box-shadow: inset 2px 0 0 var(--accent); }
+/* 影子条目：该轮还没渲染进页面（历史里更早的部分）。
+   刻意不用 opacity 表达"淡一档"：影子行字号只有 12px，叠加最弱色阶 --faint 后
+   实测对比度只剩 2.5（面板本身还是半透明毛玻璃底），已经灰到看不清 ——
+   h5-rail-test.js 的 S10 就是为这条写的。改用色阶 --muted + 虚线角标表达层级，
+   hover 提到 --text，靠边框样式与 title 文案说明"这条还没加载、点了会翻页"。
+   cursor 保持 pointer：它确实能点（见 rail.reveal）。 */
+#rail .rail-i.ghost { color: var(--muted); }
+#rail .rail-i.ghost i { border-style: dashed; }
+#rail .rail-i.ghost:hover { color: var(--text); }
+/* 按需翻页中：影子行会停留零点几秒到几秒，不给反馈就长得像"点了没反应" */
+#rail .rail-i.ghost.busy { opacity: 1; color: var(--accent); }
+#rail .rail-i.ghost.busy i::after { content: ' ⋯'; }
+/* 底部状态行：说清"速览列了多少轮"，免得又被当成历史丢了 */
+#rail .rail-ft {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  border-top: 1px solid var(--border-subtle); padding: 5px 12px 6px;
+  font: 10px var(--mono); color: var(--faint); letter-spacing: 0;
+}
+#rail .rail-ft span { min-width: 0; flex: 1 1 auto; }
+#rail .rail-ft.hidden { display: none; }
+/* 索引没拉完时给真入口：文案写"可继续加载"却不给按钮等于骗用户 */
+#rail .rail-more {
+  flex: none; border: 1px solid var(--border); border-radius: 5px; background: transparent;
+  color: var(--muted); font: 10px var(--mono); padding: 1px 6px; cursor: pointer;
+}
+#rail .rail-more:hover { color: var(--accent); border-color: var(--accent); }
+/* 窄屏（<760px 左侧栏本就隐藏）不给浮层：手指没有 hover，面板只会挡阅读 */
+@media (max-width: 760px) { #rail { display: none; } }

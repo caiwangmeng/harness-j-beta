@@ -1,0 +1,64 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 486-544 行，严格连续切片，内容未改一字）
+ * markdown 渲染产物（.md）：标题/列表/表格/引用/任务项 + 代码块行号 +
+ *  * 语法高亮 token（.t-*，语义名对齐 opencode syntax* token）。
+ *  * 只管"模型输出的正文长什么样"，不碰消息骨架 —— 解析逻辑在 js/md.js。
+ */
+/* ================= markdown（参照 opencode TUI 的 markdown 能力矩阵） ================= */
+.md { word-break: break-word; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md p { margin: 7px 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { color: var(--purple); margin: 14px 0 6px; line-height: 1.4; }
+.md h1 { font-size: 17px; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+.md h2 { font-size: 16px; }
+.md h3 { font-size: 15px; }
+.md h4, .md h5, .md h6 { font-size: 14px; color: var(--yellow); }
+.md strong { color: var(--md-strong); font-weight: 700; }
+.md em { color: var(--md-emph); font-style: italic; }
+.md del { color: var(--dim); text-decoration: line-through; }
+.md a { color: var(--info); text-decoration: none; border-bottom: 1px dotted var(--info); }
+.md a:hover { color: var(--secondary); border-bottom-style: solid; }
+.md hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
+.md ul, .md ol { margin: 7px 0 7px 4px; padding-left: 22px; }
+.md li { margin: 3px 0; }
+.md li > ul, .md li > ol { margin: 3px 0; }
+.md ul { list-style: none; padding-left: 20px; }
+.md ul > li::before { content: "•"; color: var(--accent); margin-left: -16px; margin-right: 8px; }
+.md ol { list-style: decimal; }
+.md ol > li::marker { color: var(--accent); font-family: var(--mono); font-size: 12px; }
+.md li.task { list-style: none; padding-left: 2px; }
+.md li.task::before { font-family: var(--mono); margin-left: -20px; margin-right: 8px; }
+.md li.task.done::before { content: "[✓]"; color: var(--accent2); }
+.md li.task.todo::before { content: "[ ]"; color: var(--dim); }
+.md blockquote {
+  border-left: 2px solid var(--yellow); background: var(--panel); color: var(--dim);
+  font-style: italic; margin: 8px 0; padding: 4px 12px; border-radius: 0 6px 6px 0;
+}
+.md code.inline { font: 12.5px var(--mono); color: var(--md-code); background: var(--panel2); padding: 1.5px 6px; border-radius: 5px; }
+.md table { border-collapse: collapse; margin: 10px 0; display: block; overflow-x: auto; max-width: 100%; font-size: 13px; }
+.md th, .md td { border: 1px solid var(--border); padding: 5px 11px; text-align: left; vertical-align: top; }
+.md th { background: var(--panel2); color: var(--purple); font-weight: 700; }
+.md tbody tr:nth-child(even) { background: var(--row-alt); }
+.md td code.inline, .md th code.inline { background: var(--chip-bg); }
+
+/* 代码块：语言条 + 复制 + 可选行号（write_file 面板用） */
+pre.code { position: relative; }
+pre.code[data-ln] { counter-reset: ln; padding-left: 48px; }
+pre.code[data-ln] > code > span.pl { display: block; min-height: 1.6em; position: relative; }
+pre.code[data-ln] > code > span.pl::before {
+  counter-increment: ln; content: counter(ln); position: absolute; left: -48px; width: 40px;
+  text-align: right; color: var(--faint); font: 12px/1.6 var(--mono); user-select: none;
+}
+pre.code[data-ln] > code > span.pl:hover { background: var(--hover); }
+pre.code[data-ln] > code > span.pl:hover::before { color: var(--accent); }
+
+/* 语法高亮 token（语义名对齐 opencode syntax* token） */
+.t-com { color: var(--syntax-com); font-style: italic; }
+.t-kw { color: var(--syntax-kw); font-style: italic; }
+.t-fn { color: var(--syntax-fn); }
+.t-var { color: var(--syntax-var); }
+.t-str { color: var(--syntax-str); }
+.t-num { color: var(--syntax-num); }
+.t-type { color: var(--syntax-type); }
+.t-op { color: var(--syntax-op); }
+

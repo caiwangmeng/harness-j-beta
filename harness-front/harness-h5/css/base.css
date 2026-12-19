@@ -1,0 +1,99 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 1-93 行，严格连续切片，内容未改一字）
+ * 主题层：设计 token（暗色 :root + 亮色 @media）与全局 reset。
+ *  * 管辖：CSS 变量、*、html/body、#app 外壳。
+ *  * 层叠：必须第一个引入 —— 它只定义变量与最低特异度的全局规则，任何域文件都可以覆盖它。
+ *  * token 语义与取值参照 opencode 1.17.13（见下方注释），改配色只改这里，别去域文件里写死颜色。
+ */
+/* 主题 token 语义与取值参照 opencode 1.17.13
+   packages/tui/src/theme/assets/opencode.json + packages/ui/src/styles/theme.css */
+:root {
+  --bg: #0a0a0a;
+  --panel: #141414;
+  --panel2: #1e1e1e;
+  --panel3: #232323;
+  --border: #26262c;
+  --border-subtle: #1c1c1c;
+  --text: #eeeeee;
+  --dim: #808080;
+  --faint: #5a5a5a;
+  --accent: #fab283;          /* primary */
+  --accent2: #7fd88f;         /* success */
+  --secondary: #5c9cf5;       /* info/链接蓝 */
+  --purple: #9d7cd8;          /* accent：标题、关键字 */
+  --err: #e06c75;
+  --warn: #f5a742;
+  --info: #56b6c2;
+  --yellow: #e5c07b;
+  --teal: #4fd6be;
+  --diff-add: #7fd88f;
+  --diff-del: #c53b53;
+  --diff-add-bg: rgba(127, 216, 143, .10);
+  --diff-del-bg: rgba(197, 59, 83, .12);
+  --md-code: #7fd88f;
+  --md-quote: #e5c07b;
+  --md-strong: #f5a742;
+  --md-emph: #e5c07b;
+  --syntax-com: #808080;
+  --syntax-kw: #9d7cd8;
+  --syntax-fn: #fab283;
+  --syntax-var: #e06c75;
+  --syntax-str: #7fd88f;
+  --syntax-num: #f5a742;
+  --syntax-type: #e5c07b;
+  --syntax-op: #56b6c2;
+  --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  color-scheme: dark light;
+  /* 表面与墨色：一律走变量，暗/亮两套各自给值（避免亮色模式下深底黑字） */
+  --code-bg: #101013;
+  --out-bg: #0f0f12;
+  --chip-bg: #1d1d23;
+  --warn-bg: #1c160e;
+  --q-bg: #101720;
+  --err-bg: #170f10;
+  --muted: #8b8b94;
+  --faint: #767680;
+  --ink-2: #c9c9d2;
+  --heading: #f0f0f4;
+  --accent-line: #4a3c2d;
+  --accent-soft-bg: #1f1a13;
+  --border-strong: #4a4a55;
+  --q-line: #2d3a4a;
+  --warn-line: #6a5320;
+  --err-line: #6a2020;
+  --on-accent: #14100a;
+  --scroll: #2b2b32;
+  --row-alt: #ffffff07;
+  --hover: #ffffff0c;
+  --tgl-bg: #fab28322;
+  --tgl-ring: #fab28333;
+  --tgl-glow: #fab2832e;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #fbfbfd; --panel: #f4f4f6; --panel2: #ebebee; --panel3: #e2e2e6;
+    --border: #d8d8de; --border-subtle: #e6e6ea;
+    --text: #1a1a1f; --dim: #6b6b74; --faint: #9a9aa2;
+    --accent: #b5641d; --accent2: #1f7a3d; --secondary: #1f5fd0; --purple: #6b3fb0;
+    --err: #b3262b; --warn: #9a6410; --info: #0f6d78; --yellow: #8a6a12; --teal: #0d6b62;
+    --diff-add: #1f7a3d; --diff-del: #b3262b;
+    --diff-add-bg: rgba(31, 122, 61, .10); --diff-del-bg: rgba(179, 38, 43, .10);
+    --md-code: #1f7a3d; --md-quote: #8a6a12; --md-strong: #9a6410; --md-emph: #8a6a12;
+    --syntax-com: #8a8a92; --syntax-kw: #6b3fb0; --syntax-fn: #b5641d; --syntax-var: #b3262b;
+    --syntax-str: #1f7a3d; --syntax-num: #9a6410; --syntax-type: #8a6a12; --syntax-op: #0f6d78;
+    --code-bg: #f1f1f4; --out-bg: #f5f5f8; --chip-bg: #e5e5ec; --warn-bg: #fdf3e2;
+    --q-bg: #eaf2fb; --err-bg: #fdecec;
+    --muted: #70707a; --faint: #83838c; --ink-2: #33333c; --heading: #0f0f14;
+    --accent-line: #dcab7d; --accent-soft-bg: #fbf0e5; --border-strong: #b9b9c4;
+    --q-line: #a8c7e8; --warn-line: #dcb473; --err-line: #e0a3a3;
+    --on-accent: #fffaf5; --scroll: #c6c6d0; --row-alt: #00000008; --hover: #0000000a;
+    --tgl-bg: #b5641d1f; --tgl-ring: #b5641d2b; --tgl-glow: #b5641d18;
+  }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.65 -apple-system, "PingFang SC", "Segoe UI", sans-serif;
+}
+#app { display: flex; height: 100vh; }
+

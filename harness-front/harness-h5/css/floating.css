@@ -1,0 +1,38 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 677-710 行，严格连续切片，内容未改一字）
+ * 悬浮与状态件：「↓ 最新」跳转钮 / 中止与拦停横幅 / 语音输入按钮 /
+ *  * 审批卡片倒计时。其中 .tool.stale 依赖 tool.css 的 .tool 基线，故不能提前引入。
+ */
+/* 回到最新回复：用户上翻脱离贴底时才出现 */
+.jump {
+  position: absolute; right: 26px; bottom: 104px; z-index: 5;
+  padding: 6px 13px; border-radius: 999px; cursor: pointer;
+  font: 12px var(--mono); color: var(--accent); background: var(--panel2);
+  border: 1px solid var(--accent-line); box-shadow: 0 4px 16px #00000059;
+}
+.jump:hover { background: var(--accent-soft-bg); }
+
+/* 中止/拦停横幅 */
+.banner {
+  border: 1px solid var(--err-line); border-left: 3px solid var(--err); background: var(--err-bg);
+  border-radius: 8px; padding: 8px 12px; margin: 10px 0; font-size: 12.5px; color: var(--ink-2);
+}
+.banner b { display: block; color: var(--err); margin-bottom: 2px; font-size: 13px; }
+.tool.stale { border-style: dashed; opacity: .72; }
+.tool .st.mut { color: var(--faint); }
+
+/* 语音输入按钮：录音态红点脉冲 + 实时电平条 */
+#mic { position: relative; overflow: hidden; padding-left: 9px; }
+#mic.off { opacity: .45; cursor: not-allowed; }
+#mic.busy { color: var(--secondary); border-color: var(--secondary); }
+#mic.rec { color: #fff; background: var(--err); border-color: var(--err); }
+#mic.rec #miclbl { animation: micpulse 1s ease-in-out infinite; }
+@keyframes micpulse { 50% { opacity: .35; } }
+#miclvl {
+  position: absolute; left: 0; bottom: 0; height: 3px; width: 0;
+  background: linear-gradient(90deg, var(--accent2), var(--accent)); transition: width .08s linear;
+}
+
+/* 审批卡片倒计时：到期自动落终态，不留僵尸按钮 */
+.card .cd { font-weight: 400; opacity: .65; font-size: 12px; margin-left: 6px; }
+.card .cd.urgent { color: #e5534b; opacity: 1; font-weight: 600; }
+

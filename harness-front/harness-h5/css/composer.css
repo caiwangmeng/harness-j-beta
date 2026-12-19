@@ -1,0 +1,41 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 450-485 行，严格连续切片，内容未改一字）
+ * 底部输入区：#composer / .inputwrap / textarea / 溢出提示 / 发送与停止 /
+ *  * 页脚提示，外加全局 .hidden、滚动条外观与 <760px 隐藏侧栏。
+ *  * 注意：#input 的高度上限由 js/input.js 的 INPUT_MAX 单点控制，此处刻意不写 max-height。
+ */
+/* ---------- composer ---------- */
+#composer { border-top: 1px solid var(--border); background: var(--panel); padding: 14px 24px 10px; }
+.inputwrap {
+  max-width: 820px; margin: 0 auto; display: flex; align-items: flex-end; gap: 10px;
+  background: var(--panel2); border: 1px solid var(--border); border-radius: 14px; padding: 8px 10px 8px 16px;
+}
+.inputwrap:focus-within { border-color: var(--border-strong); }
+#input {
+  flex: 1; background: transparent; border: none; outline: none; resize: none; color: var(--text);
+  font: 14px/1.5 -apple-system, "PingFang SC", sans-serif;
+  /* 高度上限由 app.js growInput() 的 INPUT_MAX 单点控制，此处不再写 max-height，避免两套上限打架 */
+  overflow-y: auto; min-height: 25px;   /* 21 行高 + textarea 默认上下 padding，避免首行被裁 */
+}
+/* 撑到上限后的溢出提示：告知"末尾还有 N 行没露出"，滚动可读、发送无损 */
+.input-more {
+  flex: none; align-self: flex-end; font: 11px/1.6 var(--mono); color: var(--faint);
+  background: var(--panel3); border-radius: 6px; padding: 1px 6px; white-space: nowrap;
+}
+/* 收起时复用全局 .hidden，不重复声明 */
+.send, .stop {
+  width: 34px; height: 34px; border-radius: 10px; border: none; cursor: pointer; font-size: 15px;
+  background: var(--accent); color: var(--on-accent);
+}
+.stop { background: var(--err); color: #fff; }
+.send:hover, .stop:hover { filter: brightness(1.12); }
+.foot-hint { max-width: 820px; margin: 6px auto 0; font-size: 11px; color: var(--faint); text-align: center; }
+.foot-hint #inject-hint { color: var(--warn); }
+.hidden { display: none !important; }
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+@media (max-width: 760px) {
+  #sidebar { display: none; }
+}
+

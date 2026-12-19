@@ -1,0 +1,35 @@
+/* harness-h5 · 本轮收尾提醒（新增域，非 style.css 切片）
+ * 管辖：会话项上的「已答完」角标 .done-b（行为见 js/session.js 的 paintDoneBadge/syncDone，
+ * 数据源是 /api/waiting 的 done 段，服务端在 RunDone 时记账）。
+ * 层叠：只依赖 base.css 的 token 与 sidebar.css 的 .sess 基线，故在它们之后引入；
+ * 它不参与其它域的覆盖关系，放在最后一条也不影响别的文件。
+ *
+ * 与「在等你」角标同属标题行，但语义相反：那个是"任务挂起需要你动手"，
+ * 这个是"结果已经在了、你还没回去看"。两者可以并存（一轮跑完后模型又发起了新提问），
+ * 所以各画各的节点，DOM 里 .done-b 排在 .wait 之后，谁也不覆盖谁。
+ * 配色沿"成功/警告/错误"三档语义色，不新增 token：绿=答完、黄=没跑完/被拦、红=模型出错。
+ */
+/* ---------- 本轮已答完：会话项标题行上的 .done-b ---------- */
+.sess .done-b {
+  flex: none; width: 15px; height: 15px; line-height: 14px; text-align: center;
+  border: 1px solid var(--border); border-radius: 50%; background: var(--panel);
+  color: var(--muted); font: 9.5px var(--mono); cursor: default; user-select: none;
+}
+.sess .done-b.ok { border-color: var(--accent2); color: var(--accent2); background: var(--diff-add-bg); }
+.sess .done-b.part { border-color: var(--border-strong); color: var(--yellow); }
+.sess .done-b.warn { border-color: var(--warn-line); color: var(--warn); background: var(--warn-bg); }
+.sess .done-b.err { border-color: var(--err-line); color: var(--err); background: var(--err-bg); }
+.sess .done-b.mute { opacity: .6; }
+/* 待读才脉动，且当前会话除外（正看着它就不存在待读，js/session.js 已按此过滤不画）。
+   与 .wait.alerting 共用同一节奏（1.9s），一栏里两套呼吸频率会显得页面在乱闪。 */
+.sess .done-b.unread { animation: donepulse 1.9s ease-in-out infinite; }
+@keyframes donepulse { 0%, 100% { opacity: .65; } 50% { opacity: 1; } }
+/* 收起态的 26px 窄块里标题隐藏、文案也放不下：只留这颗点，颜色仍分档。
+   和 .wait 在窄栏里压成 7px 点同一处理（见 css/sidebar.css 的 side-off 段）。 */
+#app.side-off .sess .done-b { width: 7px; height: 7px; line-height: 7px; border-width: 0;
+  border-radius: 50%; font-size: 0; overflow: hidden; padding: 0; }
+#app.side-off .sess .done-b.ok { background: var(--accent2); }
+#app.side-off .sess .done-b.part { background: var(--yellow); }
+#app.side-off .sess .done-b.warn { background: var(--warn); }
+#app.side-off .sess .done-b.err { background: var(--err); }
+#app.side-off .sess .done-b.mute { background: var(--border-strong); }

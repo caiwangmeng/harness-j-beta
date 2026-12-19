@@ -1,0 +1,36 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 418-449 行，严格连续切片，内容未改一字）
+ * 交互卡片：审批卡 / 提问卡（多题一屏收集）/ 按钮 / 提示行 / 轮次结束行。
+ *  * 行为见 js/card.js；审批卡倒计时样式在 floating.css。
+ */
+/* cards: permission / question / note */
+.card { border: 1px solid var(--accent-line); background: var(--warn-bg); border-radius: 10px; padding: 10px 13px; margin: 8px 0; }
+.card.q { border-color: var(--q-line); background: var(--q-bg); }
+.card .t { color: var(--warn); font-weight: 600; margin-bottom: 4px; }
+.card.q .t { color: var(--secondary); }
+.card .res { font: 12px var(--mono); color: var(--ink-2); background: var(--chip-bg); padding: 3px 8px; border-radius: 6px; display: inline-block; margin: 3px 0; word-break: break-all; }
+.card .reason { color: var(--dim); font-size: 12px; margin: 4px 0; }
+.card .btns { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
+.btn { border-radius: 7px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); padding: 5px 14px; cursor: pointer; font-size: 13px; }
+.btn:hover { border-color: var(--accent); color: var(--accent); }
+/* question 卡片：多题一屏收集，未答齐禁用提交 */
+.card.q .qi { border-top: 1px dashed var(--q-line); padding: 8px 0 2px; }
+.card.q .qi:first-of-type { border-top: 0; }
+.card.q .qi.answered .qt { color: var(--text); }
+.card.q .qq { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.card.q .qq b { color: var(--secondary); font: 11px var(--mono); opacity: .8; }
+.card.q .qh { font: 11px var(--mono); color: var(--dim); background: var(--chip-bg); border-radius: 5px; padding: 1px 6px; }
+.card.q .qt { flex: 1 1 100%; font-size: 13px; margin-top: 3px; color: var(--ink-2, var(--text)); }
+.card.q .btn.sel { border-color: var(--secondary); color: var(--secondary); background: rgba(92,156,245,.14); font-weight: 600; }
+.card.q .qin { border-radius: 7px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); padding: 5px 10px; font-size: 13px; min-width: 190px; flex: 1 1 190px; }
+.card.q .qin:focus { outline: none; border-color: var(--secondary); }
+.card.q .qfoot { border-top: 1px solid var(--q-line); margin-top: 10px; padding-top: 10px; align-items: center; }
+.card.q .qhint { font: 12px var(--mono); color: var(--warn); }
+.card.q .qhint.ok { color: var(--accent2); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn:disabled:hover { border-color: var(--border); color: var(--text); }
+.btn.p { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+.btn.d:hover { border-color: var(--err); color: var(--err); }
+.note { font-size: 12px; color: var(--warn); margin: 6px 0; border-left: 2px solid var(--warn-line); padding-left: 10px; }
+.note.e { color: var(--err); border-color: var(--err-line); }
+.done { font: 12px var(--mono); color: var(--muted); text-align: right; margin-top: 4px; }
+

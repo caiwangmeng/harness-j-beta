@@ -1,0 +1,69 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 613-676 行，严格连续切片，内容未改一字）
+ * 会话栏的二次操作与面板：侧栏待办面板 / 慢思考开关 / 推理块分色 /
+ *  * 会话改名与删除按钮 / 拖拽排序（js/sort.js）。
+ *  * 层叠：必须整体在 sidebar.css 之后（#app.side-off .sess .grip 等要能压住展开态）。
+ */
+/* 侧栏待办面板 */
+.todos-panel { border-top: 1px solid var(--border); padding: 8px 12px; max-height: 190px; overflow-y: auto; }
+.todos-panel .hd { font: 10px var(--mono); color: var(--faint); letter-spacing: 1px; cursor: pointer; }
+.todos-panel .hd b { color: var(--accent); }
+
+/* 慢思考开关按钮：亮 = 启用 */
+.tgl {
+  height: 30px; padding: 0 11px; border-radius: 9px; cursor: pointer; flex-shrink: 0;
+  font: 12px var(--mono); background: transparent; color: var(--dim);
+  border: 1px solid var(--border); transition: color .15s, border-color .15s, background .15s;
+}
+.tgl:hover { color: var(--text); border-color: var(--border-strong); }
+.tgl.on {
+  color: var(--accent); border-color: var(--accent); background: var(--tgl-bg);
+  box-shadow: 0 0 0 1px var(--tgl-ring), 0 0 10px var(--tgl-glow);
+}
+
+/* 两类推理分开着色：plan=引擎慢思考规划轮（开关控制），model=模型自带 thinking */
+.thinking.model { border-left-color: var(--border-strong); opacity: .92; }
+.thinking.plan { border-left-color: var(--accent); background: var(--accent-soft-bg); color: var(--ink-2); }
+.thinking.plan b { color: var(--accent); }
+
+/* 会话删除/改名按钮：悬停条目才显形 */
+.sess .del, .sess .ren {
+  position: absolute; top: 7px; width: 18px; height: 18px; line-height: 16px;
+  border: none; border-radius: 5px; background: transparent; color: var(--faint);
+  font: 11px var(--mono); cursor: pointer; opacity: 0; transition: opacity .12s;
+}
+.sess .del { right: 6px; }
+.sess .ren { right: 27px; }
+.sess:hover .del, .sess:hover .ren { opacity: 1; }
+.sess .del:hover { background: var(--err-bg); color: var(--err); }
+.sess .ren:hover { background: var(--accent-soft-bg); color: var(--accent); }
+
+/* ---------- 会话拖拽排序（js/sort.js） ----------
+ * 手柄只是"可拖"的暗示，热区仍是整行：30px 高的窄条里瞄准 12px 手柄太苛刻。
+ * 左侧留了 20px 常驻空档（见上面 .sess 的 padding），手柄在其中淡入淡出，
+ * 所以 hover 时标题不会左右跳动。 */
+.sess .grip {
+  position: absolute; left: 4px; top: 50%; transform: translateY(-50%);
+  width: 12px; font: 11px var(--mono); color: var(--faint); opacity: 0;
+  cursor: grab; user-select: none; -webkit-user-select: none;
+}
+.sess:hover .grip { opacity: .8; }
+.sess.dragging {
+  /* 浮层外观：抬起感靠阴影 + 略窄的圆角描边，不放大不透明度变化（内容仍需可读） */
+  box-shadow: 0 6px 20px #00000066; border-color: var(--accent-line) !important;
+  background: var(--panel2); color: var(--text); cursor: grabbing;
+  box-sizing: border-box; margin: 0;
+}
+.sess.dragging .grip { opacity: 1; cursor: grabbing; }
+/* 落点占位：一条 accent 细线 + 微亮背景，比"整块灰下去"更准确地表达"会插到这里" */
+.sess-drop {
+  border: 1px dashed var(--accent-line); border-radius: 8px; margin-bottom: 2px;
+  background: var(--accent-soft-bg);
+}
+/* 拖拽期间关掉过渡：跟手延迟比动画好看来得重要 */
+.sessions.drag-mode .sess { transition: none; }
+body.drag-sess { user-select: none; -webkit-user-select: none; cursor: grabbing; }
+body.drag-sess .sess { cursor: grabbing; }
+/* 收起态的 52px 窄栏里整行只有 26px 且标题隐藏，拖拽没有意义 → 只留顺序生效，不显手柄 */
+#app.side-off .sess .grip { display: none; }
+#app.side-off .sess .ttl { padding-left: 0; }
+

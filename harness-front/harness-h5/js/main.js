@@ -20,7 +20,7 @@
  *   history.js  落库消息→DOM + loadPage + 上滑按需加载（renderMessage / buildTurns / observeTop）
  *   cull.js     运行期淘汰与尾轮刷新（cullTurns / scheduleCull / refreshTail）
  *   workdir.js  工作目录指定与会话改名
- *   session.js  会话列表 + 跨会话「在等你」角标 + 标题闪烁
+ *   session.js  会话列表 + 跨会话「在等你」角标 + 「已答完」角标与推送 + 标题闪烁
  *   revert.js   撤销改动 / 删除会话 / 切换会话
  *   ui.js       外壳 chrome：侧栏收起/展开（状态持久化 + 快捷键）
  *   mic.js      语音输入采集与回填

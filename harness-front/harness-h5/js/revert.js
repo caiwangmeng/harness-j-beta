@@ -6,7 +6,7 @@ import { loadHistory } from './history.js';
 import { growInput } from './input.js';
 import { resetPager } from './pager.js';
 import { loadRailIndex, resetIndex, resetRail } from './rail.js';
-import { loadSessions, pollWaiting, waiting } from './session.js';
+import { loadSessions, markDoneRead, pollWaiting, waiting } from './session.js';
 import { connect, setRunning } from './sse.js';
 import { $, api, state, streamEl } from './state.js';
 import { resetTiming, sync as syncTiming } from './timing.js';
@@ -72,6 +72,9 @@ async function selectSession(id) {
   // 输入框按会话隔离：先存下当前会话未发送的内容，再载入目标会话自己的草稿
   if (state.session) drafts.set(state.session, inp.value);
   state.session = id;
+  // 点进会话 = 这一轮的"已完成"提醒已经看到了：本地立刻熄标记，并让服务端登记作废。
+  // 不这么做的话，切回来还要等下一次 8s 轮询才掉，人正在读答案、侧栏却催着"未读"。
+  markDoneRead(id);
   inp.value = drafts.get(id) || '';
   growInput();
   state.stats = Object.assign({}, ZERO);

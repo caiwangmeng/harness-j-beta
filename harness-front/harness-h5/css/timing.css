@@ -1,0 +1,29 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 264-288 行，严格连续切片，内容未改一字）
+ * 计时读数：当前会话项标题下方的「本轮已等多久 / 今天累计」，
+ *  * 以及在飞工具的秒表（读数由 js/timing.js 写，本文件只管上色与不占位）。
+ */
+/* ---------- 计时（本轮已等多久 / 这条命令跑了多久） ----------
+ * 位置在会话列表当前项的标题下方（原先那行「N 轮 · 输入/输出 · 命中 · 上下文」按需求撤掉）：
+ * 顶栏放不下，而且"等了多久"本来就是贴在当前会话上看的读数，切会话即切读数、不会串台。
+ * 侧栏只有 250px，所以数字定宽 + 次要段可截断，任何情况下 .tm-r 都得完整可见。 */
+.timing { display: flex; align-items: baseline; gap: 6px; font: 11px var(--mono);
+  white-space: nowrap; cursor: default; color: var(--muted); min-width: 0; }
+/* 空态整段不占位（会话项不得凭空多一行空隙）。特异度 (0,2,0) 稳压上面的 .timing，
+ * 这也是不用 [hidden] 属性的原因：UA 样式优先级低于作者样式，hidden 会被 display:flex 顶掉。 */
+.timing.off { display: none; }
+.timing .tm-r { font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+/* tabular-nums 是必要的：等宽数字才不会让 9:59 → 10:00 的宽度跳变把右侧命中率推着走 */
+.timing .tm-s { color: var(--muted); font-weight: 400; flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; }
+/* 累计（idle）走小时尺度：>1h 黄、>3h 红。刻意不做脉动动画 —— 这是"今天烧了多少"的成本
+ * 提示，不是"现在就去点停止"的告警，闪起来会和本轮超时读数抢注意力。 */
+.timing.idle .tm-r { color: var(--dim); font-weight: 400; }
+.timing.idle.warn .tm-r { color: var(--warn); font-weight: 600; }
+.timing.idle.crit .tm-r { color: var(--err); font-weight: 600; }
+.timing.run.ok .tm-r { color: var(--accent2); }
+.timing.run.warn .tm-r { color: var(--warn); }
+.timing.run.crit .tm-r { color: var(--err); animation: pulse 1s infinite; }
+.timing.run.crit { font-weight: 600; }
+.sess .stat .cx.warn { color: var(--warn); }
+.sess .stat .cx.bad { color: var(--err); }
+

@@ -117,8 +117,14 @@ function shortSid(s) { return (s || '').replace(/^.*[-_]/, '').slice(0, 8) || s 
 function notify(title, body) {
   try {
     if (!('Notification' in window) || Notification.permission === 'denied') return;
-    if (Notification.permission !== 'granted') Notification.requestPermission();
-    new Notification(title, { body: body || '' });
+    const show = () => { try { new Notification(title, { body: body || '' }); } catch (e) {} };
+    if (Notification.permission === 'granted') return show();
+    /* 未授权（首次在本机用控制台，permission='default'）时 requestPermission() 是异步的：
+     * 旧写法"先 new 再 request"，第一条通知必然静默丢掉 —— 而"任务跑完了"恰恰常常就是第一条，
+     * 用户配了半天发现从来不弹，只会以为这功能没生效。现在授权回来就补发，拒绝就安静。
+     * 角标是主通道，通知只是"把人叫回来"的加速器，所以这里失败不许影响别处。 */
+    const r = Notification.requestPermission();
+    if (r && typeof r.then === 'function') r.then((p) => { if (p === 'granted') show(); });
   } catch (e) {}
 }
 /*

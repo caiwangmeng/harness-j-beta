@@ -75,59 +75,7 @@ public final class AnthropicClient implements LlmClient {
     @Override
     public void stream(Ctx ctx, Request req, LlmEventHandler handler) throws LlmException {
         try {
-            ObjectNode body = M.createObjectNode();
-            body.put("model", req.model());
-            body.put("max_tokens", req.maxOutputTokens());
-            body.put("stream", true);
-            ArrayNode systemBlocks = M.createArrayNode();
-            ArrayNode messages = body.putArray("messages");
-            int cachePoints = 0;
-            for (Message m : HistoryFlattener.normalize(req.messages())) {
-                if (m.role() == Message.Role.SYSTEM) {
-                    // 每个静态段一个 block；段内自带 "\n\n" 分隔，故不再额外拼接。
-                    ObjectNode sb = systemBlocks.addObject();
-                    sb.put("type", "text").put("text", m.text());
-                    if (promptCache && cachePoints < SYSTEM_CACHE_POINTS) {
-                        sb.putObject("cache_control").put("type", "ephemeral");
-                        cachePoints++;
-                    }
-                } else if (m.isObservation()) {
-                    ObjectNode tr = M.createObjectNode();
-                    tr.put("type", "tool_result").put("tool_use_id", m.toolCallId())
-                            .put("content", m.text().isEmpty() ? LlmTexts.EMPTY_OBSERVATION : m.text());
-                    messages.addObject().put("role", "user").putArray("content").add(tr);
-                } else if (m.role() == Message.Role.ASSISTANT) {
-                    ArrayNode blocks = messages.addObject().put("role", "assistant").putArray("content");
-                    for (Part p : m.parts()) {
-                        if (p instanceof Part.Text t && !t.text().isBlank()) {
-                            blocks.addObject().put("type", "text").put("text", t.text());
-                        } else if (p instanceof Part.ToolCallPart tc && tc.arguments() != null) {
-                            blocks.addObject().put("type", "tool_use").put("id", tc.callId()).put("name", tc.name())
-                                    .set("input", M.readTree(tc.arguments()));
-                        }
-                    }
-                    if (blocks.isEmpty()) blocks.addObject().put("type", "text").put("text", LlmTexts.NO_CONTENT);
-                } else {
-                    messages.addObject().put("role", "user").putArray("content").add(
-                            M.createObjectNode().put("type", "text").put("text", m.text()));
-                }
-            }
-            if (!systemBlocks.isEmpty()) body.set("system", systemBlocks);
-            if (req.tools() != null && !req.tools().isEmpty()) {
-                ArrayNode ta = body.putArray("tools");
-                List<ToolDefinition> ts = req.tools();
-                for (int i = 0; i < ts.size(); i++) {
-                    ToolDefinition t = ts.get(i);
-                    ObjectNode tn = ta.addObject();
-                    tn.put("name", t.name()).put("description", t.description());
-                    tn.set("input_schema", M.readTree(t.inputSchemaJson()));
-                    // tools 前缀最稳定（已按名排序），断点打在末项 → 整段 tools 进缓存。
-                    if (promptCache && i == ts.size() - 1 && cachePoints < MAX_CACHE_POINTS) {
-                        tn.putObject("cache_control").put("type", "ephemeral");
-                        cachePoints++;
-                    }
-                }
-            }
+            ObjectNode body = buildBody(req);
 
             HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(
                             (baseUrl.endsWith(LlmDefaults.DEF_ANTHROPIC_PATH) ? baseUrl : baseUrl + LlmDefaults.DEF_ANTHROPIC_PATH)
@@ -150,6 +98,73 @@ public final class AnthropicClient implements LlmClient {
             if (ctx.isCancelled()) throw new LlmException.AbortedError(ctx.cancelReason());
             throw new LlmException(String.valueOf(e.getMessage()));
         }
+    }
+
+    /**
+     * 请求体构造。<b>包内可见而非 private</b>：配对硬约束（每个 tool_use 必须有对位 tool_result）
+     * 只有在真正产出的 JSON 上断言才算数——flattener 修得再对，中间任何一道 role/空 content 转换
+     * 把结果吞掉，线上照样 400。见 ToolPairingInRequestBodyTest；与 {@link OpenAICompatClient#buildBody} 同构。
+     */
+    ObjectNode buildBody(Request req) throws com.fasterxml.jackson.core.JsonProcessingException {
+        ObjectNode body = M.createObjectNode();
+        body.put("model", req.model());
+        body.put("max_tokens", req.maxOutputTokens());
+        body.put("stream", true);
+        ArrayNode systemBlocks = M.createArrayNode();
+        ArrayNode messages = body.putArray("messages");
+        int cachePoints = 0;
+        for (Message m : HistoryFlattener.normalize(req.messages())) {
+            if (m.role() == Message.Role.SYSTEM) {
+                // 每个静态段一个 block；段内自带 "\n\n" 分隔，故不再额外拼接。
+                ObjectNode sb = systemBlocks.addObject();
+                sb.put("type", "text").put("text", m.text());
+                if (promptCache && cachePoints < SYSTEM_CACHE_POINTS) {
+                    sb.putObject("cache_control").put("type", "ephemeral");
+                    cachePoints++;
+                }
+            } else if (m.isObservation()) {
+                ObjectNode tr = M.createObjectNode();
+                tr.put("type", "tool_result").put("tool_use_id", m.toolCallId())
+                        .put("content", m.text().isEmpty() ? LlmTexts.EMPTY_OBSERVATION : m.text());
+                messages.addObject().put("role", "user").putArray("content").add(tr);
+            } else if (m.role() == Message.Role.ASSISTANT) {
+                ArrayNode blocks = messages.addObject().put("role", "assistant").putArray("content");
+                for (Part p : m.parts()) {
+                    if (p instanceof Part.Text t && !t.text().isBlank()) {
+                        blocks.addObject().put("type", "text").put("text", t.text());
+                    } else if (p instanceof Part.ToolCallPart tc) {
+                        // arguments 为 null 也要<b>照发</b>：flattener 已按 callId 补好 tool_result，
+                        // 这里跳过就造出"无对位 tool_use 的孤儿 tool_result"，同样 400。
+                        // 与 OpenAICompatClient 的 EMPTY_ARGS 兜底同构；非 null 但非法 JSON 仍照原样抛出
+                        // （由 stream() 转成 LlmException），不在此悄悄吞掉坏参数。
+                        String rawArgs = tc.arguments() == null ? LlmTexts.EMPTY_ARGS : tc.arguments();
+                        blocks.addObject().put("type", "tool_use").put("id", tc.callId()).put("name", tc.name())
+                                .set("input", M.readTree(rawArgs));
+                    }
+                }
+                if (blocks.isEmpty()) blocks.addObject().put("type", "text").put("text", LlmTexts.NO_CONTENT);
+            } else {
+                messages.addObject().put("role", "user").putArray("content").add(
+                        M.createObjectNode().put("type", "text").put("text", m.text()));
+            }
+        }
+        if (!systemBlocks.isEmpty()) body.set("system", systemBlocks);
+        if (req.tools() != null && !req.tools().isEmpty()) {
+            ArrayNode ta = body.putArray("tools");
+            List<ToolDefinition> ts = req.tools();
+            for (int i = 0; i < ts.size(); i++) {
+                ToolDefinition t = ts.get(i);
+                ObjectNode tn = ta.addObject();
+                tn.put("name", t.name()).put("description", t.description());
+                tn.set("input_schema", M.readTree(t.inputSchemaJson()));
+                // tools 前缀最稳定（已按名排序），断点打在末项 → 整段 tools 进缓存。
+                if (promptCache && i == ts.size() - 1 && cachePoints < MAX_CACHE_POINTS) {
+                    tn.putObject("cache_control").put("type", "ephemeral");
+                    cachePoints++;
+                }
+            }
+        }
+        return body;
     }
 
     private void parseSse(Ctx ctx, java.io.InputStream in, LlmEventHandler handler) throws Exception {

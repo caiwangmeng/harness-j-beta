@@ -43,14 +43,17 @@ public final class HistoryFlattener {
     }
 
     public static List<Message> normalize(List<Message> history) {
-        // 必须两遍：先收齐全部 callId，再收结果。合并成一遍时，排在 assistant 之前的 observation
-        // （压缩残骸/手工导入的历史）会因为 callIds 尚未登记而被当成孤儿<b>静默丢掉</b>。
+        // 先收齐全部 callId 再收结果：合成一遍时排在 assistant 之前的 observation（压缩残骸/历史导入）
+        // 会因为 callIds 尚未登记而被当成孤儿<b>静默丢掉</b>。
         Set<String> callIds = new HashSet<>();
+        Set<String> declaredByAssistant = new HashSet<>();  // 由 assistant 声明的 callId（结果锚点位）
         Set<String> pruned = new HashSet<>();
         for (Message m : history) {
+            boolean assistant = m.role() == Message.Role.ASSISTANT;
             for (Part p : m.parts()) {
                 if (p instanceof Part.ToolCallPart tc) {
                     callIds.add(tc.callId());
+                    if (assistant) declaredByAssistant.add(tc.callId());
                     boolean compacted = (tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() != null)
                             || (tc.state() instanceof Part.ToolState.Failed f && f.compactedAt() != null);
                     if (compacted) pruned.add(tc.callId());
@@ -66,17 +69,20 @@ public final class HistoryFlattener {
         }
 
         List<Message> out = new ArrayList<>(history.size());
-        Set<String> emitted = new HashSet<>();   // 已产出的结果 callId，防重复
+        Set<String> emitted = new HashSet<>();   // 已产出结果的 callId，防重复
+        Set<String> declared = new HashSet<>();   // 已声明的 callId，跨消息去重
         for (Message m : history) {
             if (m.role() == Message.Role.ASSISTANT && m.toolCalls().isEmpty() && m.text().isBlank()
                     && m.parts().stream().noneMatch(p -> p instanceof Part.Reasoning)) {
                 continue; // 空 assistant 占位丢弃
             }
             if (m.isObservation()) {
-                // 结果统一由它的 assistant 处产出；这里只处理"assistant 在前"的正常情形之外的残骸。
-                if (!callIds.contains(m.toolCallId())) continue;   // 孤儿剔除
-                if (emitted.contains(m.toolCallId())) continue;    // 已在 assistant 位产出
-                emitted.add(m.toolCallId());
+                if (!callIds.contains(m.toolCallId())) continue;          // 孤儿剔除
+                // 结果一律锚在<b>它的 assistant</b> 处产出，且要排在其 tool_use 之后：
+                // 就地发出会把结果落在 tool_use 前面（反向 400：tool_result without tool_use）。
+                // 只有"没有任何 assistant 声明过它"的残骸才允许原地保留。
+                if (declaredByAssistant.contains(m.toolCallId())) continue;
+                if (!emitted.add(m.toolCallId())) continue;
                 out.add(renderObservation(m, pruned.contains(m.toolCallId())));
                 continue;
             }
@@ -85,19 +91,24 @@ public final class HistoryFlattener {
                 continue;
             }
             List<Part> parts = new ArrayList<>(m.parts().size());
+            List<Part.ToolCallPart> batch = new ArrayList<>();
             for (Part p : m.parts()) {
-                if (p instanceof Part.ToolCallPart tc && !tc.state().terminal()) {
-                    // 非终态 → 标成 interrupted，模型才看得出"这步没跑完"而不是假装成功
-                    parts.add(tc.withState(new Part.ToolState.Failed(System.currentTimeMillis(), INTERRUPTED, true)));
+                if (p instanceof Part.ToolCallPart tc) {
+                    // 同一 callId 在两条 assistant 里重复声明（重放残留）：provider 会看到两个同 id
+                    // 的 tool_use 却只有一个结果 → 只留首个。
+                    if (!declared.add(tc.callId())) continue;
+                    batch.add(tc);
+                    parts.add(tc.state().terminal() ? tc
+                            // 非终态 → 标成 interrupted，模型才看得出"这步没跑完"而不是假装成功
+                            : tc.withState(new Part.ToolState.Failed(System.currentTimeMillis(), INTERRUPTED, true)));
                 } else {
                     parts.add(p);
                 }
             }
             out.add(m.withParts(List.copyOf(parts)));
             // 按声明顺序补齐整批结果：真实优先（内容原样），缺失则从 state 内联数据合成。
-            for (Part.ToolCallPart tc : m.toolCalls()) {
-                if (emitted.contains(tc.callId())) continue;
-                emitted.add(tc.callId());
+            for (Part.ToolCallPart tc : batch) {
+                if (!emitted.add(tc.callId())) continue;
                 Message real = resultByCall.get(tc.callId());
                 out.add(real != null ? renderObservation(real, pruned.contains(tc.callId()))
                         : synthesize(tc, pruned.contains(tc.callId())));

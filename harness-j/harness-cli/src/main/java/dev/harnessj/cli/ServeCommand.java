@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,6 +74,28 @@ public final class ServeCommand {
     private final Map<String, Boolean> busy = new ConcurrentHashMap<>();
     private final Map<String, Boolean> thinking = new ConcurrentHashMap<>();
     private final java.util.Set<String> stopped = ConcurrentHashMap.newKeySet();
+    /**
+     * 「本轮已收尾、用户还没回去看」的会话登记（侧栏完成角标 + 消息推送的数据源）。
+     *
+     * <p>刻意只放内存、不落库：真值（谁问了什么、最后答了什么）本来就在 message 表里，
+     * 这里存的只是"该不该再提醒人一次"这类 UI 态。落库要新增列与迁移，换来的却是
+     * 「重启后把几天前的旧轮次一并弹出来骚扰」——那种"已完成"通知比漏通知更讨厌。
+     * 代价是 serve 重启会清空未读，此时点开对应会话仍能看到结果，可接受。
+     *
+     * <p>访问一律走本类的同步方法（登记来自 run 线程、读取来自 http 线程），
+     * 用 {@link java.util.LinkedHashMap} 而不是 ConcurrentHashMap 就为了能按插入序淘汰最老记录。
+     */
+    private final Map<String, DoneRec> done = new LinkedHashMap<>();
+    /**
+     * sessionId → 本轮开工的初始指令（取自 {@link dev.harnessj.event.Events.RunStarted}）。
+     *
+     * <p>为什么不在收尾时去库里找提问：RunStarted 是它的权威来源，而库里一条 assistant 可能
+     * 挂着上百次工具调用，尾扫窗口根本摸不到那次提问（表现为通知只说"答完了"却不说是哪件事）。
+     * RunDone 时即摘除，不留跨 run 状态；放在 RunStarted 侧写而不是 startRun 里，
+     * 是为了 CLI / IM（飞书卡片）起的 run 也能记上。
+     */
+    private final Map<String, String> runPrompt = new ConcurrentHashMap<>();
+
     private volatile AsrEngine asr;   // 懒建：首个语音请求到达时才决定后端
     /** IM 通道挂载结果（未启用时为"空挂载"，字段非 null 但 mounted()=false）。 */
     private volatile dev.harnessj.cli.im.ImMount im;
@@ -157,6 +180,167 @@ public final class ServeCommand {
     /** 同上但按 id 判断：挂起表里只有 sessionId，没有 Session 对象可查。 */
     private static boolean isUserSessionId(String sid) {
         return sid != null && !sid.isEmpty() && !sid.startsWith(CliDefaults.DEF_SUB_SESSION_PREFIX);
+    }
+
+    // ---------- 本轮收尾登记（侧栏「已完成」角标 + 消息推送） ----------
+
+    /**
+     * 一轮跑完留下的提醒条目。
+     *
+     * @param at         收尾时刻（epoch ms），侧栏据此显示"多久前完成"，前端自算相对时间
+     * @param stopReason 引擎给的原值（natural / blocked / cancelled… / llm_error… / max_turns）。
+     *                   <b>刻意不在后端折算成"成功/失败"两态</b>：怎么分档、配什么文案是 UI 的事，
+     *                   前端 {@code js/session.js} 的 DONE_TXT 是唯一口径；这里再算一遍必然漂移。
+     * @param q          本轮提问摘要（可空）
+     * @param a          最终回答摘要（可空）——推送正文靠它，人不点开也知道"它答了什么"
+     */
+    record DoneRec(long at, String stopReason, String q, String a) {
+    }
+
+    /**
+     * 登记一轮收尾。<b>必须在 run 线程上、页面状态切到"已结束"之前完成</b>，
+     * 否则停在别的标签页/别的会话上的用户会看到"没结束"却已经收到通知。
+     *
+     * @param promptHint {@link dev.harnessj.event.Events.RunStarted} 带下来的本轮初始指令，
+     *                   可为 null/空（续跑与 IM 触发的轮次没有它）。它是"这轮在等什么"的权威来源：
+     *                   库里 tail 扫描只能看到最近几条，而一轮可能挂上百次工具调用，
+     *                   真提问早被挤出窗口 —— 只靠库就会把摘要做成"没有提问"。
+     */
+    void recordDone(String sid, String stopReason, String promptHint) {
+        if (!isUserSessionId(sid)) return;      // 子智能体的收尾不构成"某个会话完成了"
+        String[] tail = tailSummary(sid);
+        String a = tail[1];
+        // 提问优先用事件原文；库里尾扫只在没有事件（续跑/IM 轮次）时兜底
+        String q = doneLead(promptHint);
+        if (q.isEmpty()) q = tail[0];
+        synchronized (done) {
+            putDone(done, sid, new DoneRec(System.currentTimeMillis(), stopReason, q, a));
+        }
+    }
+
+    /**
+     * 写入一条收尾登记并按容量淘汰最老的（包级可见：这条淘汰规则值得单测盯着）。
+     *
+     * <p>先 remove 再 put 是必需的：{@code LinkedHashMap} 默认按<b>插入序</b>排列，
+     * 同键 put 只替换值、不挪位置 —— 少这一步，一个"很久以前完成过一次、刚刚又跑完"的会话
+     * 仍坐在老位子上，容量满时会被最先淘汰掉，丢掉的偏偏是最新的那条提醒。
+     */
+    static void putDone(Map<String, DoneRec> map, String sid, DoneRec rec) {
+        map.remove(sid);
+        map.put(sid, rec);
+        while (map.size() > WebDefaults.DEF_DONE_MAX) {
+            map.remove(map.keySet().iterator().next());
+        }
+    }
+
+    /** 用户已经回到该会话看过 → 未读提醒作废。 */
+    void clearDone(String sid) {
+        if (sid == null || sid.isEmpty()) return;
+        synchronized (done) {
+            done.remove(sid);
+        }
+    }
+
+    /** {@code /api/waiting} 的 done 段（对象字面量，无待办时是 "{}"）。 */
+    String doneJson() {
+        synchronized (done) {
+            return doneJson(done, this::isBusy);
+        }
+    }
+
+    /**
+     * 渲染 done 段。正又在跑的会话不输出 —— 上一轮的"已完成"对正在干新活的会话没有意义，
+     * 画在侧栏上还会与"运行中"的读数打架。调用方负责持锁（同一把 {@code done} 锁）。
+     */
+    static String doneJson(Map<String, DoneRec> map, java.util.function.Predicate<String> skip) {
+        StringBuilder sb = new StringBuilder("{");
+        for (Map.Entry<String, DoneRec> e : map.entrySet()) {
+            if (skip.test(e.getKey())) continue;
+            DoneRec r = e.getValue();
+            if (sb.length() > 1) sb.append(',');
+            sb.append(jsonStr(e.getKey())).append(":{\"at\":").append(r.at())
+                    .append(",\"stop\":").append(jsonStr(r.stopReason()))
+                    .append(",\"q\":").append(jsonStr(r.q()))
+                    .append(",\"a\":").append(jsonStr(r.a())).append('}');
+        }
+        return sb.append('}').toString();
+    }
+
+    /** done 段的条数（与 {@link #doneJson()} 同一把锁、同一过滤条件，别让前端数 JSON 长度）。 */
+    int doneCount() {
+        synchronized (done) {
+            return doneCount(done, this::isBusy);
+        }
+    }
+
+    static int doneCount(Map<String, DoneRec> map, java.util.function.Predicate<String> skip) {
+        int n = 0;
+        for (String sid : map.keySet()) if (!skip.test(sid)) n++;
+        return n;
+    }
+
+    private boolean isBusy(String sid) {
+        return Boolean.TRUE.equals(busy.get(sid));
+    }
+
+    /**
+     * 从会话尾部回看有限几条，取「本轮提问 + 最终回答」各一句摘要（推送正文与角标 title 用）。
+     *
+     * <p>只回看 {@link WebDefaults#DEF_DONE_SCAN_MSGS} 条而不是整轮：{@code pageMessages} 会把命中的
+     * 整条消息 JSON 读进内存，而一轮的尾巴可能挂着巨型工具输出（几十万字符）。收尾摘要要的只是
+     * "最后说了什么"，从尾部数条足够。
+     *
+     * <p>代价与位置：本方法在 {@code bus.publish(RunDone)} 的订阅者里执行，即同步跑在 run 线程上，
+     * 排在 SSE 转发之前。查询形状是 {@code WHERE session_id=? ORDER BY seq DESC LIMIT 8}，
+     * 走 {@code msg_sid(session_id, seq)} 索引定位（见 SqliteSessionStore 建表），
+     * 再回表取这 8 行的 data —— 不是覆盖查询，但行数恒定，与历史长度无关。
+     * 换来的是"登记先于页面任何渲染落定"：改成异步补记的话，另一个标签页下一次轮询就可能读到
+     * 空 done 段而永久漏掉这条通知。宁可在这里付一次定长查询，也不把通知做成会漏的。
+     *
+     * @return 长度 2 的数组 {提问, 回答}，取不到就是空串（页面按空串降级成通用文案）
+     */
+    private String[] tailSummary(String sid) {
+        String a = "", q = "";
+        List<dev.harnessj.schema.Seq> tail = List.of();
+        try {
+            tail = app.store().pageMessages(sid, 0, WebDefaults.DEF_DONE_SCAN_MSGS);
+        } catch (Exception bad) {
+            // 摘要只是"让通知更好读"，取不到也必须先把完成这件事报出去，不能因此丢登记。
+            log.debug("收尾摘要取值失败 sid=" + sid + "：" + bad);
+            return new String[]{"", ""};
+        }
+        // 倒着扫：先摸到最后一条 assistant 正文，再往前摸到最近一次真人提问
+        for (int i = tail.size() - 1; i >= 0; i--) {
+            Message m = tail.get(i).message();
+            if (m == null || m.parts() == null) continue;
+            if (a.isEmpty() && m.role() == Message.Role.ASSISTANT) {
+                a = firstText(m.parts(), false);
+            }
+            if (q.isEmpty() && m.isHumanTurn()) {
+                q = firstText(m.parts(), true);
+            }
+            if (!a.isEmpty() && !q.isEmpty()) break;
+        }
+        return new String[]{q, a};
+    }
+
+    /** 取一条消息里第一段可见正文（allTexts=false 时跳过 synthetic 的引擎注入段）。 */
+    private static String firstText(List<dev.harnessj.schema.Part> parts, boolean allTexts) {
+        for (dev.harnessj.schema.Part p : parts) {
+            if (!(p instanceof dev.harnessj.schema.Part.Text t)) continue;
+            if (!allTexts && t.synthetic()) continue;
+            String v = doneLead(t.text());
+            if (!v.isEmpty()) return v;
+        }
+        return "";
+    }
+
+    /** 摘要压平：换行/连续空白折成单空格再截断（通知正文与 title 都是单行容器）。 */
+    static String doneLead(String raw) {
+        if (raw == null) return "";
+        String t = raw.strip().replaceAll("\\s+", " ");
+        int n = WebDefaults.DEF_DONE_ANSWER_CHARS;
+        return t.length() <= n ? t : t.substring(0, n).stripTrailing() + "…";
     }
 
     private static String suffix(Path f) {
@@ -659,8 +843,22 @@ public final class ServeCommand {
             }
             sb.append("},\"total\":").append(total)
                     .append(",\"orphan\":").append(orphan)
+                    // 搭这条轮询顺风车而不是新开一个接口：/api/waiting 每 8 秒一次、只遍历
+                    // pending 内存表，是页面上最便宜的既有通道。多带一个 done 段就够让侧栏
+                    // 在"停在 A 会话"时知道"B 答完了"——SSE 按会话过滤，跨会话只能靠拉。
+                    .append(",\"done\":").append(doneJson())
+                    .append(",\"doneTotal\":").append(doneCount())
                     .append(",\"serverNow\":").append(System.currentTimeMillis()).append('}');
             json(ex, 200, sb.toString());
+        });
+
+        // 「我看过了」：清掉某个会话的已完成提醒（前端切进该会话时调用）。
+        // 与 /api/waiting 一样是纯内存态操作，不碰落库数据。
+        server.createContext("/api/done", ex -> {
+            JsonNode b = body(ex);
+            String sid = b.path("session").asText("");
+            clearDone(sid);
+            json(ex, 200, "{\"ok\":true,\"session\":" + jsonStr(sid) + "}");
         });
 
         server.createContext("/api/stats", ex -> {
@@ -839,6 +1037,11 @@ public final class ServeCommand {
             }
             thinking.remove(sid);
             stopped.remove(sid);
+            // 收尾提醒同样随会话作废：留着它，删掉的会话会在 /api/waiting 的 done 段里
+            // 一直挂着一条"已完成"，而前端按会话 id 找节点渲染 → 侧栏再没有那个节点，
+            // 角标虽然不会显形，推送却会照着这个不存在的会话弹一条出去。
+            clearDone(sid);
+            runPrompt.remove(sid);
             // 该会话的文件 CAS 基准一并清掉：不然删掉的会话条目会一直攒在进程级表里
             dev.harnessj.tool.builtin.FileStates.forgetSession(sid);
             json(ex, 200, "{\"deleted\":" + app.store().deleteSession(sid) + ",\"session\":\"" + esc(sid) + "\"}");
@@ -1173,6 +1376,20 @@ public final class ServeCommand {
         });
 
         Map<LinkedBlockingQueue<String>, String> clients = new ConcurrentHashMap<>();
+        // 收尾登记：RunDone 一到就记账，比页面任何渲染都早 —— 停在别的会话/别的标签页上的人
+        // 靠它在下一次 8s 轮询里看到"那个会话答完了"，不必逐个点开查。
+        // 订阅在 bus 层而不是塞进 startRun 的 finally：IM 入口（飞书卡片）与 CLI 起的 run
+        // 同样会收尾，只有事件总线能一网打尽，否则页面会漏掉非本页发起的任务。
+        app.bus().subscribe(dev.harnessj.event.Events.RunDone.class, e -> {
+            // 先摘本轮指令再登记：done 表只留"该提醒谁"，指令本身没必要跨 run 挂着。
+            recordDone(e.sessionId(), e.stopReason(), runPrompt.remove(e.sessionId()));
+        });
+        // 新一轮开工 → 上一轮的"已完成"提醒作废（否则跑新任务时侧栏还挂着旧绿勾，
+        // 而 doneJson() 的 busy 过滤只在同一进程视角下可靠：并发跑别的会话时不该连带失效）。
+        app.bus().subscribe(dev.harnessj.event.Events.RunStarted.class, e -> {
+            clearDone(e.sessionId());
+            if (e.prompt() != null && !e.prompt().isBlank()) runPrompt.put(e.sessionId(), e.prompt());
+        });
         app.bus().subscribeAll(e -> {
             String line = eventJson(e);
             clients.forEach((q, filter) -> {

@@ -6,7 +6,9 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const PORT = Number(process.argv[2] || 8791);
-const ROOT = path.resolve(__dirname, '../harness-h5');
+/* WEB_ROOT 可覆盖托管目录：默认就是 harness-h5。加这个口子是为了「拆分前/后同一份假后端」
+ * 的对拍（tools/h5-css-check.js 拿它比 style.css 单文件与 css/*.css 多文件的计算样式）。 */
+const ROOT = process.env.WEB_ROOT ? path.resolve(process.env.WEB_ROOT) : path.resolve(__dirname, '../harness-h5');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json' };
 
 const LONG = Array.from({ length: 40 }, (_, i) => `这是模型推理的第 ${i + 1} 行，用来说明收起前后的高度差异。`).join('\n');

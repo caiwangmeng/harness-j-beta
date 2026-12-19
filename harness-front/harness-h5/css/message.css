@@ -1,0 +1,86 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 338-417 行，严格连续切片，内容未改一字）
+ * 消息本体：.msg / 角色标签 / 提问与回答气泡 / 推理块基础形态 /
+ *  * pre.code / 代码块复制角标 / 消息级复制（js/copy.js）/ 工具卡基础形态。
+ *  * 层叠：这里的 .thinking 是"整块都是正文"的旧形态，fold.css 会把它就地改造成折叠外壳，
+ *  * 所以 fold.css 必须在本文件之后引入。
+ */
+/* ---------- messages ---------- */
+.msg { margin-bottom: 18px; animation: fadein .18s ease; }
+@keyframes fadein { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; } }
+.role { font: 11px var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 5px; }
+.bubble { white-space: pre-wrap; word-break: break-word; }
+.user .bubble {
+  background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 9px 13px; display: inline-block;
+}
+.assistant .bubble { padding: 2px 0; }
+.thinking {
+  border-left: 2px solid var(--border-strong); color: var(--dim); font-size: 13px;
+  padding: 2px 12px; margin: 6px 0; white-space: pre-wrap;
+}
+.thinking b { font-size: 11px; color: var(--muted); letter-spacing: 1px; display: block; margin-bottom: 2px; }
+
+pre.code {
+  background: var(--code-bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 14px; margin: 8px 0; overflow-x: auto; font: 12.5px/1.6 var(--mono);
+  position: relative; white-space: pre;
+}
+pre.code .lang { position: absolute; top: 6px; right: 40px; font-size: 10px; color: var(--faint); }
+.copy {
+  position: absolute; top: 5px; right: 8px; border: none; background: transparent;
+  color: var(--muted); cursor: pointer; font-size: 12px;
+}
+.copy:hover { color: var(--accent); }
+
+/* ---------- 消息级复制（提问，js/copy.js） ----------
+ * 挂在 .msg 上而不是气泡里：气泡内容会被 md()/putLong 整块重写，塞进去迟早被冲掉。
+ * 常态淡出、hover 才实：正文区常驻一颗实心按钮会把阅读注意力从内容上抢走，
+ * 而需要它的人一定是刚读完这句、正想找出口的人（鼠标就在这块上）。
+ * 只作用于 .msg.user（它本就是 position:relative，见下面 .turn-ms 那条）——
+ * 刻意不给 .msg 统一加 relative：那会改掉工具卡/审批卡内部绝对定位子元素的包含块。 */
+.msg.user .copymsg, .msg.assistant.hasfinal .copymsg {
+  position: absolute; top: 1px; right: -24px; width: 22px; height: 20px;
+  border: 1px solid transparent; border-radius: 5px; background: transparent;
+  color: var(--muted); font: 12px var(--mono); line-height: 18px; text-align: center;
+  cursor: pointer; padding: 0; opacity: 0; transition: opacity .12s, color .12s;
+}
+.msg.user:hover .copymsg, .msg.assistant.hasfinal:hover .copymsg,
+.copymsg:focus-visible, .copymsg.busy, .copymsg.fail { opacity: 1; }
+/* 定位上下文只给这两类：.msg.user 本来就 relative（.turn-ms 在用），
+   assistant 侧刻意加在 .hasfinal 上而不是 .msg.assistant 全量 —— 否则「⤒ 上文续」那种
+   轮（首个子节点是 assistant）的轮次角标 .turn-ms 会跟着换包含块，那是没被要求的外观变化。 */
+.msg.assistant.hasfinal { position: relative; }
+/* 最终答案那条：常态也留一点存在感，用户才知道"这段可以整个拷走"
+   （提问是 hover 才现形，因为提问旁边还有角标，两颗都亮会打架） */
+.msg.assistant.hasfinal .copymsg { opacity: .35; }
+.copymsg:hover { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft-bg); }
+.copymsg.done { color: var(--accent2); opacity: 1; }
+.copymsg.fail { color: var(--err); }
+.copymsg.busy { cursor: wait; color: var(--faint); }
+/* 为什么 right 用负值且不需要窄屏降级：.msg 在 .wrap 的**内容盒**里，而 .wrap 有
+   padding: 0 24px —— 按钮占的正是这条常驻空档（-26px 落在其中，不会顶出 .wrap 的
+   边框盒，因此不产生横向溢出、也不多出一条滚动条）。
+   刻意不挪进气泡右上角：那里会压到提问末行，且与轮次角标 .turn-ms(right:24px) 打架。 */
+code.inline { font: 12.5px var(--mono); color: var(--md-code); background: var(--chip-bg); padding: 1.5px 6px; border-radius: 5px; }
+h1,h2,h3 { font-size: 15px; margin: 10px 0 4px; color: var(--heading); }
+
+/* tool card */
+.tool {
+  border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+  margin: 8px 0; overflow: hidden; font-size: 13px;
+}
+.tool .head { display: flex; gap: 8px; align-items: center; padding: 8px 12px; cursor: pointer; }
+.tool .st { font-size: 12px; }
+.tool .st.run { color: var(--warn); animation: pulse 1s infinite; }
+.tool .st.ok { color: var(--accent2); }
+.tool .st.err { color: var(--err); }
+@keyframes pulse { 50% { opacity: .35; } }
+.tool .name { font: 12px var(--mono); color: var(--accent); }
+.tool .args { font: 12px var(--mono); color: var(--dim); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool .body {
+  display: none; border-top: 1px solid var(--border); background: var(--out-bg); padding: 10px 13px;
+  font: 12px/1.6 var(--mono); white-space: pre-wrap; word-break: break-all; color: var(--ink-2);
+  max-height: 320px; overflow-y: auto;
+}
+.tool.open .body { display: block; }
+

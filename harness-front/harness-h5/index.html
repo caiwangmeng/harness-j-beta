@@ -4,7 +4,27 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>harness-j · Agent Console</title>
-<link rel="stylesheet" href="style.css?v=31">
+<!-- 样式已按域拆成 css/*.css（与 js/ 同一套「零构建、后端直发任意路径」的做法）。
+     顺序即层叠，不是字典序：base(token/reset) → 外壳(sidebar/topbar/timing) → 内容
+     (stream/message/card/composer/markdown/tool) → 二次操作与浮件(side-ops/floating)
+     → 后手覆盖(fold 压 message+tool 的基线) → rail。改动引入顺序前先读各文件头的「层叠」说明。
+     版本串请整体一起 +1（后端 no-cache，串只是防浏览器启发式缓存留半套新旧）。 -->
+<link rel="stylesheet" href="css/base.css?v=32">
+<link rel="stylesheet" href="css/sidebar.css?v=32">
+<link rel="stylesheet" href="css/topbar.css?v=32">
+<link rel="stylesheet" href="css/timing.css?v=32">
+<link rel="stylesheet" href="css/stream.css?v=32">
+<link rel="stylesheet" href="css/message.css?v=32">
+<link rel="stylesheet" href="css/card.css?v=32">
+<link rel="stylesheet" href="css/composer.css?v=32">
+<link rel="stylesheet" href="css/markdown.css?v=32">
+<link rel="stylesheet" href="css/tool.css?v=32">
+<link rel="stylesheet" href="css/side-ops.css?v=32">
+<link rel="stylesheet" href="css/floating.css?v=32">
+<link rel="stylesheet" href="css/fold.css?v=32">
+<link rel="stylesheet" href="css/rail.css?v=32">
+<!-- 以下非 style.css 切片，是拆分后新增的独立域（避免把新规则塞进切片、破坏"逐字节等价"校验） -->
+<link rel="stylesheet" href="css/done.css?v=32">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⌁</text></svg>">
 </head>
 <body>

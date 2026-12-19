@@ -232,6 +232,9 @@ harness-j/
 ## Web 控制台
 
 前端目录：`/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5`（零构建 vanilla JS）。
+JS 在 `js/`（24 个 ES Module，地图见 `js/main.js` 顶部注释），CSS 在 `css/`（15 个按域拆分的样式表，
+引入顺序即层叠顺序，`index.html` 里有说明）。后端 `handleStatic` 按 webDir 取任意路径并按后缀给
+`text/javascript` / `text/css`，所以两侧都不需要打包。
 
 ```bash
 HARNESS_WEB_DIR=/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5 \
@@ -240,8 +243,9 @@ HARNESS_WEB_DIR=/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5 \
 ```
 
 能力：多会话侧栏 / SSE 流式打字机 / 思考块 / 工具卡片(状态+输出展开) / 审批卡片(once/always/reject) /
-提问卡片(选项+自答) / 运行中输入=注入转向 / 停止按钮 / 花费统计 / **上下文窗口占用仪表（顶部 `~63% 189k/1M`）**。
-API：/api/{sessions,history,run,stop,approve,answer,event,stats}。
+提问卡片(选项+自答) / 运行中输入=注入转向 / 停止按钮 / 花费统计 / **上下文窗口占用仪表（顶部 `~63% 189k/1M`）** /
+**跨会话完成提醒（会话跑完 → 侧栏该条目标一个 ✓/⚠/✕ 角标并推一条系统通知，点进去自动清）**。
+API：/api/{sessions,history,run,stop,approve,answer,event,stats,waiting,done}。
 
 > 上下文占用口径全在后台（`harness-context/ContextMeter`，与 `Overflow` 判定同算式）：引擎每步发两帧
 > `context_window`（`pre_request` 预测 / `measured` 实测），同时进事件流（SSE 实时）与 `event` 表

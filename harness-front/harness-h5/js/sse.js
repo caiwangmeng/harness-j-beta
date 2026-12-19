@@ -145,6 +145,8 @@ function connect() {
         // 正常路径由 QuestionReplied 收，这里只清残留。
         for (const [qid] of questions) settleQuestion(qid, '任务已结束，该提问失效');
         for (const [aid] of approvals) settleApproval(aid, '任务已结束，该审批失效');
+        // 这里顺带把"已完成"登记拉回来：本会话跑完时若页面可见，syncDone 会就地判为已读
+        // （不弹通知、不挂角标）；切去别的窗口时它照样会在下一次轮询里通知回来。
         pollWaiting();   // 整轮结束 = 挂起项清零；无挂起项时上面两个 settle 不会触发刷新
         addStopBanner(d.stopReason);
         loadStats(true).then(async (s) => {

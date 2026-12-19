@@ -76,6 +76,27 @@ public final class WebDefaults {
      */
     public static final int DEF_RAIL_MAX_PAGE_BYTES = 64 * 1024;
 
+    // ---- 本轮收尾登记（侧栏「已完成」角标 / 消息推送）----
+
+    /**
+     * serve 进程内最多保留几条「已收尾但未读」记录，超出丢最老的。
+     *
+     * <p>它是纯 UI 态（真值在 message 表里，随时可重放），所以宁可丢掉也不许无界增长：
+     * 长期不重启的 serve + 几十个只跑不看的会话，不设闸就是一路攒到进程重启。
+     * 50 远大于单人同时在跑的会话数，正常用不到淘汰。
+     */
+    public static final int DEF_DONE_MAX = 50;
+    /** 收尾摘要（最后一句回答）的截断长度：侧栏 title 与推送正文用它，一行读完即可。 */
+    public static final int DEF_DONE_ANSWER_CHARS = 90;
+    /**
+     * 取摘要时从会话尾部回看的消息条数。
+     *
+     * <p>必须小：{@code pageMessages} 会把命中行的整条 JSON 读进内存，而一轮的尾巴可能挂着
+     * 巨型工具输出（几十万字符）。8 条足够覆盖「assistant(工具) → observation → assistant(答案)」
+     * 这几步，再往前找就属于过度索取。
+     */
+    public static final int DEF_DONE_SCAN_MSGS = 8;
+
     private WebDefaults() {
     }
 }

@@ -1,0 +1,69 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 711-773 行，严格连续切片，内容未改一字）
+ * 可折叠过程块（需求 a/b）：.foldable > .fh + .fb，收起 = 外壳带 .folded；
+ *  * 含推理块外壳改造、工具卡收起态的一行预览、rail 条目点击后的定位闪现。
+ *  * 层叠：必须在 message.css 与 tool.css 之后 —— 本文件是这两个域里若干规则的"后手"
+ *  * （见文件内注释"放在文件末尾 → 覆盖成立"），提前引入会破坏默认折叠外观。
+ */
+/* ================= 可折叠过程块（需求 a/b） =================
+ * 结构：.foldable > .fh(标题行，整行可点) + .fb(正文)；收起 = 外壳带 .folded。
+ * 刻意用 display:none 而不是 max-height 过渡：推理正文是流式追加的，
+ * 高度每帧都在变，动画期间会反复 reflow（本页对 reflow 极敏感，见 scroll.js 沉降注释）。
+ * 收起后节点仍留在 DOM 里：滚动位置不被裁掉，点开零成本、零回源。 */
+.foldable { display: block; }
+.foldable .fh {
+  display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;
+  font: 11px var(--mono); color: var(--muted); letter-spacing: 1px;
+  padding: 3px 6px; margin: 0 -6px; border-radius: 6px;
+}
+.foldable .fh:hover { background: var(--hover); color: var(--accent); }
+.foldable .fh b { font: inherit; color: inherit; display: inline; margin: 0; }
+.foldable .fh .fs { color: var(--faint); letter-spacing: 0; font-size: 10.5px; flex: none; }
+.foldable .fh .fs:empty { display: none; }
+.foldable .fh .tg {
+  margin-left: auto; flex: none; font: 10.5px var(--mono); letter-spacing: 0;
+  color: var(--faint); border: 1px solid var(--border); border-radius: 5px; padding: 0 6px; line-height: 16px;
+}
+.foldable .fh:hover .tg { color: var(--accent); border-color: var(--accent-line); }
+.foldable .fb { margin-top: 3px; }
+.foldable.folded .fb { display: none; }
+.foldable.folded .fh { color: var(--faint); }
+.foldable.folded .fh b { opacity: .9; }
+
+/* 推理块外壳仍带 .thinking（历史选择器 .thinking.model / .thinking.plan 要能命中它），
+   所以这里把上面那条为"整块都是正文"写的 .thinking 规则就地改造：
+   左轴与文字排版下移到 .fb，外壳只留间距与配色。放在文件末尾 → 覆盖成立。 */
+.foldable.think { margin: 4px 0 10px; padding: 0; border-left: none; }
+/* 刻意不给 .fb 设 max-height/overflow：设了它就变成第二个滚动容器，流式追加时
+   最新那几行会落在它自己的可视区之外（用户看到的仍是"停在半路"，误判成卡住）。
+   体量交给既有机制 —— 历史侧 putLong 的 SUM.reasoning 摘要 + 「展开全文」回源，
+   实时侧一段推理本来就不长，且收尾即收起。 */
+.foldable.think .fb {
+  white-space: pre-wrap; word-break: break-word; font-size: 13px; color: var(--dim);
+  border-left: 2px solid var(--border-strong); padding: 1px 0 1px 12px; margin-left: 1px;
+}
+.foldable.think.model .fb { border-left-color: var(--border-strong); }
+.foldable.think.plan { background: var(--accent-soft-bg); border-radius: 0 8px 8px 0; }
+.foldable.think.plan .fb { border-left-color: var(--accent); color: var(--ink-2); }
+.foldable.think.plan .fh b { color: var(--accent); }
+.foldable.think.folded .fb { display: none; }
+.foldable.think.folded { background: none; }
+
+/* ================= 工具卡收起态的一行预览 =================
+ * 需求 b：工具卡默认收起，但"这一步得到了什么"不能完全藏起来 ——
+ * 标题行右侧给一行去色的一行预览（首行、90 字符内），展开时让位给正文。 */
+.tool .head .peek {
+  flex: 0 1 auto; min-width: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font: 11px var(--mono); color: var(--dim);
+}
+.tool .head .peek.err { color: var(--err); opacity: 1; flex: 1 1 auto; max-width: none; }
+.tool.open .head .peek { display: none; }
+.tool .head .title { flex: 0 1 auto; }
+
+/* 定位闪现（rail 条目点击后 1.4s） */
+.rail-hit { animation: railhit 1.4s ease-out 1; border-radius: 8px; }
+@keyframes railhit {
+  0%   { box-shadow: 0 0 0 2px var(--accent); background: var(--accent-soft-bg); }
+  70%  { box-shadow: 0 0 0 2px var(--accent-line); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+

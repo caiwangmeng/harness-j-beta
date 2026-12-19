@@ -1,0 +1,91 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 178-263 行，严格连续切片，内容未改一字）
+ * 主区骨架与顶栏：#main / #topbar / 面包屑 / 工作目录 / 撤销按钮 /
+ *  * 计量条 / 上下文窗口仪表，以及 1240-1020-820 三档「顶栏宽度分级」。
+ *  * 分级只砍次要指标，上下文百分比与命中率任何一档都保留（原注释有说明）。
+ */
+/* ---------- main ---------- */
+#main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+#topbar {
+  height: 46px; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--panel);
+}
+.crumb { color: var(--dim); font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wd { display: flex; align-items: center; gap: 6px; max-width: 46%; margin-left: 14px;
+  font: 12px var(--mono); color: var(--dim); background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 7px; padding: 3px 6px 3px 9px; min-width: 0; }
+.wd .wd-ic { opacity: .7; }
+.wd .wd-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.wd .wd-btn { border: none; border-radius: 5px; background: transparent; color: var(--muted);
+  font: 11px var(--mono); cursor: pointer; padding: 1px 6px; }
+.wd .wd-btn:hover { background: var(--accent-soft-bg); color: var(--accent); }
+.wd.set { border-color: var(--accent); }
+/* 撤销改动按钮：顶栏里弱化显示（它不是主操作），但可用时给明确可点态 */
+.rv-btn { border: 1px solid var(--border); border-radius: 6px; background: transparent;
+  color: var(--muted); font: 11px var(--mono); cursor: pointer; padding: 3px 8px; white-space: nowrap; }
+.rv-btn:hover:not(:disabled) { background: var(--accent-soft-bg); color: var(--accent); border-color: var(--accent); }
+.rv-btn:disabled { opacity: .38; cursor: not-allowed; }
+/* 计量条：命中率必须永远可见，故拆成两段 ——
+ * .st-tok（数字，可缩可裁）+ .st-lb/.hit（命中，flex:none 绝不参与抢宽）。
+ * 旧写法是一整行文本 + text-overflow:ellipsis，窗口一窄就正好把最右边的
+ * 「缓存命中率 85%」裁成 "…"，而这恰恰是最该盯的指标。
+ * 数字统一走 fmtK（12.3k / 1.2M），精确千分位值放各自 title 悬停可查。 */
+.stats { display: inline-flex; align-items: center; gap: 7px; font: 12px var(--mono);
+  color: var(--dim); margin-left: auto; padding-left: 14px; white-space: nowrap; min-width: 0; }
+.stats .st-tok { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+.stats .m { display: inline-flex; align-items: baseline; gap: 3px; flex: none; }
+/* 标签压淡一档但不到 --faint：那色在 12px 等宽小字上对比度掉到 4.3:1，
+ * 低于原 .stats(--dim) 的 4.7。用 --muted(#8b8b94) 与 .ctx-lb 同一口径，读得清也仍在后退。 */
+.stats .m .lf, .stats .m .lm { color: var(--muted); }
+.stats .m .lm { display: none; }
+.stats .st-lb { color: var(--muted); flex: none; }
+/* 「缓存命中」比原来的「命中」宽两字。顶栏本来就挤（这次还刚搬走过计时条），
+ * 所以沿用 .m .lf/.lm 那套分级：宽屏写全，窄屏退回两字，语义不丢。 */
+.stats .st-lb .lm { display: none; }
+/* 命中率定宽右对齐："40%" 与占位 "—" 差着十几 px，不锚定就会每轮刷新把整条
+ * 计量条往左右拽（顶栏抖动）。 */
+.stats .hit { font-weight: 600; flex: none; min-width: 2.6em; text-align: right; }
+.stats .hit.good { color: var(--accent2); }
+.stats .hit.bad { color: var(--err); }
+.stats .hit.na { color: var(--muted); font-weight: 400; }
+/* 结束行的耗时分解（■ 3 轮 … ┃ 本轮 1m42s（模型 58s · 工具 44s · 等你 0s）） */
+.done .tk { color: var(--muted); }
+
+/* ---------- 顶栏宽度分级：窄下去的顺序是「先砍路径 → 再砍长标签 → 再砍次要指标」，
+ * 上下文百分比与缓存命中率任何一档都保留（它们是要一眼看到的健康度）。 ---------- */
+@media (max-width: 1240px) {
+  .stats .m .lf { display: none; }          /* 缓存读 → 读 */
+  .stats .m .lm { display: inline; }
+  .stats .st-lb .lf { display: none; }      /* 缓存命中 → 命中 */
+  .stats .st-lb .lm { display: inline; }
+  .ctx .ctx-tok { display: none; }          /* 只留 上下文 34% + 进度条 */
+  .rv-btn .rv-lb { display: none; }         /* ↺ 撤销改动 → ↺ */
+  .wd { max-width: 32%; }
+}
+@media (max-width: 1020px) {
+  .stats .st-cw, .stats .st-n { display: none; }   /* 缓存写/轮次退场，title 里仍在 */
+  .wd { max-width: 26%; }
+}
+@media (max-width: 820px) {
+  .wd { display: none; }
+  .stats .st-cr { display: none; }
+  .top-right { gap: 10px; }
+}
+
+/* ---------- 上下文窗口仪表（数值全部出自后台 ContextMeter，页面只做除法与上色） ---------- */
+.top-right { display: flex; align-items: center; gap: 14px; margin-left: auto; min-width: 0; }
+.top-right .stats { margin-left: 0; padding-left: 0; }
+.ctx { display: flex; align-items: center; gap: 6px; font: 12px var(--mono); color: var(--dim);
+  white-space: nowrap; cursor: default; }
+.ctx .ctx-lb { color: var(--muted); }
+.ctx .ctx-pct { font-weight: 600; color: var(--accent2); min-width: 36px; text-align: right; }
+.ctx .ctx-bar { width: 54px; height: 4px; border-radius: 3px; background: var(--panel3); overflow: hidden; }
+.ctx .ctx-fill { display: block; height: 100%; width: 0; background: var(--accent2); transition: width .25s ease; }
+.ctx .ctx-tok { color: var(--muted); }
+.ctx .ctx-est { color: var(--warn); }
+.ctx.warn .ctx-pct { color: var(--warn); }
+.ctx.warn .ctx-fill { background: var(--warn); }
+.ctx.bad .ctx-pct { color: var(--err); }
+.ctx.bad .ctx-fill { background: var(--err); }
+.ctx.na .ctx-pct { color: var(--muted); font-weight: 400; }
+.ctx.na .ctx-bar { visibility: hidden; }
+

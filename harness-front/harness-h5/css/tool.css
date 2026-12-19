@@ -1,0 +1,74 @@
+/* harness-h5 · 由 style.css 拆分而来（原第 545-612 行，严格连续切片，内容未改一字）
+ * 工具卡细部（inline / block 两形态）：卡头耗时、慢调用描边、轮次角标、
+ *  * bash 命令行、diff 着色、助手消息尾行的 usage 摘要、todowrite 清单、压缩分割线。
+ *  * 层叠：本段末尾之后才有 fold.css 的"收起态一行预览"，两者对 .tool .head .title 的
+ *  * flex 设置就是靠这个先后关系定胜负的，别把它挪到 fold.css 之后。
+ */
+/* ================= 工具卡（inline / block 两形态） ================= */
+.tool .head .ic { width: 16px; text-align: center; color: var(--accent); font-family: var(--mono); font-size: 12px; flex-shrink: 0; }
+.tool .head .title { font: 12.5px var(--mono); color: var(--text); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool .head .title .path { color: var(--accent); }
+.tool .head .title .arg { color: var(--dim); }
+.tool.pending, .tool.running { border-color: var(--border-strong); }
+.tool.err { border-color: var(--err-line); background: var(--err-bg); }
+.tool.err .st, .tool.err .head .ic { color: var(--err); }
+.tool.rej .head .title { text-decoration: line-through; color: var(--dim); }
+.tool .hint { font: 10px var(--mono); color: var(--faint); }
+/* 卡头耗时：由 js/timing.js 插在 .peek 之前。flex:none —— 它很短且不得被标题挤掉。
+ * .live = 还在跑（橙色 + 每秒变），.slow = 超过警告阈值（转红），一眼指到"该停哪个"。 */
+.tool .head .dur { font: 11px var(--mono); color: var(--muted); flex: none;
+  font-variant-numeric: tabular-nums; }
+.tool .head .dur.live { color: var(--warn); }
+.tool .head .dur.slow { color: var(--err); font-weight: 600; }
+/* ~ 前缀 = 终态事件在断流/丢包中丢失，这是下限值而非权威值（见 js/timing.js 的静默哨兵） */
+.tool .head .dur.lost { color: var(--warn); font-style: italic; }
+.tool.slow { border-left: 2px solid var(--warn); }
+/* 轮次角标：贴在轮首（提问气泡右上），翻历史时用于定位"哪一轮异常慢" */
+.turn-ms { position: absolute; right: 24px; top: 2px; font: 10.5px var(--mono);
+  color: var(--faint); font-variant-numeric: tabular-nums; }
+.turn-ms.slow { color: var(--warn); }
+.msg.user { position: relative; }
+.tool .body.expanded { max-height: none; }
+.expand { text-align: center; font: 10.5px var(--mono); color: var(--faint); padding: 3px; cursor: pointer; border-top: 1px solid var(--border-subtle); }
+.expand:hover { color: var(--accent); }
+.spinner { display: inline-block; color: var(--warn); }
+
+/* bash / 输出块 */
+.cmd { font: 12.5px var(--mono); color: var(--text); background: var(--chip-bg); border-left: 2px solid var(--accent); padding: 5px 10px; margin-bottom: 6px; white-space: pre-wrap; word-break: break-all; }
+.cmd::before { content: "$ "; color: var(--accent); }
+.tool .body .out { white-space: pre-wrap; word-break: break-word; color: var(--ink-2); }
+.tool .body .out.err { color: var(--err); }
+
+/* diff（edit_file 由 arguments 现算；行首符号 + 背景 + +n/−n 徽标） */
+.diff { font: 12px/1.6 var(--mono); color: var(--text); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin: 6px 0; }
+.diff .dl { display: block; padding: 0 10px; white-space: pre-wrap; word-break: break-all; }
+.diff .dl.add { background: var(--diff-add-bg); color: var(--diff-add); }
+.diff .dl.del { background: var(--diff-del-bg); color: var(--diff-del); }
+.diff .dl.ctx { color: var(--dim); }
+.badge { font: 11px var(--mono); padding: 0 4px; border-radius: 4px; }
+.badge.add { color: var(--diff-add); background: var(--diff-add-bg); }
+.badge.del { color: var(--diff-del); background: var(--diff-del-bg); }
+
+/* 助手消息尾行：▣ model · in/out/cache · 耗时 */
+.meta { font: 11px var(--mono); color: var(--faint); margin-top: 6px; display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+.meta .k { color: var(--dim); }
+.meta .in { color: var(--secondary); }
+.meta .out { color: var(--accent2); }
+.meta .cache { color: var(--purple); }
+.meta .ms { color: var(--warn); }
+
+/* todowrite → checkbox 清单（opencode TodoItem 同款三态） */
+.todos { font: 12.5px/1.7 var(--mono); }
+.todos .ti { display: flex; gap: 8px; }
+.todos .ti i { width: 14px; flex-shrink: 0; font-style: normal; }
+.todos .ti.pend i { color: var(--dim); }
+.todos .ti.prog { color: var(--warn); }
+.todos .ti.prog i { color: var(--warn); }
+.todos .ti.done { color: var(--dim); }
+.todos .ti.done i { color: var(--accent2); }
+.todos .ti.done span { text-decoration: line-through; }
+
+/* 压缩分割线（居中标题横线） */
+.divider { display: flex; align-items: center; gap: 10px; color: var(--secondary); font: 11px var(--mono); margin: 14px 0; }
+.divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
+
