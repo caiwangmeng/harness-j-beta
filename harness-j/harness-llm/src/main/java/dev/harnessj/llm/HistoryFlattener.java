@@ -1,7 +1,6 @@
 package dev.harnessj.llm;
 
 import dev.harnessj.common.prompts.LlmTexts;
-import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
 
@@ -12,67 +11,127 @@ import java.util.*;
  *
  * <ol>
  *   <li>无内容且无工具调用的占位 assistant（崩溃残留）丢弃；</li>
- *   <li>非终态 tool part → 改写为 Failed(interrupted) 并合成 "[Tool execution was interrupted]" 观察结果；</li>
- *   <li>找不到对应 tool call 的孤儿 observation 剔除；</li>
+ *   <li>非终态 tool part → 改写为 Failed(interrupted)；</li>
+ *   <li><b>配对判据以「有无 tool 结果」为准，不以「state 是否终态」为准</b>：
+ *       缺结果的 tool_use（含 Completed/Failed 终态缺行）一律合成回填，见 §F3；</li>
+ *   <li>找不到对应 tool call 的孤儿 observation 剔除；重复结果只留首条；</li>
  *   <li>Completed/Failed 且打了 compactedAt 标记的工具输出渲染为占位文本（prune"标记不删除"的读取侧）。[OC message-v2.ts:293]</li>
  * </ol>
+ *
+ * <p><b>为什么结果的产出位置锚在 assistant 上</b：两个 Provider 都要求 tool 结果<b>紧跟其 assistant
+ * 并与调用顺序对齐</b>（Anthropic 按 tool_use_id 对位但要求 user(tool_result) 紧随；OpenAI 兼容端
+ * 直接校验 tool_calls 顺序）。而真实库里 observation 是逐条独立提交的，批次中途崩一次就会出现
+ * 「c1 的真实结果排在 c2/c3 之后」——旧实现把合成结果统一 append 在 assistant 尾巴上，于是发出
+ * [合成c2, 合成c3, 真实c1] 这种顺序，正好与声明的 [c1,c2,c3] 错位（已实测，见 HistoryFlattenerPairingTest）。
+ * 现在统一在遍历到 assistant 时按声明顺序把<b>整批结果一次性吐完</b>，后续再遇到这些 callId 的
+ * 真实 observation 就地跳过。副作用是天然抗乱序，代价是重排了本就该连续的消息 —— 属修正而非回归。
+ *
+ * <p><b>幂等</b>：本方法会被反复调用（{@code buildHistory} → 计量 → Provider 内部），
+ * 因此对"已规范化的视图"再跑一次必须得到逐条相同的结果；合成结果的 id 由 callId 派生而非
+ * {@code Ids.next()}，否则同一 tool_result 在两次请求里 id 不同，落库审计与快照 diff 全部对不上。
  */
 public final class HistoryFlattener {
 
     public static final String INTERRUPTED = LlmTexts.INTERRUPTED;
     public static final String PRUNED = LlmTexts.PRUNED;
 
+    /** 合成 observation 的 id 前缀：真实 id 形如 {@code %013d-%06d}，不会与 {@code Ids.next()} 撞车。 */
+    private static final String SYNTH_ID_PREFIX = "synth:";
+
     private HistoryFlattener() {
     }
 
     public static List<Message> normalize(List<Message> history) {
+        // 必须两遍：先收齐全部 callId，再收结果。合并成一遍时，排在 assistant 之前的 observation
+        // （压缩残骸/手工导入的历史）会因为 callIds 尚未登记而被当成孤儿<b>静默丢掉</b>。
         Set<String> callIds = new HashSet<>();
-        Map<String, Long> pruned = new java.util.HashMap<>();
+        Set<String> pruned = new HashSet<>();
         for (Message m : history) {
             for (Part p : m.parts()) {
                 if (p instanceof Part.ToolCallPart tc) {
                     callIds.add(tc.callId());
-                    if (tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() != null) {
-                        pruned.put(tc.callId(), c.compactedAt());
-                    } else if (tc.state() instanceof Part.ToolState.Failed f && f.compactedAt() != null) {
-                        pruned.put(tc.callId(), f.compactedAt());
-                    }
+                    boolean compacted = (tc.state() instanceof Part.ToolState.Completed c && c.compactedAt() != null)
+                            || (tc.state() instanceof Part.ToolState.Failed f && f.compactedAt() != null);
+                    if (compacted) pruned.add(tc.callId());
                 }
             }
         }
-        List<Message> out = new ArrayList<>();
+        // callId → 首个真实结果（重复结果只认首条，其余丢弃——同一 callId 多条 tool_result 同样 400）
+        Map<String, Message> resultByCall = new HashMap<>();
+        for (Message m : history) {
+            if (m.isObservation() && callIds.contains(m.toolCallId())) {
+                resultByCall.putIfAbsent(m.toolCallId(), m);
+            }
+        }
+
+        List<Message> out = new ArrayList<>(history.size());
+        Set<String> emitted = new HashSet<>();   // 已产出的结果 callId，防重复
         for (Message m : history) {
             if (m.role() == Message.Role.ASSISTANT && m.toolCalls().isEmpty() && m.text().isBlank()
                     && m.parts().stream().noneMatch(p -> p instanceof Part.Reasoning)) {
                 continue; // 空 assistant 占位丢弃
             }
             if (m.isObservation()) {
-                if (!callIds.contains(m.toolCallId())) continue; // 孤儿剔除
-                if (pruned.containsKey(m.toolCallId())) {        // prune 读取侧渲染
-                    out.add(Message.observation(m.id(), m.toolCallId(), PRUNED));
-                } else {
-                    out.add(m);
-                }
+                // 结果统一由它的 assistant 处产出；这里只处理"assistant 在前"的正常情形之外的残骸。
+                if (!callIds.contains(m.toolCallId())) continue;   // 孤儿剔除
+                if (emitted.contains(m.toolCallId())) continue;    // 已在 assistant 位产出
+                emitted.add(m.toolCallId());
+                out.add(renderObservation(m, pruned.contains(m.toolCallId())));
                 continue;
             }
-            List<Part> parts = new ArrayList<>();
-            List<Message> synth = new ArrayList<>();
+            if (m.role() != Message.Role.ASSISTANT) {
+                out.add(m);
+                continue;
+            }
+            List<Part> parts = new ArrayList<>(m.parts().size());
             for (Part p : m.parts()) {
-                if (p instanceof Part.ToolCallPart tc && !(tc.state() instanceof Part.ToolState.Completed)) {
-                    if (tc.state() instanceof Part.ToolState.Failed) {
-                        parts.add(tc);
-                    } else {
-                        parts.add(tc.withState(new Part.ToolState.Failed(System.currentTimeMillis(), INTERRUPTED, true)));
-                        synth.add(Message.observation(Ids.next(), tc.callId(), LlmTexts.ERROR_PREFIX + INTERRUPTED));
-                    }
+                if (p instanceof Part.ToolCallPart tc && !tc.state().terminal()) {
+                    // 非终态 → 标成 interrupted，模型才看得出"这步没跑完"而不是假装成功
+                    parts.add(tc.withState(new Part.ToolState.Failed(System.currentTimeMillis(), INTERRUPTED, true)));
                 } else {
                     parts.add(p);
                 }
             }
-            out.add(m.withParts(parts));
-            out.addAll(synth);
+            out.add(m.withParts(List.copyOf(parts)));
+            // 按声明顺序补齐整批结果：真实优先（内容原样），缺失则从 state 内联数据合成。
+            for (Part.ToolCallPart tc : m.toolCalls()) {
+                if (emitted.contains(tc.callId())) continue;
+                emitted.add(tc.callId());
+                Message real = resultByCall.get(tc.callId());
+                out.add(real != null ? renderObservation(real, pruned.contains(tc.callId()))
+                        : synthesize(tc, pruned.contains(tc.callId())));
+            }
         }
         return out;
+    }
+
+    /** prune 读取侧：打了标记的结果渲染为占位文本，未打标记的原样发送。 */
+    private static Message renderObservation(Message obs, boolean compacted) {
+        return compacted ? Message.observation(obs.id(), obs.toolCallId(), PRUNED) : obs;
+    }
+
+    /**
+     * 为缺失结果的 tool_use 造一条 tool_result。
+     *
+     * <p>内容优先级：prune 占位 &gt; state 内联的 output/error &gt; 中断占位。之所以能拿到真实内容，
+     * 是因为 {@code Part.ToolState} 本就把结果内联在 part 上（"标记不删除"的另一半收益）——
+     * 崩溃只丢了 observation <b>行</b>，没丢 observation <b>内容</b>。这比一律回填
+     * {@code "[Tool execution was interrupted]"} 好得多：后者会让模型以为那步没做成而重做一遍。
+     */
+    private static Message synthesize(Part.ToolCallPart tc, boolean compacted) {
+        String id = SYNTH_ID_PREFIX + tc.callId();
+        if (compacted) return Message.observation(id, tc.callId(), PRUNED);
+        if (tc.state() instanceof Part.ToolState.Completed c && notBlank(c.output())) {
+            return Message.observation(id, tc.callId(), c.output());
+        }
+        if (tc.state() instanceof Part.ToolState.Failed f && notBlank(f.error())) {
+            return Message.observation(id, tc.callId(), LlmTexts.ERROR_PREFIX + f.error());
+        }
+        return Message.observation(id, tc.callId(), LlmTexts.ERROR_PREFIX + INTERRUPTED);
+    }
+
+    private static boolean notBlank(String s) {
+        return s != null && !s.isEmpty();
     }
 
     /**

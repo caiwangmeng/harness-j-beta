@@ -131,6 +131,58 @@ class InjectionProvenanceTest {
                 "拦停必须记账，实际=" + ev);
     }
 
+    /**
+     * ④ `doom_loop=allow`（grant_row 里一条 {@code doom_loop|*} 即可造成）时：拦停被跳过、
+     * 提醒照常注入、且**整条路径不抛异常**。
+     *
+     * <p>这条同时是给"防护静默空转"上的回归闸：本机实测 grant_row 有
+     * {@code doom_loop|*}，导致空转拦停长期一次都没生效，而日志里连一条线索都没有。
+     * 现在该分支会打 warn（首条）并把跳过次数写进 trace；本测试保证它至少**被执行到且不抛**——
+     * 抛了会被工具层 try/catch 咽掉，表现成"warn 怎么没出现"，所以只断言日志不够，要断言行为。
+     */
+    @Test
+    void doomLoopAllowedByGrant_skipsStall_butKeepsReminders() {
+        SessionStore store = newStore();
+        MockLlmClient mock = new MockLlmClient();
+        for (int i = 0; i < 5; i++) {
+            mock = mock.then(new LlmEvent.ToolCallReady("g" + i, "bash", FAILING),
+                    new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, new Message.Usage(5, 2, 0, 0, 0)));
+        }
+        mock = mock.then(new LlmEvent.TextStart(), new LlmEvent.TextDelta("收口"), new LlmEvent.TextEnd(),
+                new LlmEvent.Finish(Message.FINISH_STOP, new Message.Usage(6, 1, 0, 0, 0)));
+
+        EventBus bus = new EventBus();
+        ToolRegistry reg = new ToolRegistry(new Truncate(dir.resolve(".harness")));
+        reg.register(new BashTool());
+        EngineConfig cfg = new EngineConfig("mock", new ModelLimit(200_000, 192_000, 8_000), dir,
+                false, false, 0, 5_000L, false);
+        // 复刻运行时：grant_row 载入的 doom_loop|* → explicitAction 返回 ALLOW
+        // 必须显式给类型参数，否则 new String[]{...} 会被当成变长参数展开成 List<String>
+        AgentEngine engine = new AgentEngine(mock, reg, store,
+                new DefaultPermissionEngine(RuleSet.yolo(),
+                        java.util.Arrays.<String[]>asList(new String[]{"doom_loop", "*"}), null),
+                new ApprovalManager(bus), bus, cfg);
+
+        AgentEngine.RunResult r = engine.run(Ctx.background(), "s1", "反复跑同一条失败命令");
+        assertEquals("natural", r.stopReason(), "放开拦停后应自然结束（不该被 blocked 打断）");
+
+        List<Message> hist = store.messages("s1");
+        boolean stalledSeen = hist.stream().anyMatch(m -> m.isObservation() && m.isEngineAuthored()
+                && m.text().contains("ERR_DOOM_LOOP"));
+        assertFalse(stalledSeen, "doom_loop=allow 时不应产生拦停文本");
+
+        // 提醒必须仍然发出：跳过拦停 ≠ 关闭防呆，否则整条链路彻底无声
+        assertTrue(hist.stream().anyMatch(m -> m.role() == Message.Role.USER && !m.isObservation()
+                        && m.isEngineAuthored()),
+                "拦停被配置放开时，防死循环提醒仍应注入（否则模型和用户都收不到任何信号）");
+
+        List<String> ev = store.recentEventPayloads("s1", InjectionEvent.TYPE, 30);
+        assertTrue(ev.stream().anyMatch(p -> p.contains("\"kind\":\"reminder:doom_loop\"")),
+                "reminder 应记账，实际=" + ev);
+        assertTrue(ev.stream().noneMatch(p -> p.contains("\"kind\":\"doom_stall\"")),
+                "doom_stall 不该出现（拦停确实被跳过），实际=" + ev);
+    }
+
     /** ③ 没有引擎文案时不得凭空多出一个 part（与旧行为逐字节等价）。 */
     @Test
     void successfulTool_hasSingleToolOriginPart_andNoInjectionEvent() {

@@ -666,17 +666,29 @@ public final class AgentEngine implements AgentRunner {
             // 出口是 DENY + 回灌反思提示，交还给模型自己纠偏，不再弹人工审批：
             // 人看到"第 3 次要执行 cd *"时和模型一样没有上下文，只能条件反射点掉。
             // 仍可被规则否决：permission 里写 "doom_loop":"ask" 可恢复人工确认。
-            int stalled = rs.doom.repeats(c.name, c.args);
-            if (stalled >= DoomTracker.REPEAT_LIMIT) {
-                // 缺省即时拦停，不问人。只有 harness.json 显式写了 "doom_loop" 规则才改变行为：
-                // ask → 弹人工确认；allow → 完全不拦（模型爱刷几遍刷几遍）。
-                // 刻意不走 decide()：YOLO 底色 "*/*"→ALLOW 会把缺省短路成"永不拦停"。
-                Rule.Action cfg = permission.explicitAction("doom_loop", c.name)
-                        .orElse(Rule.Action.DENY);
-                if (cfg == Rule.Action.ALLOW) {
-                    log.session(sessionId).debug("doom_loop 已由配置放开 tool={} 重复 {} 次", c.name, stalled);
-                } else if (cfg == Rule.Action.ASK) {
-                    Rule.Decision dd = approvals.request(ctx, c.callId + "-doom", sessionId, "doom_loop",
+                int stalled = rs.doom.repeats(c.name, c.args);
+                if (stalled >= DoomTracker.REPEAT_LIMIT) {
+                    // 缺省即时拦停，不问人。只有 harness.json 显式写了 "doom_loop" 规则才改变行为：
+                    // ask → 弹人工确认；allow → 完全不拦（模型爱刷几遍刷几遍）。
+                    // 刻意不走 decide()：YOLO 底色 "*/*"→ALLOW 会把缺省短路成"永不拦停"。
+                    Rule.Action cfg = permission.explicitAction("doom_loop", c.name)
+                            .orElse(Rule.Action.DENY);
+                    if (cfg == Rule.Action.ALLOW) {
+                        // warn 而非 debug：防护被整体关掉时**必须**可见。
+                        // 实测教训：grant_row 里一条 `doom_loop|*`（当年审批点"总是允许"落的）
+                        // 让拦停长期一次都没生效，而同一条防死循环提醒每轮重复注入到第 6 次以上，
+                        // 日志里却一条线索都没有（debug 级默认不输出）——机制静默空转，无人察觉。
+                        int bypassed = rs.doomBypassed.incrementAndGet();
+                        if (bypassed == 1) {
+                            // 只在首条打 warn：真在刷循环时这里每轮命中，全打会把日志刷没。
+                            // 累计次数进 trace 属性，事后仍能看出"到底跳过了多少次"。
+                            log.session(sessionId).warn("空转拦停已被配置放开（doom_loop=allow），"
+                                            + "重复调用不再拦截：tool={} 已连续同参同输出 {} 次；"
+                                            + "要恢复拦截请删掉 grant/规则里的 doom_loop",
+                                    c.name, stalled);
+                        }
+                        if (sp != null) sp.attribute("doom_bypassed", bypassed);
+                    } else if (cfg == Rule.Action.ASK) {                    Rule.Decision dd = approvals.request(ctx, c.callId + "-doom", sessionId, "doom_loop",
                             c.name, String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled),
                             config.approvalTimeoutMs());
                     if (!dd.allowed()) {
@@ -1217,6 +1229,16 @@ public final class AgentEngine implements AgentRunner {
         int doomDenials;
         volatile boolean blocked;
         volatile boolean autoOffWarned;   // compaction.auto=false 的溢出提示只发一次
+        /**
+         * doom_loop 被配置放开后跳过了多少次拦停。首条打 warn，之后只累加计数（并写进 trace 属性）：
+         * 真在刷循环时这里每轮都命中，全打 warn 会把日志刷没；但一条不发就又回到"防护静默空转没人知道"。
+         *
+         * <p>用原子类而非裸 int：只读工具走虚拟线程并行执行（{@code executeToolCalls}），
+         * 拦停分支对任何工具都可能命中，{@code ++} 会丢计数（丢多了就是一条 warn 都不发）。
+         * 既有 {@code doomDenials} 只在 bash 串行路径自增，所以没这个问题，这里不照抄它的写法。
+         */
+        final java.util.concurrent.atomic.AtomicInteger doomBypassed =
+                new java.util.concurrent.atomic.AtomicInteger();
         volatile boolean compactionAbort; // thinking Phase1 触线：本轮作废，回循环顶先压（CTX-03）
         int overflowRecoveries;           // 本 run 内 provider 413 转压缩的已用次数（CTX-02）
         int turn;                         // 仅观测用：事件/日志带轮次
