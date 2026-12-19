@@ -4,6 +4,7 @@ import dev.harnessj.agent.Agent;
 import dev.harnessj.agent.AgentRunner;
 import dev.harnessj.common.ContextDefaults;
 import dev.harnessj.common.EngineDefaults;
+import dev.harnessj.common.InjectionEvent;
 import dev.harnessj.common.PermissionDefaults;
 import dev.harnessj.common.StoreDefaults;
 import dev.harnessj.common.prompts.EnginePrompts;
@@ -57,6 +58,29 @@ public final class AgentEngine implements AgentRunner {
     private static final Log log = Logs.get(AgentEngine.class);
     /** 压缩专线：级别可单独调（HARNESS_LOG=dev.harnessj.compaction=debug）。 */
     private static final Log clog = Logs.get("dev.harnessj.compaction");
+
+    /**
+     * {@link ToolOutput#metadata()} 里携带「引擎尾注」的键。
+     *
+     * <p>走 metadata 而不是给 ToolOutput 加 record 分量：后者会波及全工程所有构造点，
+     * 而 metadata 已有 {@code skipTruncate}/{@code tail} 等 flag 先例。
+     * 值非空 ⇒ 该文案由 {@code Recovery} 产出，落库时与工具原文<b>分列</b>成独立 part
+     * （{@code origin=ENGINE}），不再字符串拼进工具输出尾巴。
+     */
+    static final String HINT_KEY = "engineHint";
+
+    /**
+     * 标记「这条 observation 的正文<b>整段</b>是引擎写的」—— doom-loop 拦停、权限拒绝、人工拒绝
+     * 都是引擎自己造的文本经工具结果通道回灌，工具从未真的执行过。
+     *
+     * <p>不打标就会落进 {@code origin=TOOL}，等于把引擎指令标记成"不可信工具数据"：
+     * 与本次要治的病灶同源（来源信息在写入那一刻被丢弃），而且方向更糟——
+     * 下游按 TOOL 处理会对引擎自己的话做转义/隔离，反而对真实工具输出放松。
+     */
+    static final String ENGINE_AUTHORED_KEY = "engineAuthored";
+
+    /** 配合 {@link #ENGINE_AUTHORED_KEY}：记账用的注入种类（稳定枚举，供对账与将来证伪回路）。 */
+    static final String INJECTION_KIND_KEY = "injectionKind";
 
     private final Compactor compactor;
     private final EngineConfig config;
@@ -592,7 +616,23 @@ public final class AgentEngine implements AgentRunner {
             ToolOutput out = results[i];
             Message updated = withToolState(sessionId, c, out);
             if (updated != null) store.replaceMessage(sessionId, updated);
-            store.appendMessage(sessionId, Message.observation(Ids.next(), c.callId(), out.output()));
+            // 引擎的排障提示与工具原文<b>分列</b>落库（origin=ENGINE vs TOOL）：工具原文保持字节级原样，
+            // 才谈得上"不可信数据"隔离。hint 为 null 时退化成单 part，与旧行为逐字节等价。
+            String engineHint = out.metadata().get(HINT_KEY) instanceof String h && !h.isEmpty() ? h : null;
+            boolean engineOnly = Boolean.TRUE.equals(out.metadata().get(ENGINE_AUTHORED_KEY));
+            String obsId = Ids.next();
+            // 三分：①整段引擎写的（拦停/拒绝）②工具原文+引擎尾注分列 ③纯工具输出
+            store.appendMessage(sessionId, engineOnly
+                    ? Message.engineObservation(obsId, c.callId(), out.output())
+                    : Message.observation(obsId, c.callId(), out.output(), engineHint));
+            if (engineOnly) {
+                // kind 由产出处指定：把权限拒绝/人工拒绝混记成 doom_stall 会让对账指错原因
+                Object k = out.metadata().get(INJECTION_KIND_KEY);
+                recordInjection(sessionId, rs.turn, k instanceof String ks ? ks : "engine_text",
+                        c.name, obsId, out.output());
+            } else if (engineHint != null) {
+                recordInjection(sessionId, rs.turn, "recovery", c.name, obsId, engineHint);
+            }
             bus.publish(new Events.ToolCallDone(sessionId, c.callId(), c.name, out.isError(), preview(out.output()), false));
             // 死循环探测：先写结果、后注入提醒。[JC F-15]
             // 必须兜 Throwable：这行在 observation 回填循环里，抛出 Error 会让后续
@@ -605,7 +645,9 @@ public final class AgentEngine implements AgentRunner {
             }
 
             if (warn != null) {
-                store.appendMessage(sessionId, Message.user(Ids.next(), warn));
+                String warnId = Ids.next();
+                store.appendMessage(sessionId, Message.engineUser(warnId, warn));
+                recordInjection(sessionId, rs.turn, "reminder:doom_loop", c.name, warnId, warn);
                 bus.publish(new Events.ReminderInjected(sessionId, warn));
             }
         }
@@ -641,7 +683,7 @@ public final class AgentEngine implements AgentRunner {
                         rs.blocked = !config.continueLoopOnDeny();
                         log.session(sessionId).warn("doom_loop 人工拒绝 tool={} 重复 {} 次 blocked={}",
                                 c.name, stalled, rs.blocked);
-                        return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled));
+                        return engineAuthored(ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled)), "doom_stall");
                     }
                     log.session(sessionId).warn("doom_loop 人工放行 tool={} 重复 {} 次", c.name, stalled);
                     rs.doom.forget(c.name, c.args);   // 放行即重置，避免下一轮又立刻触线
@@ -655,10 +697,10 @@ public final class AgentEngine implements AgentRunner {
                         // 继续跑只会重复烧 turn 预算，不如显式终止并说明原因。
                         rs.blocked = true;
                         log.session(sessionId).warn("doom_loop 拦停超预算，终止本轮 tool={}", c.name);
-                        return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_ABORTED, rs.doomDenials));
+                        return engineAuthored(ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_ABORTED, rs.doomDenials)), "doom_aborted");
                     }
                     // 不置 rs.blocked：continueOnDeny 语义下本轮继续，让模型看到证据后自己换路。
-                    return ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled));
+                    return engineAuthored(ToolOutput.error(String.format(EnginePrompts.DOOM_LOOP_STALLED, c.name, stalled)), "doom_stall");
                 }
             }
             // ② 权限决策：bash 走拆链 + arity；其余按工具键。工具内部可再细粒度 ask。
@@ -670,7 +712,7 @@ public final class AgentEngine implements AgentRunner {
                     rs.blocked = !config.continueLoopOnDeny();
                     log.session(sessionId).warn("权限拒绝 tool=bash reason={} blocked={} cmd={}", d.reason(),
                             rs.blocked, dev.harnessj.log.Redaction.truncate(cmd, 120));
-                    return ToolOutput.error(EnginePrompts.PERM_DENIED_PREFIX + d.reason());
+                    return engineAuthored(ToolOutput.error(EnginePrompts.PERM_DENIED_PREFIX + d.reason()), "perm_denied");
                 }
                 if (d.action() == Rule.Action.ASK) {
                     Rule.Decision r = approvals.request(ctx, c.callId, sessionId, "bash", cmd, d.reason(),
@@ -678,7 +720,7 @@ public final class AgentEngine implements AgentRunner {
                     if (!r.allowed()) {
                         rs.blocked = !config.continueLoopOnDeny();
                         log.session(sessionId).warn("人工拒绝 tool=bash reason={} blocked={}", r.reason(), rs.blocked);
-                        return ToolOutput.error(EnginePrompts.HUMAN_REJECTED_PREFIX + r.reason());
+                        return engineAuthored(ToolOutput.error(EnginePrompts.HUMAN_REJECTED_PREFIX + r.reason()), "human_rejected");
                     }
                 }
             }
@@ -688,8 +730,14 @@ public final class AgentEngine implements AgentRunner {
             // 又造成「成功一次清零 → 再攒 3 次 → 又等 15min」的锯齿式周期惩罚。
             rs.doom.record(c.name, c.args, out.output());
             if (out.isError()) {
-                // Recovery 注入：错误码 → 救援指南。[JC F-14]
-                out = ToolOutput.error(Recovery.enhance(c.name, out.output()));
+                // Recovery 注入：错误码 → 排障提示。[JC F-14]
+                // 刻意<b>不再</b>把提示拼进 out.output()：工具原文必须字节级原样，
+                // 引擎文案经 metadata 带出，落库时另起一个 origin=ENGINE 的 part。
+                Recovery.Enhanced en = Recovery.split(c.name, out.output());
+                if (en.injected()) {
+                    // 不再 ToolOutput.error(...) 重建：那是个把 title/attachments/metadata 抹掉的空操作
+                    out = out.withMeta(HINT_KEY, en.hint());
+                }
             }
             if (sp != null) sp.attribute("is_error", out.isError());
             if (out.isError()) {
@@ -1047,8 +1095,9 @@ public final class AgentEngine implements AgentRunner {
             } else if (t instanceof Task.Subtask st) {
                 Agent sub = Agent.subagent(config.model());
                 String report = runSubagent(ctx, sub, st.prompt(), workDirOf(sessionId), sessionId);
-                store.appendMessage(sessionId, Message.user(Ids.next(),
-                        String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report)));
+                // 子智能体报告不是真人说的话，标 SUBAGENT（同样不该占"真人轮"名额）
+                store.appendMessage(sessionId, Message.engineUser(Ids.next(),
+                        String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report), Part.Origin.SUBAGENT));
             }
             store.completeTask(sessionId, taskIdOf(t));
         }
@@ -1119,9 +1168,37 @@ public final class AgentEngine implements AgentRunner {
                 System.currentTimeMillis());
         store.appendMessage(sessionId, marker);
         if (c.auto()) {
-            store.appendMessage(sessionId, Message.user(Ids.next(), EnginePrompts.COMPACT_CONTINUE));
+            String contId = Ids.next();
+            store.appendMessage(sessionId, Message.engineUser(contId, EnginePrompts.COMPACT_CONTINUE));
+            recordInjection(sessionId, InjectionEvent.TURN_UNKNOWN, "compaction:continue", null, contId,
+                    EnginePrompts.COMPACT_CONTINUE);
         }
     }
+
+    /**
+     * 引擎注入记账：每条注入文案落一条 {@code injection} 事件，使"引擎在本会话写过什么"成为
+     * <b>可查询的事实源</b>，而不是只活在会被压缩/复述的会话正文里。
+     *
+     * <p>读侧直接复用已有 {@code SessionStore.recentEventPayloads(sid,"injection",N)}，
+     * 不需要为它新增存储层专用 API。用途：事后审计"为什么停/谁说了这句话"，
+     * 以及将来把模型复述的"我看到注入"对照事实源证伪。
+     *
+     * <p>与 {@code publishBudget} 同原则：记账失败绝不阻断主循环。
+     */
+    /** 标记「正文整段由引擎书写」，交回回填处改走 {@link Message#engineObservation}。 */
+    private static ToolOutput engineAuthored(ToolOutput out, String kind) {
+        return out.withMeta(ENGINE_AUTHORED_KEY, Boolean.TRUE).withMeta(INJECTION_KIND_KEY, kind);
+    }
+
+    private void recordInjection(String sessionId, int turn, String kind, String tool, String targetMessageId, String text) {
+        try {
+            store.appendEvent(sessionId, InjectionEvent.TYPE,
+                    InjectionEvent.payload(kind, turn, tool, targetMessageId, text));
+        } catch (Exception ignore) {
+            // 观测写失败不影响推理链路
+        }
+    }
+
 
     private RunResult summarize(Session s, int turns, String stopReason) {
         return new RunResult(turns, stopReason,

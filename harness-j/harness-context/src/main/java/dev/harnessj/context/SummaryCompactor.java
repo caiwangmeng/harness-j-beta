@@ -2,6 +2,7 @@ package dev.harnessj.context;
 
 import dev.harnessj.common.ContextDefaults;
 import dev.harnessj.common.EngineDefaults;
+import dev.harnessj.common.InjectionEvent;
 import dev.harnessj.common.ToolNames;
 import dev.harnessj.common.prompts.SummaryPrompts;
 import dev.harnessj.ctx.Ctx;
@@ -53,7 +54,7 @@ public final class SummaryCompactor {
         for (int i = all.size() - 1; i >= 0; i--) {
             Message m = all.get(i);
             if (m.summary()) break;
-            if (m.role() == Message.Role.USER && !m.isObservation()) userTurns++;
+            if (m.isHumanTurn()) userTurns++;   // 引擎注入（reminder/continue/子任务报告）不算一轮
             if (userTurns <= SKIP_TURNS) continue;
             for (Part p : m.parts()) {
                 if (!(p instanceof Part.ToolCallPart tc) || tc.name().equals(ToolNames.READ_SKILL)) continue;
@@ -194,7 +195,7 @@ public final class SummaryCompactor {
             int i = Math.max(0, Math.min(idx, all.size()));
             while (i > 0 && i < all.size()) {
                 Message m = all.get(i);
-                if (m.role() == Message.Role.USER && !m.isObservation()) return i;
+                if (m.isHumanTurn()) return i;   // 切点必须落在真人轮起点，引擎注入不是合法切点
                 i--;
             }
             return i;
@@ -264,13 +265,16 @@ public final class SummaryCompactor {
         }
 
         /**
-         * 升序收集每轮起点：role==USER 且非 observation 的消息下标。
+         * 升序收集每轮起点：真人 user 轮（非 observation、非引擎注入）的消息下标。
+         *
+         * <p>用 {@link Message#isHumanTurn()} 而非 {@code role==USER && !isObservation()}：
+         * 后者会把 doom-loop 提醒、压缩续跑提示、子任务报告都算成一轮，实测尾部注入 2 条
+         * 就把最近一轮真人提问从保护区挤进 head。
          */
         private static List<Integer> turnStarts(List<Message> all) {
             List<Integer> out = new java.util.ArrayList<>();
             for (int i = 0; i < all.size(); i++) {
-                Message m = all.get(i);
-                if (m.role() == Message.Role.USER && !m.isObservation()) out.add(i);
+                if (all.get(i).isHumanTurn()) out.add(i);
             }
             return out;
         }
@@ -360,8 +364,10 @@ public final class SummaryCompactor {
             // 3) 落 [marker, summary]，把 marker 置 completed 并记 tailStartId。
             // tailStartId 取规范化视图切点消息 id（user 轮起点在 raw store 中同 id 存在，投影据此回查）。
             String tailStartId = tailStart < view.size() ? view.get(tailStart).id() : null;
+            // marker 是引擎写的（role=USER、无 toolCallId）：不打 ENGINE 就会被"真人轮"判据算成一个轮次，
+            // 与 reminder/continue 同罪 —— 压缩恰恰是它出现最多的时机。
             Message marker = new Message(Ids.next(), Message.Role.USER, null,
-                    List.of(new Part.Text(SummaryPrompts.COMPACTION_MARKER, true),
+                    List.of(new Part.Text(SummaryPrompts.COMPACTION_MARKER, true, Part.Origin.ENGINE),
                             new Part.CompactionTask(task.auto(), task.overflow(), false, tailStartId)),
                     null, null, false, System.currentTimeMillis());
             store.appendMessage(sessionId, marker);
@@ -372,7 +378,14 @@ public final class SummaryCompactor {
             // marker completed=true（投影据此重排 [marker, summary, tail...]）。
             store.replaceMessage(sessionId, withCompleted(store.messages(sessionId), marker.id()));
             if (task.auto()) {
-                store.appendMessage(sessionId, Message.user(Ids.next(), SummaryPrompts.COMPACT_CONTINUE));
+                // 续跑提示是引擎写的：不打 ENGINE 就会被"真人轮"判据算成一轮，
+                // 而压缩恰恰是它出现最多的时机（注入密集 → 把真人提问挤进 head）。
+                String contId = Ids.next();
+                store.appendMessage(sessionId, Message.engineUser(contId, SummaryPrompts.COMPACT_CONTINUE));
+                // 与 AgentEngine 同格式记账（真实压缩走这里，不是引擎的降级路径；漏记即对账缺一类）
+                store.appendEvent(sessionId, InjectionEvent.TYPE, InjectionEvent.payload(
+                        "compaction:continue", InjectionEvent.TURN_UNKNOWN, null, contId,
+                        SummaryPrompts.COMPACT_CONTINUE));
             }
         }
     }

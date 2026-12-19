@@ -56,9 +56,52 @@ public sealed interface Part {
     }
 
     /**
-     * 文本。synthetic=true 的（压缩续跑提示、reminder、subagent 注入）落库但渲染时可剔除。[OC]
+     * 文本来源。<b>与 {@code synthetic} 正交</b>：origin 答"这段是谁写的"，synthetic 答"渲染时可不可剔除"。
+     *
+     * <p>两者历史上被混用（{@code Message.text()} 只认 synthetic），导致"引擎写过这句话"这一知识
+     * 在落库那一刻就被丢弃 —— 模型随后把它当工具输出复述，并在下一轮自我坐实为"检测到注入"。
+     * 详见 引擎注入治理-评审与定级-20261219.md。
+     *
+     * <p>用 {@code null} 表示"未标注"而非默认 {@code HUMAN}：旧库行与既有构造点保持原语义（零行为漂移），
+     * 而 {@code ENGINE}/{@code TOOL} 只由引擎显式打上，判据侧一律按"未标注＝非 ENGINE"处理，
+     * 不会把工具输出静默误标成真人输入。
      */
-    record Text(String text, boolean synthetic) implements Part {
+    enum Origin {
+        /** 真人输入。 */
+        HUMAN,
+        /** 工具返回的不可信数据。 */
+        TOOL,
+        /** 引擎自己写的祈使句（recovery 尾注 / doom-loop 提醒 / 压缩续跑提示）。 */
+        ENGINE,
+        /** 子智能体报告。 */
+        SUBAGENT
+    }
+
+    /**
+     * 文本。
+     *
+     * <p>{@code synthetic=true}：落库但不进请求体（当前只有压缩 marker 一类真用它）。
+     * <p>{@code origin=ENGINE}：进请求体，但**必须**与工具原文分列成独立 part，
+     *     这样渲染层能只剔除/隔离引擎文案，而不动工具输出的一个字节。
+     *
+     * <p>2 参构造保留为"未标注"（origin=null），因此全工程既有 25 处构造点无需改动。
+     */
+    record Text(String text, boolean synthetic, Origin origin) implements Part {
+
+        /** 既有调用点与旧库行的缺省：不标注来源，语义与加分量前逐字节等价。 */
+        public Text(String text, boolean synthetic) {
+            this(text, synthetic, null);
+        }
+
+        /** 引擎注入专用：仍然发给模型（synthetic=false），但身份可判别。 */
+        public static Text engine(String text) {
+            return new Text(text, false, Origin.ENGINE);
+        }
+
+        /** 是否由引擎写入（未标注视为非引擎，保持旧行为）。 */
+        public boolean fromEngine() {
+            return origin == Origin.ENGINE;
+        }
     }
 
     /**

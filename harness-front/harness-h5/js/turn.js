@@ -43,7 +43,12 @@ function msgNode(role, label, host) {
   return m;
 }
 function addUser(text, host) {
-  if (text.startsWith('[SYSTEM REMINDER')) return addNote(text, false, host);
+  // 这里<b>不</b>再按文案前缀判断"是不是引擎注入"。旧分支有两个问题：
+  // ① 它是死代码——引擎提醒走 ReminderInjected 事件或历史回放的 part.origin，不会经过本函数
+  //   （addUser 的唯一调用方是 input.js 里用户自己敲的那句）；
+  // ② 它是个冒充入口——任何人（或模型回显的外部内容）只要让文本以该前缀开头，
+  //   就会被渲染成引擎提示条，等于客户端用"文案长得像"代替"来源可判别"。
+  // 判来源一律看 part.origin，见 history.js。
   const m = msgNode('user', null, host);
   const b = el('bubble');
   b.textContent = text;

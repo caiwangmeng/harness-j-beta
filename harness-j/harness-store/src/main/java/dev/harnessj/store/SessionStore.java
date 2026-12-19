@@ -89,6 +89,14 @@ public interface SessionStore {
      * 会话内的「轮数」= 轮边界条数，口径与 {@code Seq.turnStart()} 严格一致
      * （Role=USER 且非 observation）。分页响应里的 totalTurns 用它。
      *
+     * <p><b>与压缩轨的口径差（有意为之）</b>：本方法是 UI/统计轨，仍把引擎注入
+     * （doom-loop 提醒、压缩续跑提示、子任务报告、压缩 marker）计入轮数——改它需要同时
+     * 动 {@code turnCount()} 的 SQL(JSON1) 主路径与 Java 回退路径，且会让已展示过的
+     * {@code totalTurns} 变小。压缩/视图轨（{@code Compactor.protectStartByTurns}、
+     * {@code SummaryCompactor.turnStarts/alignBoundary/prune}）已改用
+     * {@code Message.isHumanTurn()} 排除注入，因为那边错一轮就会把真人提问挤进摘要区、
+     * 直接改变模型看到什么。两边数字在有注入的会话上会相差注入条数，不是 bug。
+     *
      * <p>别拿 {@code Session#turns()} 替代：那是引擎每<b>模型步</b> +1 的累计值（含子智能体回计），
      * 一次用户提问可能烧掉几十步。页面若把两套"轮"混着显示，就会出现
      * 「已加载 8 / 27 轮」与顶栏「轮次 213」互相打脸。

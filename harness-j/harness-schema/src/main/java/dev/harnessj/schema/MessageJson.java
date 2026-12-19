@@ -330,6 +330,8 @@ public final class MessageJson {
         ObjectNode n = M.createObjectNode();
         if (p instanceof Part.Text t) {
             n.put("k", "text").put("text", t.text()).put("synthetic", t.synthetic());
+            // origin 仅在有标注时写：旧库行/未标注路径不产生多余字段，也让前端能区分"没标"与"标了 HUMAN"
+            if (t.origin() != null) n.put("origin", t.origin().name());
         } else if (p instanceof Part.Reasoning r) {
             n.put("k", "reasoning").put("text", r.text()).put("startMs", r.startMs()).put("endMs", r.endMs());
         } else if (p instanceof Part.ToolCallPart tc) {
@@ -370,9 +372,23 @@ public final class MessageJson {
         return n;
     }
 
+    /**
+     * origin 读取：缺字段（旧库行）与<b>无法识别的取值</b>都回落 null（未标注），绝不抛。
+     * 将来新增枚举值时，旧版本读新库仍可用——反序列化炸在存储层是不可接受的。
+     */
+    private static Part.Origin readOrigin(JsonNode n) {
+        if (!n.hasNonNull("origin")) return null;
+        try {
+            return Part.Origin.valueOf(n.get("origin").asText());
+        } catch (IllegalArgumentException ignore) {
+            return null;
+        }
+    }
+
     private static Part toPart(JsonNode n) {
         return switch (n.path("k").asText()) {
-            case "text" -> new Part.Text(n.path("text").asText(), n.path("synthetic").asBoolean(false));
+            case "text" -> new Part.Text(n.path("text").asText(), n.path("synthetic").asBoolean(false),
+                    readOrigin(n));
             case "reasoning" ->
                     new Part.Reasoning(n.path("text").asText(), n.path("startMs").asLong(), n.path("endMs").asLong());
             case "tool" -> new Part.ToolCallPart(n.path("callId").asText(), n.path("name").asText(),

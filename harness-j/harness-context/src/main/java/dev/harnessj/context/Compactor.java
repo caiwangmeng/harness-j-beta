@@ -96,7 +96,7 @@ public final class Compactor {
         int seen = 0;
         for (int i = all.size() - 1; i >= 0; i--) {
             Message m = all.get(i);
-            if (m.role() == Message.Role.USER && !m.isObservation()) {
+            if (m.isHumanTurn()) {   // 引擎注入不占轮次名额（见 Message.isHumanTurn）
                 seen++;
                 if (seen == k) return i;
             }
@@ -116,7 +116,8 @@ public final class Compactor {
             if (ps.get(i) instanceof Part.Text t && !t.synthetic()) {
                 String masked = maskText(t.text(), farHistory);
                 if (!masked.equals(t.text())) {
-                    ps.set(i, new Part.Text(masked, false));
+                    // 必须带上原 origin：掩码只改内容不改来源，否则 TOOL part 会被静默降级成"未标注"
+                    ps.set(i, new Part.Text(masked, false, t.origin()));
                     changed = true;
                 }
             }

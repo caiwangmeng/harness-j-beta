@@ -16,11 +16,22 @@ function renderMessage(m, host) {
   const seq = m.seq || 0;
   if (m.role === 'SYSTEM') return;                 // 系统提示词不进回放视图
   if (m.role === 'USER') {
-    if (m.toolCallId) return;                      // observation 由工具卡片呈现，避免同一份输出建两遍节点
+    // observation 的<b>工具原文</b>由工具卡片呈现（读的是 ToolCallPart.state，避免同一份输出建两遍节点），
+    // 但同一个 observation 消息里可能另挂一段引擎尾注（origin=ENGINE，与工具原文分列）——
+    // 那不是工具说的话，卡片不会呈现它，必须在这里显式补一条，否则排障提示只进模型不看给用户。
+    if (m.toolCallId) {
+      (m.parts || []).forEach((p) => {
+        if (p.k === 'text' && p.origin === 'ENGINE' && p.text) addNote(p.text, true, host);
+      });
+      return;
+    }
     (m.parts || []).forEach((p, i) => {
       if (p.k === 'compaction') { host.appendChild(el('divider', '上下文压缩')); return; }
       if (p.k !== 'text' || !p.text) return;
-      if (p.synthetic) return void addNote(p.text, false, host);
+      // 引擎注入（doom-loop 提醒 / 压缩续跑提示）按 <b>origin 字段</b>识别，不再匹配文案前缀：
+      // 前缀一改名这条隐式契约就静默失效，历史里的提醒会退化成「你」的气泡（用户以为是自己说的）。
+      // p.synthetic 一并保留：压缩 marker 是 synthetic 且 origin=ENGINE。
+      if (p.synthetic || p.origin === 'ENGINE') return void addNote(p.text, false, host);
       const mm = msgNode('user', null, host);
       // createdAt 落在 DOM 上：timing.js 靠它把「本轮耗时」对到落库的 run_timing 区间
       // （run 的起点就在 USER 消息落库之后几百毫秒内，见 AgentEngine.run）。

@@ -9,7 +9,10 @@ import java.util.List;
  * <ul>
  *   <li>工具结果没有独立角色：包装为 {@code Role=USER + toolCallId}，兼容各模型 API。[JC]</li>
  *   <li>id 单调递增（{@link Ids}），压缩重排后仍可按 id 取 latest，而非数组位置。[OC prompt.ts:1096]</li>
- *   <li>summary=true 标记"压缩摘要消息"；synthetic Part 落库但渲染请求时可剔除。[OC]</li>
+ *   <li>summary=true 标记"压缩摘要消息"；{@code synthetic=true} 的 Part 落库但渲染请求时剔除。[OC]</li>
+ *   <li>{@code Part.Text.origin} 标记"这段是谁写的"（HUMAN/TOOL/ENGINE/SUBAGENT）。
+ *       它与 synthetic 是<b>两个正交维度</b>：引擎注入必须发给模型（synthetic=false）但仍需可判别，
+ *       所以靠 origin 而非 synthetic 表达来源。{@link #isHumanTurn()} 即据此把引擎注入从"真人轮"里剔除。</li>
  * </ul>
  */
 public record Message(String id, Role role, String toolCallId, List<Part> parts,
@@ -26,14 +29,53 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
     }
 
     public static Message user(String id, String text) {
-        return new Message(id, Role.USER, null, List.of(new Part.Text(text, false)), null, null, false, now());
+        return new Message(id, Role.USER, null, List.of(new Part.Text(text, false, Part.Origin.HUMAN)), null, null, false, now());
+    }
+
+    /**
+     * 引擎注入的祈使句（doom-loop 提醒 / 压缩续跑提示）。{@code synthetic=false}：必须继续发给模型，
+     * 否则防呆提醒静默失效；靠 {@code origin=ENGINE} 表达来源，使轮次判据与审计能识别它。
+     */
+    public static Message engineUser(String id, String text) {
+        return engineUser(id, text, Part.Origin.ENGINE);
+    }
+
+    /** 同上，可指定来源（子智能体报告用 {@link Part.Origin#SUBAGENT}）。 */
+    public static Message engineUser(String id, String text, Part.Origin origin) {
+        return new Message(id, Role.USER, null, List.of(new Part.Text(text, false, origin)), null, null, false, now());
     }
 
     /**
      * 工具观察结果：USER 角色 + toolCallId 回填，维系推理链。[JC §1]
      */
     public static Message observation(String id, String toolCallId, String output) {
-        return new Message(id, Role.USER, toolCallId, List.of(new Part.Text(output, false)), null, null, false, now());
+        return new Message(id, Role.USER, toolCallId,
+                List.of(new Part.Text(output, false, Part.Origin.TOOL)), null, null, false, now());
+    }
+
+    /**
+     * 正文<b>整段</b>由引擎书写、但必须走工具结果通道的 observation
+     * （doom-loop 拦停 / 权限拒绝 / 人工拒绝 —— 工具其实没执行）。
+     *
+     * <p>与 {@link #observation(String, String, String)} 的唯一区别是 {@code origin=ENGINE}：
+     * 保持 {@code toolCallId} 以维系 tool_use↔tool_result 配对硬约束，但不再谎报"这是工具输出"。
+     */
+    public static Message engineObservation(String id, String toolCallId, String text) {
+        return new Message(id, Role.USER, toolCallId, List.of(Part.Text.engine(text)), null, null, false, now());
+    }
+
+    /**
+     * 工具观察结果 + 引擎尾注<b>分列</b>：工具原文一个 part（{@code TOOL}），引擎文案一个 part（{@code ENGINE}）。
+     *
+     * <p>这是"不可信数据"与"可信指令"的结构隔离点——旧实现把引擎祈使句字符串拼进工具输出尾巴，
+     * 于是外部内容只要出现同名前缀就能冒充引擎，而模型也分不清哪句是谁写的。
+     * hint 为 null 时退化成单 part（与历史行为完全一致）。
+     */
+    public static Message observation(String id, String toolCallId, String output, String engineHint) {
+        if (engineHint == null || engineHint.isEmpty()) return observation(id, toolCallId, output);
+        return new Message(id, Role.USER, toolCallId,
+                List.of(new Part.Text(output, false, Part.Origin.TOOL), Part.Text.engine(engineHint)),
+                null, null, false, now());
     }
 
     // ---------- 工厂 ----------
@@ -51,6 +93,43 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
 
     public boolean isObservation() {
         return role == Role.USER && toolCallId != null;
+    }
+
+    /**
+     * 本条消息的文本是否<b>整段</b>由引擎（或子智能体）代笔——即没有任何真人/工具/未标注文本。
+     *
+     * <p>刻意用"全部"而非"包含"：observation 拆成 [TOOL 原文, ENGINE 尾注] 后若按"包含"判，
+     * 一条工具结果会被整体误判成引擎消息（身份颠倒）。反向地，子智能体报告虽非 ENGINE
+     * 但也绝非真人说的话，故与 ENGINE 同等对待。
+     *
+     * <p>三点刻意的选择：
+     * <ul>
+     *   <li><b>不看 synthetic</b>：压缩 marker 的文本 part 是 {@code synthetic=true} 且由引擎写，
+     *       跳过 synthetic 会让 marker 漏判成"真人轮"——而它恰只在压缩时出现；</li>
+     *   <li><b>未标注（{@code origin==null}）算作非代笔</b>：旧库行与既有构造点行为逐字节不变；</li>
+     *   <li>掺有任何其它来源即判 false（保守，等价于修复前的旧行为）。</li>
+     * </ul>
+     */
+    public boolean isEngineAuthored() {
+        boolean proxy = false, other = false;
+        for (Part p : parts) {
+            if (!(p instanceof Part.Text t)) continue;
+            if (t.origin() == Part.Origin.ENGINE || t.origin() == Part.Origin.SUBAGENT) proxy = true;
+            else other = true;
+        }
+        return proxy && !other;
+    }
+
+    /**
+     * 是否算作"真人轮"—— <b>压缩/视图/投影的唯一轮次判据</b>。
+     *
+     * <p>旧判据是 {@code role==USER && !isObservation()}，而引擎注入（doom-loop 提醒、压缩续跑提示、
+     * 子任务报告、压缩 marker）走的正是 {@code role=USER + toolCallId=null}，于是每条注入都白占一个
+     * user-turn 名额：实测尾部注入 2 条即让 {@code protectLastTurns=2} 的保护区窗口只剩注入本身，
+     * 最近一轮真人提问反被划入 head 送去摘要。用本方法即可把这些伪轮剔除。
+     */
+    public boolean isHumanTurn() {
+        return role == Role.USER && !isObservation() && !isEngineAuthored();
     }
 
     public String text() {
