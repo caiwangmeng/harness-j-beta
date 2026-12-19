@@ -41,7 +41,7 @@ import { asrStatus, mic, micToggle, paintMic } from './mic.js';
 import { revertChanges, selectSession } from './revert.js';
 import { collapseProcess } from './fold.js';
 import { initRail, queueRail } from './rail.js';
-import { stick } from './scroll.js';
+import { stick, resumeBottom } from './scroll.js';
 import { baseTitle, flushSessions, loadSessions, paintTitle, pollWaiting, startWaitPoll } from './session.js';
 import { connect, setRunning } from './sse.js';
 import { initSort } from './sort.js';
@@ -127,6 +127,21 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { paintTitle(); return; }
   if (state.titleTimer) { clearInterval(state.titleTimer); state.titleTimer = 0; }
   document.title = baseTitle;
+  /* 补一次贴底：隐藏期间 rAF 一帧都不跑（实测 800ms 内 0 次），所以"点开会跑在后台建好的
+   * 会话"（飞书侧边栏/新开标签都是这个时序）沉降期等于没发生；content-visibility 的轮次
+   * 也要等真上屏才铺开高度。此刻按"未贴底 + 仍想贴底"补一整个沉降期 —— 只服务停在第一条
+   * 提问上的那种场景，用户已上翻（pinned=false）时绝不动他的位置（见 scroll.js resumeBottom）。 */
+  resumeBottom();
   pollWaiting();
   loadPending();          // 离开期间可能有人替我批了/答了，回来按服务端态重建
 });
+/* 补挂两个入口，覆盖「不派发 visibilitychange 却把页面重新显示出来」的宿主：
+ *  · bfcache（Safari 前进后退恢复）只报 pagesheet/pageshow；
+ *  · 部分 webview 从隐藏直接切可见时只报 focus。
+ * resumeBottom 内部按 gap 判重，重复调用没有副作用，所以多挂几个入口是安全的。
+ * 事件源选择：pageshow 的 target 本就是 Document（规范如此），挂 document 最稳，
+ * 也和本页其余监听一致；focus 是 Window 事件、不经过 document，故单独挂 window ——
+ * 但要加 typeof 守卫，tools/h5-check.js 的 DOM stub 里没有 window 全局，
+ * 裸写会让那条自检在求值阶段直接崩（它是这个仓库唯一的静态链路闸门）。 */
+document.addEventListener('pageshow', resumeBottom);
+if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('focus', resumeBottom);

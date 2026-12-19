@@ -3,7 +3,16 @@
  *  * 哨兵与分页头 / 摘要态入口 / 运行期淘汰胶囊 / 页边界接缝 / 空态。
  *  * 层叠：必须在 message.css 之前 —— .stream.no-anim 那条要靠 !important 压过 .msg 的进场动画。
  */
-.stream { flex: 1; overflow-y: auto; padding: 22px 0 12px; overscroll-behavior: contain; }
+.stream { flex: 1; overflow-y: auto; padding: 22px 0 12px; overscroll-behavior: contain;
+  /* 关掉浏览器的滚动锚定：整屏的滚动位置一律由 js/scroll.js 自己定。
+   * 病症（点开已完成的会话，画面停在第一条提问而不是最新回复）的机制是：
+   * 整屏重建那几帧里 content-visibility 的轮次还在逐帧铺开，浏览器看到"视口上方的内容
+   * 高度变了"就按锚点元素反向改写 scrollTop（实测 2585 → 581），而这条改写不是我们写的，
+   * scroll 监听里的回声比对（|scrollTop - lastSetTop| ≤ 2）对不上 → 判定成"用户上翻"
+   * → pinned=false 且 stopSettle()，于是画面永远停半路。运行中的会话有 SSE pump 每帧
+   * 兜着 goBottom 所以看不出来，已完成的会话没有 pump，就彻底裸露出来。
+   * 顺带这也让"上滑加载更早"的手动锚定（history.js 的高度差法）不再和浏览器抢方向盘。 */
+  overflow-anchor: none; }
 .wrap { max-width: 820px; margin: 0 auto; padding: 0 24px; }
 /* 离屏消息少算 layout/paint（§4.6 补充项）。auto 关键字让浏览器记住上次实际尺寸，
    比裸 140px 稳定得多；但它不能替代分页与淘汰——DOM 节点与 paint 记录还在，只是不算内部布局。 */

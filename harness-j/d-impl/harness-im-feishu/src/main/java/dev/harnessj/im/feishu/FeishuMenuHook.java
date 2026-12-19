@@ -87,11 +87,20 @@ final class FeishuMenuHook {
             }
             Map<String, IEventHandler<?>> handlers = (Map<String, IEventHandler<?>>) map;
             if (handlers.containsKey(EVENT_TYPE)) {
-                log.debug("飞书菜单事件已有处理者，跳过注入（可能重复 start）");
+                // 重复 start（通道被建了两次）会走到这里。同样把表打出来：
+                // 这条路径下"已订阅"其实不是我们注入的，只记 debug 会让日志里
+                // 看不出"到底是谁在处理菜单事件"，而注入成功与否正是排查关键。
+                log.info("飞书菜单事件已有处理者，跳过注入（可能重复 start）；事件表（{} 项）= {}",
+                        handlers.size(), new java.util.TreeSet<>(handlers.keySet()));
                 return true;
             }
             handlers.put(EVENT_TYPE, new MenuHandler(onMenu));
-            log.info("飞书菜单事件已订阅 {}", EVENT_TYPE);
+            // 把注入后的事件表整张打出来：这行是排查"点了菜单毫无反应"的第一手证据。
+            // 只看到"已订阅"仍不足以证明链路通 —— 真正决定事件能否命中 handler 的是这张表里
+            // <b>最终</b>有没有 EVENT_TYPE 这个 key，以及 SDK 自己注册了哪些（用于对比是否被覆盖）。
+            // 每次启动只打一行，键名总长约二三百字符，代价可忽略。
+            log.info("飞书菜单事件已订阅 {}；注入后 dispatcher 事件表（{} 项）= {}",
+                    EVENT_TYPE, handlers.size(), new java.util.TreeSet<>(handlers.keySet()));
             return true;
         } catch (Throwable bad) {
             log.warn("飞书菜单事件挂载失败（写入事件表异常），菜单按钮将无响应: {}", bad.toString());

@@ -502,6 +502,81 @@ class ImBridgeTest {
     }
 
     /**
+     * <b>从没私聊过的人</b>点菜单：必须收到一句引导，而不是静默无响应。
+     *
+     * <p>这条钉的是本次排障最烧时间的那个静默点：menu_v6 事件体里没有 chat_id，
+     * 解析不到单聊时原实现只 {@code log.info} 就 return，人在飞书里点了等于什么都没发生，
+     * 与"菜单没配好/订阅没生效"完全无法区分（只能去翻服务端日志）。
+     *
+     * <p>同时钉住投递目标必须是<b>那条单聊的 open_id</b>（飞书出站支持 ou_ 直发）——
+     * 退回群 id 会把私人会话信息贴进群里，这是这条路径原本选择沉默的真实理由，
+     * 改成有回执不能把这个约束丢掉。
+     */
+    @Test
+    void menuClickWithoutKnownChatRepliesGuidance(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        EventBus bus = new EventBus();
+        ImBridge bridge = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus), ImConfig.disabled(), bs);
+        CapturingChannel ch = new CapturingChannel();
+        bridge.attach(ch);
+
+        bridge.onMenuEvent("ou_stranger_first_click", "new_session");
+
+        assertNotNull(ch.text, "首次点菜单不能静默丢弃，要给一句引导");
+        assertTrue(ch.text.contains("/sessions"), "引导要给出可执行的下一步，实际：" + ch.text);
+        assertEquals("ou_stranger_first_click", ch.textTarget,
+                "必须回这个人自己的单聊（ou_ 直发），不能猜一个群 id 顶上");
+        assertFalse(ch.textTarget.startsWith("oc_"), "目标不该是群/频道 chat_id");
+        assertEquals(0, bs.size(), "没学到映射时不该顺手建出会话绑定：" + bs.snapshot());
+    }
+
+    /**
+     * {@code dm_mode=allowlist} 时名单外的人点菜单必须<b>完全静默</b>。
+     *
+     * <p>安全边界，不是体验问题：菜单事件是反射直插 dispatcher 拿到的，
+     * <b>不经过 SDK 的 PolicyGate</b>（那个只作用于 NormalizedMessage 即消息入站）。
+     * 少了这道判定的话，上一条用例引入的"回执"就成了名单外用户可触发的主动私聊通道
+     * ——白名单形同虚设。所以这条测试必须与上一条成对存在。
+     */
+    @Test
+    void menuClickFromNotAllowlistedStaysSilent(@TempDir Path dir) {
+        ImBindings bs = ImBindings.load(dir);
+        EventBus bus = new EventBus();
+        ImConfig cfg = ImConfig.fromMap(Map.of(
+                "enabled", true, "app_id", "cli_x", "app_secret", "y",
+                "dm_mode", "allowlist", "dm_allowlist", List.of("ou_in_list")));
+        ImBridge bridge = new ImBridge(new FakeRunner(), new InMemorySessionStore(),
+                new ApprovalManager(bus), new QuestionManager(bus), cfg, bs);
+        CapturingChannel ch = new CapturingChannel();
+        bridge.attach(ch);
+
+        bridge.onMenuEvent("ou_not_in_list", "new_session");
+
+        assertNull(ch.text, "名单外不该收到任何文字");
+        assertNull(ch.card, "名单外不该收到任何卡片");
+        assertEquals(0, bs.size(), "名单外不该被建出会话绑定");
+    }
+
+    /** dmAllowed 的四种口径：与 SDK PolicyGate 的分支语义保持一致，拼错退回放行。 */
+    @Test
+    void dmAllowedMatchesPolicyGateSemantics() {
+        List<String> one = List.of("ou_me");
+        assertTrue(ImConfig.fromMap(Map.of("app_id", "a", "app_secret", "b")).dmAllowed("ou_any"),
+                "默认 open：任何人可用");
+        assertTrue(ImConfig.fromMap(Map.of("dm_mode", "allowlist",
+                "dm_allowlist", one)).dmAllowed("OU_ME"), "白名单匹配应忽略大小写");
+        assertFalse(ImConfig.fromMap(Map.of("dm_mode", "allowlist",
+                "dm_allowlist", one)).dmAllowed("ou_other"), "名单外必须拒");
+        assertFalse(ImConfig.fromMap(Map.of("dm_mode", "allowlist")).dmAllowed("ou_any"),
+                "选了 allowlist 却没填人 → 全拒（放行等于白名单形同虚设）");
+        assertFalse(ImConfig.fromMap(Map.of("dm_mode", "disabled")).dmAllowed("ou_any"),
+                "disabled 一律拒");
+        assertFalse(ImConfig.fromMap(Map.of("dm_mode", "allowlist",
+                "dm_allowlist", one)).dmAllowed(null), "null 入参不该判成放行");
+    }
+
+    /**
      * 只记下出站内容的假通道（不联网）。
      *
      * <p>卡片是 IM 侧最主要的出站形态，而 push 那条链路"成没成功"直接决定管理台说什么，
@@ -511,6 +586,9 @@ class ImBridgeTest {
     private static final class CapturingChannel implements dev.harnessj.im.ImChannel {
         dev.harnessj.im.ImCard card;
         String text;
+        /** 出站目标：必须记下来，否则断言不了"回的是那条单聊 open_id 而不是某个群 id"。 */
+        String textTarget;
+        String cardTarget;
         boolean failCard;
         boolean failText;
 
@@ -531,12 +609,14 @@ class ImBridgeTest {
         @Override
         public void sendText(String chatId, String text) throws Exception {
             if (failText) throw new IllegalStateException("text down");
+            this.textTarget = chatId;
             this.text = text;
         }
 
         @Override
         public String sendCard(String chatId, dev.harnessj.im.ImCard card) throws Exception {
             if (failCard) throw new IllegalStateException("card down");
+            this.cardTarget = chatId;
             this.card = card;
             return "om_fake";
         }

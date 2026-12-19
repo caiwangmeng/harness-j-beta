@@ -1,5 +1,6 @@
 package dev.harnessj.cli.im;
 
+import dev.harnessj.common.StoreDefaults;
 import dev.harnessj.common.WebDefaults;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.Part;
@@ -123,6 +124,40 @@ final class ImView {
     static String cut(String s, int max) {
         if (s == null) return "";
         return max > 0 && s.length() > max ? s.substring(0, max) + "…" : s;
+    }
+
+    /**
+     * 会话的<b>唯一显示名口径</b>：引擎标题优先，IM 别名退居兜底。
+     *
+     * <p>为什么必须 title 优先——这是「PC 端改名、飞书管理台看不到」的根因修复。旧写法是别名优先
+     * （{@code blank(named) ? title : named}），而两条改名入口并不对称：
+     * <ul>
+     *   <li>PC 端 {@code /api/rename} 只写 {@code store.setTitle}（见 ServeCommand）；</li>
+     *   <li>飞书侧 {@code ImBridge.rename} 双写（别名表 + 引擎标题）。</li>
+     * </ul>
+     * 于是只要某条会话在飞书里改过一次名，别名表就永远留着一个旧值，把 PC 端后续的改名
+     * <b>整个遮蔽掉</b>；反方向因为双写所以看着正常——表现为「只能飞书→PC 单向同步」。
+     *
+     * <p>title 可以安全地当事实源，因为引擎的自动命名不会覆盖用户意图：
+     * {@code AgentEngine.autoTitleFromFirstMessage} 只在标题仍是
+     * {@link StoreDefaults#DEF_SESSION_TITLE} 时才用首条消息派生。也就是说 title 一旦被人改过就固定了。
+     *
+     * <p>别名仍保留一级兜底：会话标题为空（历史脏数据）或 IM 表里有名而引擎查不到该会话时，
+     * 至少显示得出人起的名字，而不是退化成裸 sessionId。
+     *
+     * @param s        引擎会话，可能为 null（已被删除 / 未落库）
+     * @param alias    IM 私有别名（{@code ImBindings.nameOf}），可为空串
+     * @param fallback 两者都拿不到时的显示值，一般传 sessionId
+     */
+    static String displayTitle(Session s, String alias, String fallback) {
+        String t = s == null ? null : s.title();
+        if (t != null) {
+            t = t.strip();
+            // 仍是默认名 = 用户从没在任何一端改过标题，此时别名才是有意义的历史信息
+            if (!t.isEmpty() && !StoreDefaults.DEF_SESSION_TITLE.equalsIgnoreCase(t)) return t;
+        }
+        if (alias != null && !alias.isBlank()) return alias.strip();
+        return fallback == null ? "" : fallback;
     }
 
     /**

@@ -110,8 +110,9 @@ final class ImConsole {
             if (!first) sb.append(',');
             first = false;
             String bound = mount.chatOf(s.id());
-            String named = mount.nameOf(s.id());     // 未接入时 ImMount 已保证返回 ""，不抛
-            String shown = blank(named) ? (blank(s.title()) ? s.id() : s.title()) : named;
+            // 显示名口径见 ImView.displayTitle：title 优先，IM 别名只兜底，
+            // 否则 PC 端 /api/rename 只写 title、改完在这里永远看不见。
+            String shown = ImView.displayTitle(s, mount.nameOf(s.id()), s.id());
             sb.append("{\"id\":").append(str(s.id()))
                     .append(",\"title\":").append(str(s.title()))
                     .append(",\"label\":").append(str(shown))
@@ -138,10 +139,10 @@ final class ImConsole {
             String sid = ids.get(i);
             if (i > 0) sb.append(',');
             Session s = store.session(sid).orElse(null);
-            String named = mount.nameOf(sid);
+            // 同一套显示名口径（title 优先）。已删除的会话 s==null，此时只剩 IM 别名可显示，
+            // displayTitle 会自己退到别名——不能因为"引擎查不到"就显示成裸 id。
             sb.append("{\"id\":").append(str(sid))
-                    .append(",\"label\":").append(str(blank(named)
-                            ? (s == null || blank(s.title()) ? sid : s.title()) : named))
+                    .append(",\"label\":").append(str(ImView.displayTitle(s, mount.nameOf(sid), sid)))
                     .append(",\"turns\":").append(s == null ? 0 : s.turns())
                     .append(",\"gone\":").append(s == null)
                     .append('}');
@@ -247,10 +248,6 @@ final class ImConsole {
     /** 装配参数齐不齐（{@link ImMount#mount} 会先把这四个记下来，见那里的注释）。 */
     private boolean ready() {
         return mount != null && store != null && approvals != null && questions != null && runner != null;
-    }
-
-    private static boolean blank(String s) {
-        return s == null || s.isBlank();
     }
 
     /** JSON 字符串字面量（正式转义）。会话标题里出现引号/换行是常态，手写 esc 会漏。 */

@@ -44,6 +44,16 @@ public final class ImDefaults {
      * 审批/提问挤下去（对齐设计文档 §2.4「人类视图缩略、模型视图全量」）。
      */
     public static final String KEY_PUSH_TOOL_ERROR = "push_tool_error";
+    /**
+     * 是否把模型的<b>生成过程</b>流式 patch 到聊天窗口（一条消息边写边改）。默认 <b>false</b>。
+     *
+     * <p>关掉后本轮只在收尾时推<b>一条</b>结论（最终正文 + 耗时/花费汇总）：增量文本仍然照常
+     * 攒着，不丢内容，只是不在飞书里逐段刷新。理由是侧边栏/手机屏上一条会被反复改写几十次的
+     * 消息既没可读性，也会持续触发开放平台的 patch 限流（表现为卡片卡在「思考中」）。
+     *
+     * <p>想要旧的"边生成边看"体验就设 true：那时 {@link #KEY_STREAM_THROTTLE_MS} 等节流参数才生效。
+     */
+    public static final String KEY_PUSH_STREAM = "push_stream";
     // 机器人自定义菜单（application.bot.menu_v6）。菜单本身在开发者后台配置，这里只管服务端如何响应。
     public static final String KEY_MENU_ENABLED = "menu_enabled";
     public static final String KEY_MENU_NEW_SESSION_KEYS = "menu_new_session_keys";

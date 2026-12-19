@@ -42,6 +42,8 @@ public final class ImConfig {
     private final boolean shareWebSessions;
     /** 工具单次失败是否单独推卡片；默认 false（口径见 {@link ImDefaults#KEY_PUSH_TOOL_ERROR}）。 */
     private final boolean pushToolError;
+    /** 生成过程是否流式 patch；默认 false（口径见 {@link ImDefaults#KEY_PUSH_STREAM}）。 */
+    private final boolean pushStream;
     private final boolean menuEnabled;
     private final List<String> menuNewSessionKeys;
     private final List<String> menuListSessionKeys;
@@ -78,6 +80,9 @@ public final class ImConfig {
         // 默认不推工具失败：IM 是"人看"的通道，逐条报错会把审批挤下去；
         // 想回到旧行为（每次失败都插一条 danger 卡片）在配置里写 push_tool_error: true。
         this.pushToolError = bool(m, ImDefaults.KEY_PUSH_TOOL_ERROR, false);
+        // 默认不流式：飞书侧边栏里一条被反复改写几十次的消息没有可读性，还持续吃 patch 限流；
+        // 增量文本仍会在收尾时作为一条完整结论推出，内容不丢。
+        this.pushStream = bool(m, ImDefaults.KEY_PUSH_STREAM, false);
         // 菜单默认开：菜单项在开发者后台配置，服务端不认 event_key 时也只是记一行 debug，
         // 关掉它反而会让"已配好菜单但服务端不响应"这种最难排的情况静默发生。
         this.menuEnabled = bool(m, ImDefaults.KEY_MENU_ENABLED, true);
@@ -237,6 +242,11 @@ public final class ImConfig {
         return pushToolError;
     }
 
+    /** 生成过程是否流式 patch 到聊天窗口（默认 false：只在收尾推一条结论，增量文本不丢）。 */
+    public boolean pushStream() {
+        return pushStream;
+    }
+
     /** 是否响应机器人自定义菜单事件。 */
     public boolean menuEnabled() {
         return menuEnabled;
@@ -278,6 +288,35 @@ public final class ImConfig {
     private static boolean containsIgnoreCase(List<String> l, String k) {
         for (String s : l) if (s != null && s.trim().equalsIgnoreCase(k)) return true;
         return false;
+    }
+
+    /**
+     * 这个人（open_id）能不能在<b>私聊侧</b>驱动机器人。
+     *
+     * <p><b>为什么契约层要有这个方法</b>：SDK 的 {@code PolicyGate.evaluate} 只作用于
+     * {@code NormalizedMessage}，也就是<b>只拦消息入站</b>。而菜单事件
+     * （{@code application.bot.menu_v6}）是我们反射直插 dispatcher 拿到的，
+     * <b>完全不过 PolicyGate</b> —— 于是 {@code dm_mode=allowlist} 时会出现"消息被拦、
+     * 菜单却能驱动"的口径分裂：名单外的人点一下菜单，机器人照样主动私聊他一条回执。
+     * 这比菜单不响应严重，所以判定口径必须由契约层统一给出，供宿主在菜单路径上自己执行。
+     *
+     * <p>取值语义与 SDK 对齐（{@code PolicyGate} 常量池实测只有 allowlist/disabled 两个分支，
+     * 其余含 open/未配置一律放行）：
+     * <ul>
+     *   <li>{@code disabled} → 谁都拦；</li>
+     *   <li>{@code allowlist} → 必须在 {@code dm_allowlist} 里（名单为空时也全拦：
+     *       选了白名单模式却没填人，放行等于白名单形同虚设）；</li>
+     *   <li>其余（open/空/拼错） → 放行，与 SDK 的 default 分支一致。</li>
+     * </ul>
+     *
+     * @param openId 操作人 open_id（{@code ou_…}）
+     */
+    public boolean dmAllowed(String openId) {
+        String mode = dmMode == null ? "" : dmMode.trim().toLowerCase();
+        if (mode.equals("disabled")) return false;
+        if (!mode.equals("allowlist")) return true;
+        if (dmAllowlist.isEmpty()) return false;
+        return containsIgnoreCase(dmAllowlist, openId);
     }
 
     /** 网页管理台基址；空串表示"由宿主按本机端口拼"。 */

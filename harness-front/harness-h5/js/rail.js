@@ -32,7 +32,7 @@ import { foldAllProcess, setFold } from './fold.js';
 import { loadPage } from './history.js';
 import { paintPager } from './pager.js';
 import { esc } from './md.js';
-import { goBottom, syncJumpBtn } from './scroll.js';
+import { goBottom, stopSettle, syncJumpBtn } from './scroll.js';
 import { api, state, streamEl } from './state.js';
 import { addNote } from './turn.js';
 
@@ -467,6 +467,10 @@ function focusNode(node, keepBottom) {
   // 跳看历史 = 用户接管滚动，否则正在贴底的 pump 会把画面立刻拽回最新回复；
   // 只有"跳到最后且已到底"才保持贴底，让新内容继续跟着走。
   state.pinned = !!keepBottom && top >= max - 2;
+  /* 跳看之前必须终止贴底沉降：js/scroll.js 的沉降期内 scroll 一律不改 pinned
+   * （那是为了不被滚动锚定/高度铺开的夹回误判成"用户上翻"），若这里不显式交还，
+   * 刚定位好的那一轮会被下一步的 goBottom 拽回底部，且最长拖满整个沉降窗口。 */
+  stopSettle();
   streamEl.scrollTop = top;
   state.lastSetTop = top;        // 复用回声机制，别被 scroll 监听判成用户上翻
   syncJumpBtn();

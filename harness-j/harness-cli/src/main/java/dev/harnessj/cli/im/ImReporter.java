@@ -18,11 +18,16 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>推什么、不推什么，口径来自设计文档 §2.4「人类视图缩略、模型视图全量」：
  * <ul>
- *   <li>推：审批/提问（要人动手）、运行级异常、最终回答（流式 + 一轮汇总）；</li>
- *   <li>不推：思考过程、成功的工具调用原文、<b>单次工具失败的独立卡片</b>（{@code push_tool_error}
- *       默认 false）、上下文水位——这些是排障材料，属于页面/日志的职责，
- *       发到群里只会把真正要看的审批挤下去。</li>
+ *   <li>推：审批/提问（要人动手）、运行级异常、<b>一轮结束时的最终结论</b>（正文 + 耗时/花费汇总）；</li>
+ *   <li>不推：思考过程、成功的工具调用原文、<b>生成过程的逐段刷新</b>（{@code push_stream} 默认 false）、
+ *       <b>单次工具失败的独立卡片</b>（{@code push_tool_error} 默认 false）、上下文水位——
+ *       这些是排障材料，属于页面/日志的职责，发到群里只会把真正要看的审批挤下去。</li>
  * </ul>
+ *
+ * <p><b>默认形态：过程静默、结论必达</b>。{@code push_stream=false} 时 {@link #onText} 只把增量
+ * 攒进 {@link #buffers}、不开流式句柄（连「已收到，正在处理…」占位卡片都不发），到
+ * {@link #onRunDone} 一次性推一条完整结论。代价是发完消息到出结论之间聊天窗口毫无动静，
+ * 长任务可能静默数分钟——这是明确选的取舍（过程刷屏比等待更烦）；判断是否卡住请看日志或 Web 控制台。
  *
  * <p><b>只服务 IM 发起过的会话</b>：事件带 sessionId，本类经 chatOf 反查 chatId；查不到就静默跳过。
  * 否则会出现"在网页上跑任务，结果飞书群里莫名收到推送"（人没订阅过，这是骚扰，也泄露内容）。
@@ -53,8 +58,11 @@ public final class ImReporter {
         bus.subscribe(Events.PermissionResolved.class, bridge::onPermissionResolved);
         bus.subscribe(Events.QuestionReplied.class, bridge::onQuestionReplied);
         bus.subscribe(Events.ErrorOccurred.class, this::onError);
-        log.info("IM Reporter 已挂载（审批/提问/运行异常/最终回答会推送到已绑定的会话；单次工具失败默认不推，"
-                + "如需恢复请配 {}=true）", ImDefaults.KEY_PUSH_TOOL_ERROR);
+        log.info("IM Reporter 已挂载：审批/提问/运行异常照常推；本轮结论{}；单次工具失败{}",
+                bridge.config().pushStream()
+                        ? "以流式逐段刷新（" + ImDefaults.KEY_PUSH_STREAM + "=true）"
+                        : "在结束时一次性推送、生成过程不推（配 " + ImDefaults.KEY_PUSH_STREAM + "=true 可恢复流式）",
+                bridge.config().pushToolError() ? "也会单独推一条卡片" : "默认不推");
     }
 
     // ---------- 流式输出 ----------
@@ -65,6 +73,9 @@ public final class ImReporter {
         String chatId = bridge.chatOf(sid);
         if (chatId == null) return;
         buffers.computeIfAbsent(sid, k -> new StringBuilder()).append(e.text() == null ? "" : e.text());
+        // 非流式：只攒文本，不开句柄也不 append —— 本轮一条消息都不会进聊天窗口，
+        // 由 RunDone 一次性推完整结论（含"已收到，正在处理…"占位卡片也不出现）。
+        if (!bridge.config().pushStream()) return;
         // 一轮只在第一条增量时开句柄：避免每个 delta 都发一条消息（飞书会限流，群里也是刷屏）。
         ImChannel.ImReply r = turns.get(sid);
         if (r == null) {
@@ -84,19 +95,19 @@ public final class ImReporter {
             return;
         }
         String summary = summary(e);
+        String text = buf == null || buf.length() == 0 ? null : buf.toString();
         if (r != null) {
-            // 定稿用引擎给出的最终文本（若可得），否则退回累计增量；再补一行耗时/花费汇总。
-            String finalText = buf == null || buf.length() == 0 ? null : buf.toString();
+            // 流式定稿：用累计增量（若可得）补一行耗时/花费汇总，原地改写那条卡片。
             try {
-                r.finish(joinNonBlank(finalText, summary));
+                r.finish(joinNonBlank(text, summary));
             } catch (Throwable bad) {
                 log.debug("IM 流式收尾失败 sid={}: {}", sid, bad.getMessage());
             }
-            turns.remove(sid);
-        } else if (buf != null && buf.length() > 0) {
-            bridge.sendMarkdown(sid, summary);   // 有正文时汇总单独一条，别把答案吞了
-        } else if (bridge.verbose()) {
-            bridge.sendMarkdown(sid, summary);
+        } else {
+            // 没有句柄的两种情形都走这里：① 非流式（默认）；② 开了流式但句柄没建起来
+            //（通道异常）。必须保证"一定有一条消息"——模型没吐正文时退推汇总，
+            // 否则表现为"在飞书发了话，半天毫无反应"。
+            bridge.sendMarkdown(sid, text == null ? summary : joinNonBlank(text, summary));
         }
     }
 

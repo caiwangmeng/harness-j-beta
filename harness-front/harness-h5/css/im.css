@@ -17,7 +17,11 @@
 #app {
   display: flex;
   flex-direction: row;
+  /* dvh 优先：飞书侧边栏/手机 webview 里 100vh 是"地址栏收起后的大视口"，
+     会比可见区域高出几十到一百多像素，表现为底部内容被切且滚不动。
+     写两行是为了给不支持 dvh 的旧内核留 100vh 兜底（后写覆盖前写）。 */
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -28,11 +32,18 @@
   border-right: 1px solid var(--border);
   background: var(--panel);
   padding: 10px 10px 14px;
+  /* #left 自身也是 column flex + overflow-y:auto 的滚动容器：
+     min-height:0 配合媒体查询里的 max-height 才能真正滚起来；
+     直接子项一律不许被压扁，否则 chat 一多/开发者信息一长就是同样的"滚不动"。 */
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
+#left > * { flex: 0 0 auto; }
 .brand {
   font-weight: 650;
   font-size: 13.5px;
@@ -77,6 +88,9 @@
   display: flex;
   align-items: flex-start;
   gap: 6px;
+  /* 同 .sess：column flex 的子项默认 shrink=1，chat 一多就被压扁而不是把
+     #left 撑到溢出，侧边栏里 chat 列表就再也滚不动了。 */
+  flex: 0 0 auto;
   text-align: left;
   border: 1px solid var(--border);
   background: var(--panel2);
@@ -142,6 +156,12 @@
 #right {
   flex: 1 1 auto;
   min-width: 0;
+  /* min-height:0 是这条滚动链的命门：flex item 的 min-height 默认 auto，
+     子容器（.sessions）不肯收缩到内容高度以下 → 溢出的是 #right 自己，
+     而滚动条却挂在 .sessions 上，永远不出现在可视区里，表现为"列表滚不动"。
+     overflow:hidden 是第二道保险：万一某个子项没被 flex 收住，也不至于顶穿 #app。 */
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -178,7 +198,24 @@
 .bar button:hover { border-color: var(--accent); color: var(--accent); }
 .bar button.pri { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 
-.sessions { flex: 1 1 auto; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.sessions {
+  flex: 1 1 auto;
+  /* 同 #right：不加这行，.sessions 会被自己的内容顶高，滚动条落在可视区外。 */
+  min-height: 0;
+  overflow-y: auto;
+  /* 侧边栏里惯性滚动 + 滚到底不穿透到外层（#app 是 overflow:hidden，
+     穿透一下就把整页拽偏且回不来，iOS 上尤其明显）。 */
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+/* 总闸：.sessions 的直接子项（.curchat/.hist/.cnt/.sess/.empty）一律不许被压扁。
+   单给 .sess 加是不够的 —— 少一条，顶部那条 chat 提示行就会被挤扁，
+   容器照样不溢出、滚动条照样不出来。 */
+.sessions > * { flex: 0 0 auto; }
 .curchat {
   font-size: 11.5px;
   color: var(--dim);
@@ -190,6 +227,10 @@
 .curchat b { color: var(--text); font-family: var(--mono); font-size: 11px; }
 .curchat.warn { color: var(--warn); border-color: var(--warn-line, var(--warn)); background: var(--warn-bg); }
 .cnt { font-size: 10.5px; color: var(--faint); padding: 0 2px; }
+/* 空态：im.js 会塞一个 div.empty，但本页刻意不引 stream.css（那是聊天控制台专用），
+   所以这里自带一份 —— 少了它，"还没有会话"就是一行贴顶的裸文字，
+   而且没有 flex:0 0 auto 时会跟着被压扁。 */
+.empty { flex: 0 0 auto; text-align: center; padding: 26px 10px; font-size: 12px; color: var(--dim); }
 
 .hist { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 2px; }
 .hlb { font-size: 10.5px; color: var(--faint); }
@@ -218,6 +259,10 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  /* flex-shrink:0 必须显式给：.sessions 是 column flex 容器，子项默认 shrink=1，
+     于是卡片会被"压扁到刚好塞进容器"而不是把容器撑到溢出 —— 结果和 min-height:0
+     那个坑一样：滚不动，而且标题/按钮行还会被挤变形。 */
+  flex: 0 0 auto;
 }
 .sess.current { border-color: var(--accent); background: var(--accent-soft-bg); }
 .sess.busy { border-left: 3px solid var(--accent); }

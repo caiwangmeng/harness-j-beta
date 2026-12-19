@@ -458,14 +458,16 @@ public final class ImBridge implements ImHost {
         return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
     }
 
-    /** 会话显示名：用户命名 &gt; 引擎标题 &gt; 会话 id。 */
+    /**
+     * 会话显示名：引擎标题 &gt; IM 别名 &gt; 会话 id（口径与 Web 管理台共用
+     * {@link ImView#displayTitle}，两处不一致就会有一端"改名看不到"）。
+     *
+     * <p>旧优先级是别名优先，会把 PC 端 {@code /api/rename}（只写引擎标题）的改名遮蔽掉。
+     */
     private String label(String sessionId, int max) {
         if (sessionId == null || sessionId.isBlank()) return "无";
-        String n = bindings.nameOf(sessionId);
-        if (n == null || n.isBlank()) {
-            Session s = store.session(sessionId).orElse(null);
-            n = s == null || s.title() == null || s.title().isBlank() ? sessionId : s.title();
-        }
+        String n = ImView.displayTitle(store.session(sessionId).orElse(null),
+                bindings.nameOf(sessionId), sessionId);
         return ImView.oneLine(n, max);
     }
 
@@ -564,12 +566,26 @@ public final class ImBridge implements ImHost {
                 log.warn("IM 菜单事件缺少操作人 open_id，忽略 event={}", eventKey);
                 return;
             }
+            // 菜单事件是反射注入 dispatcher 拿到的，<b>不经过 SDK 的 PolicyGate</b>
+            //（PolicyGate.evaluate 只作用于 NormalizedMessage，即只拦消息入站）。
+            // 所以 dm_mode/dm_allowlist 必须在这里自己判：否则 dm_mode=allowlist 时，
+            // 名单外的人点一下菜单就能驱动机器人、并收到一条主动私聊 —— 比菜单不响应严重得多。
+            if (!cfg.dmAllowed(operatorId)) {
+                log.info("IM 菜单事件 operator={} 未被 dm_mode/dm_allowlist 放行，忽略 event={}",
+                        ImBindings.briefId(operatorId), eventKey);
+                return;
+            }
             String group = cfg.menuGroup(eventKey);
             String target = bindings.menuTarget(operatorId);
             if (target == null || target.isBlank()) {
-                // 这个人从没私聊过机器人（dm_allowlist 之外或首次使用）：没有可投的单聊，
-                // 也不能拿群 id 顶上 —— 群里的菜单事件根本不存在，出现这种组合说明数据可疑。
-                log.info("IM 菜单事件无可投递的单聊 operator={} event={}（请先在单聊里发一句话）",
+                // 这个人从没私聊过机器人：menuTarget 解析不到单聊 chat_id。
+                // 飞书出站支持 receive_id_type=open_id 直发单聊（ou_ 前缀，实测见
+                // OutboundRouting 常量池），所以这里直接朝 open_id 回一句人话提示，
+                // 而不是继续静默 —— 否则"点了菜单没反应"分不清是没生效还是没学到 chat。
+                // 注意发的是 open_id 单聊、不是群 id（群里不存在菜单事件，
+                // 把会话信息贴进群也是泄露）。
+                reply(operatorId, "这条单聊还没学到你的会话绑定 —— 先发一句 `/sessions`（或任意消息），再点菜单就能用了。");
+                log.info("IM 菜单事件无可投递的单聊 operator={} event={}，已回执引导提示",
                         ImBindings.briefId(operatorId), eventKey);
                 return;
             }

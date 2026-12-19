@@ -160,6 +160,54 @@ class ImConsoleTest {
         assertEquals("他说\"好\"的\n第二行 <b>", r.path("sessions").get(0).path("title").asText());
     }
 
+    /**
+     * 会话显示名必须以<b>引擎标题</b>为准，IM 别名只兜底。
+     *
+     * <p>回归用例：曾经四处渲染都写成「别名优先」，而两条改名入口并不对称——
+     * PC 端 {@code /api/rename} 只写 {@code store.setTitle}，飞书侧才写别名表。
+     * 结果只要某条会话在飞书里改过一次名，别名就永远把 PC 端后续改名遮蔽掉，
+     * 症状是"页面改了名、飞书管理台不动"（而飞书→页面方向因为双写看着正常，像单向同步）。
+     */
+    @Test
+    void titleWinsOverImAlias() {
+        // ① 引擎有用户标题 → 用标题，别名不得遮蔽（本 bug 的正体）
+        assertEquals("PC改的名", ImView.displayTitle(sess("s1", "PC改的名"), "飞书里的旧名", "s1"));
+        // ② 仍是默认标题 = 用户从没改过 → 别名才是有效信息，不能让 "new session" 顶上
+        assertEquals("飞书起的名", ImView.displayTitle(sess("s2", "new session"), "飞书起的名", "s2"));
+        // ③ 没别名也没标题 → 退回 id，页面不能出现空标题
+        assertEquals("s3", ImView.displayTitle(sess("s3", "   "), "", "s3"));
+        // ④ 会话已被删（引擎查不到）→ 只剩别名可显示，这是使用史横条里 gone 条目的形态
+        assertEquals("曾经的名字", ImView.displayTitle(null, "曾经的名字", "s4"));
+        assertEquals("s5", ImView.displayTitle(null, null, "s5"));
+    }
+
+    /** 同一条会话：PC 端改名后，管理台接口返回的 label 必须跟着变（不能停在旧别名上）。 */
+    @Test
+    void renameFromWebReflectsInConsoleLabel() throws Exception {
+        SessionStore store = new InMemorySessionStore();
+        store.create("fs-rename", "/tmp", "mock");
+        ImMount m = emptyMount(store);
+        m.bindings().setName("fs-rename", "飞书旧名");      // 模拟"曾在飞书里改过名"，别名落表
+        assertEquals("飞书旧名", labelOf(m, "fs-rename"), "默认标题阶段应显示别名");
+
+        JsonNode r = node(m.consoleAction(M.createObjectNode()
+                .put("action", "rename").put("session", "fs-rename").put("name", "页面新名")));
+        assertTrue(r.path("ok").asBoolean());
+        assertEquals("页面新名", labelOf(m, "fs-rename"),
+                "页面改名必须立刻反映到 label——别名优先就会把它吞掉");
+    }
+
+    private static dev.harnessj.store.Session sess(String id, String title) {
+        return dev.harnessj.store.Session.create(id, "/tmp", "mock").withTitle(title);
+    }
+
+    private static String labelOf(ImMount m, String sid) throws Exception {
+        for (JsonNode s : node(m.consoleOverview()).path("sessions")) {
+            if (sid.equals(s.path("id").asText())) return s.path("label").asText();
+        }
+        throw new AssertionError("管理台列表里没有这条会话: " + sid);
+    }
+
     /** 未接入时所有"要动通道"的动作必须返回错误文案，而不是静默成功 —— 静默是最坏的失败形态。 */
     @Test
     void actionsReportUnavailableWithoutChannel() throws Exception {

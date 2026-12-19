@@ -628,9 +628,19 @@ enableThinking，建议改选项模式）、成本货币字段单位、`TestCase
 ### 8.5 已支持能力
 
 入站：自由文本（新任务/运行中注入）、`/help` `/status` `/sessions`（别名 `/ls` `/list`） `/history [n]` `/switch` `/new` `/console`（别名 `/web` `/im`） `/stop` `/thinking` `/dir` `/pending` `/approve` `/reject` `/answer` `/rename` `/compact`。
-出站：审批卡片（once/always/reject + 倒计时）、提问卡片（多题逐题 `answerNext`）、运行异常、最终回答（`CardStreamController` 流式 patch 同一条消息）、一轮汇总（stopReason 含 error/abort/overflow 时打 ⚠️）；审批另有 45s `snapshot` 兜底轮询（事件只推一次，错过即挂到超时）。
+出站：审批卡片（once/always/reject + 倒计时）、提问卡片（多题逐题 `answerNext`）、运行异常、**一轮结束时的一条结论**（正文 + 耗时/花费汇总；stopReason 含 error/abort/overflow 时打 ⚠️）；审批另有 45s `snapshot` 兜底轮询（事件只推一次，错过即挂到超时）。
 
-单次工具调用失败**默认不单独推卡片**（`push_tool_error=false`，2026-12-20）：探索型任务里模型多半自己就重试掉了，逐条 danger 卡片会把真正要动手的审批/提问顶出屏幕，违背 §2.4「人类视图缩略、模型视图全量」。失败细节并不丢——仍进 Web 端、trace 与模型上下文；运行级异常另有独立卡片。恢复旧行为：`self/feishu/feishu_config.json` 写 `"push_tool_error": true`。落点在 `ImReporter.onToolDone`（EventBus 订阅者，与 `TerminalReporter` 平级，引擎不感知）。
+**过程静默、结论必达**（2026-12-20，两项默认值都改成不推）：
+- `push_stream=false`：生成过程不流式 patch，连 `stream_initial_text`「🤔 已收到，正在处理…」占位卡片也不发；增量文本仍攒在 `ImReporter.buffers`，`RunDone` 时作为**一条**完整消息发出（超长由 `FeishuChannel` 按行分片，不截断）。代价是发消息到出结论之间聊天窗口无动静，长任务可能静默数分钟——判断卡住请看日志或 Web 控制台。设 true 恢复旧的逐段改写（`stream_throttle_*` 那组参数届时才生效）。
+- `push_tool_error=false`：单次工具调用失败不单独插 danger 卡片。探索型任务里模型多半自己就重试掉了，逐条推会把真正要动手的审批/提问顶出屏幕，违背 §2.4「人类视图缩略、模型视图全量」。失败细节仍进 Web 端、trace 与模型上下文；运行级异常另有独立卡片。
+
+落点都在 `ImReporter`（EventBus 订阅者，与 `TerminalReporter` 平级，引擎不感知）。结论送达有保障：`AgentEngine` 对 `RunDone` 做了兜底补发（正常尾部发一次，收尾链路再抛时补发一次），不存在"整轮静默"。
+
+### 8.5.0.1 会话显示名的唯一事实源 = 引擎 `session.title`
+
+两条改名入口原本不对称：`/api/rename`（PC 端）**只写** `store.setTitle`；`ImBridge.rename`（飞书端）**双写**别名表 `ImBindings.name.*` + 引擎标题。而管理台四处渲染一度都写成「别名优先」，于是只要某条会话在飞书里改过一次名，那条旧别名就会永久遮蔽 PC 端后续改名——症状是"页面改了名、飞书不动"，反方向因双写看着正常，像单向同步。
+
+现在统一走 `ImView.displayTitle(session, alias, fallback)`：**有效 title → IM 别名 → 会话 id**。title 可以当事实源，因为引擎自动命名（`AgentEngine.autoTitleFromFirstMessage`）只在标题仍是 `StoreDefaults.DEF_SESSION_TITLE` 时触发，不会覆盖用户改名；别名则退为兜底（会话已删/标题为空时仍显示得出人起的名字，不会退化成一串裸 id）。回归用例见 `ImConsoleTest.titleWinsOverImAlias` 与 `renameFromWebReflectsInConsoleLabel`。
 
 ### 8.5.1 会话入口三件套（对齐 aily 体验，2026-12-19）
 
