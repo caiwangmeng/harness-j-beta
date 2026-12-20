@@ -30,6 +30,11 @@ public final class ImDefaults {
     public static final String KEY_HISTORY_TURNS = "history_turns";
     public static final String KEY_SESSION_LIST_LIMIT = "session_list_limit";
     public static final String KEY_PENDING_POLL_SECONDS = "pending_poll_seconds";
+    /**
+     * 长连接活性看门狗的告警阈值（秒）：连续这么久<b>没有任何入站事件</b>且
+     * SDK 心跳循环已停，才打一条 WARN。0=关闭看门狗。
+     */
+    public static final String KEY_WATCHDOG_STALE_SECONDS = "watchdog_stale_seconds";
     public static final String KEY_TEXT_CHUNK_CHARS = "text_chunk_chars";
     public static final String KEY_STREAM_THROTTLE_MS = "stream_throttle_ms";
     public static final String KEY_STREAM_THROTTLE_CHARS = "stream_throttle_chars";
@@ -96,6 +101,15 @@ public final class ImDefaults {
      * （{@code ApprovalManager} 类注释同义），IM 侧没有 SSE 重连，只能定时扫。
      */
     public static final int DEF_PENDING_POLL_SECONDS = 45;
+    /**
+     * 看门狗阈值默认 900 秒（15 分钟）。
+     *
+     * <p>为什么取这么大：判据是"零入站 + 心跳已停"两个条件<b>同时</b>成立，
+     * 阈值只需大于飞书心跳周期（约 30s）的若干倍即可确诊假死；再放大是为了
+     * 避开"夜间盘挂机"这种真·无人使用的场景——那时心跳仍活，本就不会报，
+     * 但留余量可防 SDK 自己短暂重连窗口被误读成故障。设 0 关闭。
+     */
+    public static final int DEF_WATCHDOG_STALE_SECONDS = 900;
     /** 飞书单条文本上限约 30KB，留足余量给分片与转义。 */
     public static final int DEF_TEXT_CHUNK_CHARS = 3500;
     /** 流式 patch 同一条消息的最小间隔：太密会被开放平台限流（表现为消息卡在「思考中」）。 */

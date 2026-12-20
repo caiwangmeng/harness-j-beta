@@ -163,19 +163,6 @@ public final class ImReporter {
                 .build());
     }
 
-    /** 会话被停止/重置时丢掉半截流式句柄，免得下一条消息写进已结束的卡片。 */
-    public void forget(String sessionId) {
-        ImChannel.ImReply r = turns.remove(sessionId);
-        buffers.remove(sessionId);
-        if (r != null) {
-            try {
-                r.fail("本轮已结束");
-            } catch (Throwable ignored) {
-                r.close();
-            }
-        }
-    }
-
     private static String joinNonBlank(String a, String b) {
         if (a == null || a.isBlank()) return b;
         if (b == null || b.isBlank()) return a;

@@ -152,6 +152,19 @@
 .tip b { color: var(--ink-2); }
 .fresh { font-size: 10px; color: var(--faint); margin-top: auto; }
 
+/* 长连接活性告警条：假活/断开/久无入站三种形态要说清"发生了什么、怎么办"。
+   配色沿用 .badge.warn/.badge.off 那套变量，保持页面里"黄=可疑、红=坏了"的一致语义。 */
+.watch {
+  flex: 0 0 auto;              /* 同 #left 的直接子项：不许被压扁，否则长文案会被挤没 */
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+.watch.warn { color: var(--warn); border: 1px solid var(--warn-line, var(--warn)); background: var(--warn-bg); }
+.watch.bad { color: var(--err); border: 1px solid var(--err-line, var(--err)); background: var(--err-bg); }
+
 /* ---------------- 右栏 ---------------- */
 #right {
   flex: 1 1 auto;

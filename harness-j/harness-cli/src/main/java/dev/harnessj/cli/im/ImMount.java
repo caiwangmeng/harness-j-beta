@@ -319,19 +319,43 @@ public final class ImMount {
      */
     private void startPoller(ImBridge br, ImConfig cfg) {
         int seconds = cfg.pendingPollSeconds();
-        if (seconds <= 0) {
-            log.debug("IM 待办轮询已关闭（pending_poll_seconds<=0）");
+        int stale = cfg.watchdogStaleSeconds();
+        // 两件事共用这条线程，但开关各自独立：关掉待办轮询不该顺带把活性看门狗也关掉
+        //（本次故障要的正是看门狗）。节拍取两者里更紧的那个，且不低于 15 秒免得空转。
+        int tickCandidate = seconds <= 0 ? Integer.MAX_VALUE : seconds;
+        if (stale > 0) tickCandidate = Math.min(tickCandidate, Math.max(15, stale / 4));
+        if (tickCandidate == Integer.MAX_VALUE) {
+            log.debug("IM 待办轮询与活性看门狗均已关闭（pending_poll_seconds<=0 且 watchdog_stale_seconds<=0）");
             return;
         }
+        final int tick = tickCandidate;          // lambda 里要用，必须 effectively final
+        final int pendingEvery = seconds;
+        // 初值取当下：与原实现"先睡一个周期再跑"的语义一致（首轮不立刻扫 snapshot）。
+        // 用 AtomicLong 而非局部变量：它要在 lambda 里被改写。
+        final java.util.concurrent.atomic.AtomicLong lastPendingAt =
+                new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
         poller = Thread.ofVirtual().name("h-im-poll").start(() -> {
             while (!stopped) {
                 try {
-                    Thread.sleep(seconds * 1000L);
+                    Thread.sleep(tick * 1000L);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     return;
                 }
                 if (stopped) return;
+                long now = System.currentTimeMillis();
+                // 活性检查独立于待办轮询执行，且排在前面：它比补推更"该出声"，
+                // 不能被后者的异常带偏，也不该因为待办关掉而不跑。
+                try {
+                    br.checkLiveness();
+                } catch (Throwable t) {
+                    log.debug("IM 活性检查异常（继续下一轮）: {}", t.toString());
+                }
+                if (pendingEvery <= 0) continue;   // 只看门狗开着时不跑待办补推
+                // 待办补推要按<b>它自己</b>的节拍走：上面那个 tick 是为了迁就看门狗而取的最小值，
+                // 直接拿它当待办周期会让 snapshot 被高频扫描（pending=600s、stale=60s 时快 40 倍）。
+                if (now - lastPendingAt.get() < pendingEvery * 1000L) continue;
+                lastPendingAt.set(now);
                 try {
                     br.pollPending();
                 } catch (Throwable t) {

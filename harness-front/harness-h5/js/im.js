@@ -75,9 +75,17 @@ const chatOf = (c) => (DATA.chats || []).find((x) => x.chat === c) || null;
 function renderMeta() {
   const m = DATA.meta || {};
   const connected = m.connected === 'true';
+  // SDK 说"还连着"、但底层心跳循环停了 = 假活：TCP 挂着，平台侧早已摘掉这条 device_id，
+  // 事件不会再送进来。本次故障就是被这个形态困住——日志一行错误都没有，管理台还显示"已连接"。
+  // heartbeat 读不到（旧版通道/SDK 字段变动）时按 unknown 处理，不能当成故障吓人。
+  const hb = m.heartbeat || '';
+  const zombie = connected && hb === 'false';
   const badge = box('status');
-  badge.textContent = DATA.mounted ? (connected ? '飞书已连接' : '通道已挂载·未连接') : 'IM 未接入';
-  badge.className = 'badge ' + (DATA.mounted && connected ? 'on' : DATA.mounted ? 'warn' : 'off');
+  badge.textContent = !DATA.mounted ? 'IM 未接入'
+    : zombie ? '连接假活·事件不会到达'
+    : connected ? '飞书已连接' : '通道已挂载·未连接';
+  badge.className = 'badge ' + (!DATA.mounted ? 'off'
+    : zombie ? 'off' : connected ? 'on' : 'warn');
   const cv = feishuVersion();
   const vb = box('ver');
   vb.textContent = cv ? '飞书 ' + cv : '浏览器窗口';
@@ -92,9 +100,35 @@ function renderMeta() {
   set('appMode', m.appMode);
   set('base', m.base);
   set('bot', m.bot);
+
+  // ---- 长连接活性（判据与后端 ImLiveness 一致，前端只做翻译） ----
+  set('lastInbound', m.lastInboundAgo || (m.lastInboundMs && m.lastInboundMs !== '0' ? '刚刚' : '本次启动以来无入站'));
+  set('inboundCount', m.inboundCount ? (m.inboundCount + ' 条' + (m.lastInboundKind ? '（最近 ' + m.lastInboundKind + '）' : '')) : '');
+  set('heartbeat', hb === 'true' ? '在跑' : hb === 'false' ? '已停' : hb === 'unknown' ? '读不到' : '');
+  set('reconnectCount', m.reconnectCount);
+  const w = box('watch');
+  if (w) {
+    // 三种要出字的形态：假活（最要紧）、已断开、久无入站。其余留白，别制造噪音。
+    let msg = '', bad = false;
+    if (zombie) {
+      msg = '长连接假活：SDK 仍报已连接，但心跳循环已停 —— 事件不会再送进来，'
+        + '点了菜单/发了消息都会毫无反应，且日志里不会有错误。重启 serve 可恢复'
+        + '（后端刻意不自动重连，避免打断正在跑的任务）。';
+      bad = true;
+    } else if (DATA.mounted && !connected) {
+      msg = '长连接已断开（isConnected=false）：重启 serve 可恢复。';
+      bad = true;
+    } else if (DATA.mounted && connected && m.lastInboundAgo
+      && /^(1[5-9]|[2-9]?\d) (小时|天)/.test(m.lastInboundAgo)) {
+      msg = '已 ' + m.lastInboundAgo + ' 没有任何入站事件。心跳仍在跑，通常只是没人用；'
+        + '若你确实在飞书里点过菜单/发过消息，那就是事件没送达。';
+    }
+    w.textContent = msg;
+    w.className = 'watch' + (msg ? (bad ? ' bad' : ' warn') : ' hidden');
+  }
   box('hint').className = 'hint' + (DATA.mounted && connected ? ' hidden' : '');
   box('hint').textContent = DATA.mounted
-    ? '通道已挂载但长连接没通：看 ~/.harness-j.log 里的「飞书」行（多半是代理或凭据）。'
+    ? '通道已挂载但长连接没通：看 ~/.harness-j/harness.log 里的「飞书」行（多半是代理或凭据）。'
     : 'IM 未接入：本页面仍可搜索/重命名会话（这些是引擎能力），但「切到飞书」「推卡片」需要先在 '
       + 'self/feishu/feishu_config.json 里配好 app_id/app_secret 并重启 serve。';
 }

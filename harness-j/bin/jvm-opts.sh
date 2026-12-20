@@ -42,11 +42,21 @@ unset _rl _RJ
 #   挪出 /tmp 后系统不会再清 → 下面自己按保留天数收，避免无声涨盘。
 # stdout/stderr.encoding：本机 native.encoding 已是 UTF-8，但 nohup 落盘 / LANG=C 场景会变 ANSI，中文转 '?'。
 # user.timezone：与 harness-j-log db 里 sqlite datetime(...,'localtime') 的口径对齐。
-# http.nonProxyHosts：macOS 的 JDK 启动即读系统代理（实测 https.proxyHost=127.0.0.1:7897，
+# http.nonProxyHosts / socksNonProxyHosts：macOS 的 JDK 启动即读系统代理（实测 https.proxyHost=127.0.0.1:7897，
 #   ProxySelector 对 *.aliyuncs.com 返回该代理）。让国内模型网关直连：少一跳、避免代理软件退出后
 #   常驻进程仍拿着旧代理把 LLM 调用全打死；localhost 是防止自调用 /api 被代理。
+#   ★ 两个属性都必须给：它们各管各的协议族，http.nonProxyHosts 对 SOCKS 连接无效。
+#     本机 scutil 同时开了 HTTPSProxy 与 SOCKSProxy（都是 127.0.0.1:7897），JDK 因此还会设
+#     socksProxyHost=127.0.0.1 这个<b>全局</b>属性，任何 raw Socket 连接都会被塞进 SOCKS——
+#     飞书 SDK 的 wss 正是走这条路。实测（JDK 21，连 msg-frontier.feishu.cn:443）：
+#       只给 http.nonProxyHosts   → LOCAL=127.0.0.1（走了 SOCKS）
+#       补上 socksNonProxyHosts   → LOCAL=192.168.18.154（本机网卡，真直连）
+#     旧注释里写"已把 *.feishu.cn 收进白名单"是错的，长连接其实一直挂在代理上。
 # jdk.httpclient.keepalive.timeout：默认 1200s，网关空闲断链后池里留陈旧连接，表现为「首次调用 reset、
 #   重试才成功」，而 RetryPolicy(最多 10 次) 会把它掩盖成偶发慢。
+# 代理例外表（http 与 socks 共用一份，见下方两个 -D）。config/harness.conf 可覆盖，
+# 追加自己的内网域名时要把原有项带上，别整体顶掉 *.feishu.cn / *.aliyuncs.com。
+HARNESS_NON_PROXY_HOSTS="${HARNESS_NON_PROXY_HOSTS:-localhost|127.*|[::1]|*.aliyuncs.com|*.feishu.cn}"
 HARNESS_OPTS_NET=(
   "-Djava.io.tmpdir=$HARNESS_TMP_DIR"
   "-Dorg.sqlite.tmpdir=$HARNESS_TMP_DIR"
@@ -59,7 +69,10 @@ HARNESS_OPTS_NET=(
   #   （实测 ProxySelector 对 open.feishu.cn 返回 127.0.0.1:7897）。常驻 serve 挂着长连接，
   #   一旦代理软件退出/重启，连接就永久断掉，且表现为"飞书没反应"而非报错——与上面
   #   *.aliyuncs.com 是同一条理由，故一并收进白名单。
-  '-Dhttp.nonProxyHosts=localhost|127.*|[::1]|*.aliyuncs.com|*.feishu.cn'
+  # ★ http 与 socks 两个例外表共用同一份字符串：飞书 wss 走的是 raw Socket，只被
+  #   socksNonProxyHosts 管（见上方实测）。漏了它，本条白名单形同虚设。
+  "-Dhttp.nonProxyHosts=$HARNESS_NON_PROXY_HOSTS"
+  "-DsocksNonProxyHosts=$HARNESS_NON_PROXY_HOSTS"
   -Djdk.httpclient.keepalive.timeout=30
 )
 

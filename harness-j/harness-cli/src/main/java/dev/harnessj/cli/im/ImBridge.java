@@ -43,10 +43,11 @@ public final class ImBridge implements ImHost {
     private final ImConfig cfg;
     private final ImBindings bindings;
     private volatile ImChannel channel;
-    /** 是否连"无正文的收尾汇总"也推一条（默认否，避免刷屏）。 */
-    private volatile boolean verbosePush;
     /** serve 报来的网页基址（配置项 web_base_url 优先）；空串表示卡片不放网页按钮。 */
     private volatile String webBase = "";
+
+    /** 长连接活性看门狗（复用待办轮询线程，不另起线程）。阈值 0=关闭，见 ImConfig#watchdogStaleSeconds。 */
+    private final ImLiveness liveness;
 
     /** 已推过审批/提问卡片的 requestId，避免兜底轮询重复推送。 */
     private final Map<String, String> pushedAsks = new ConcurrentHashMap<>();
@@ -61,6 +62,7 @@ public final class ImBridge implements ImHost {
         this.questions = questions;
         this.cfg = cfg;
         this.bindings = bindings;
+        this.liveness = new ImLiveness(cfg.watchdogStaleSeconds());
     }
 
     void attach(ImChannel channel) {
@@ -991,7 +993,40 @@ public final class ImBridge implements ImHost {
         m.put("menuHelp", String.join(" / ", cfg.menuHelpKeys()));
         m.put("listLimit", String.valueOf(cfg.sessionListLimit()));
         m.put("shareWeb", String.valueOf(cfg.shareWebSessions()));
+        // 活性摘要摊到页面上，而不是只进日志：长连接假死时唯一还能打开的就是这个页面
+        //（它走局域网 HTTP，不依赖那条坏掉的 wss）。让人在这里看见"最后一次入站是 3 小时前"，
+        // 比让他去翻服务端日志快得多 —— 本次排障正是缺这份回显才绕了十几轮。
+        ImChannel c = channel;
+        if (c != null) {
+            try {
+                java.util.Map<String, String> lv = c.liveness();
+                // 键名<b>原名透传</b>，不加前缀：管理台 js 就是按 heartbeat/lastInboundMs 这些名字读的，
+                // 改成 liveXxx 会让前后端各说各话（我第一版就踩了，页面永远显示"—"）。
+                // 刻意不搬 "connected" —— 上面已按契约层口径写过一次，值相同，重复覆盖只是噪音。
+                for (String k : new String[]{"lastInboundMs", "sinceStartMs", "lastInboundKind",
+                        "inboundCount", "heartbeat", "everConnected", "reconnecting", "reconnectCount"}) {
+                    String v = lv.get(k);
+                    if (v != null && !v.isEmpty()) m.put(k, v);
+                }
+                long lastMs = parseLong(lv.get("lastInboundMs"));
+                if (lastMs > 0) {
+                    m.put("lastInboundAgo", ImLiveness.ago(System.currentTimeMillis() - lastMs));
+                } else if ("true".equals(lv.get("connected"))) {
+                    m.put("lastInboundAgo", "本次启动以来无入站");
+                }
+            } catch (Throwable ignored) {
+                // 活性只是锦上添花：读不到就不显示，绝不能让它把管理台接口整体打挂
+            }
+        }
         return m;
+    }
+
+    private static long parseLong(String s) {
+        try {
+            return s == null || s.isBlank() ? 0L : Long.parseLong(s.trim());
+        } catch (NumberFormatException bad) {
+            return 0L;
+        }
     }
 
     private static String nullToEmpty(String s) {
@@ -1089,14 +1124,6 @@ public final class ImBridge implements ImHost {
      */
     String chatOf(String sessionId) {
         return sessionId == null ? null : bindings.chatOf(sessionId);
-    }
-
-    boolean verbose() {
-        return verbosePush;
-    }
-
-    void setVerbose(boolean v) {
-        this.verbosePush = v;
     }
 
     /** 本通道当前绑定的 chat 列表（网页管理台的左栏：谁在用哪条会话）。 */
@@ -1241,6 +1268,37 @@ public final class ImBridge implements ImHost {
     @Override
     public void onPendingRefresh() {
         pollPending();
+    }
+
+    /**
+     * 长连接活性检查（看门狗），由 {@code ImMount} 的轮询线程<b>每轮独立调用</b>。
+     *
+     * <p>刻意不放进 {@link #pollPending()}：那里第一行是 {@code if (!isConnected()) return}，
+     * 而"SDK 已承认断开"恰恰是最该报警的一种，会被那句直接跳过；另外待办轮询有自己的开关
+     * （{@code pending_poll_seconds<=0} 时线程压根不起），两个功能不该互相绑死。
+     *
+     * <p>为什么需要它：飞书长连接会<b>假活</b>——TCP 挂着、{@code isConnected()} 恒 true，
+     * 但平台侧早把这条 device_id 摘了，于是菜单点了没反应、消息发进来也无响应，
+     * 而日志里<b>一行错误都没有</b>。本次排障就是被这个静默困住，一度误判成"后台没订阅"。
+     *
+     * <p>分级判据在 {@link ImLiveness}（那里说清为什么单看零入站会误报夜间盘、
+     * 单看 isConnected 又永远发现不了）。这里<b>不做自动重连</b>：serve 上可能正跑长任务，
+     * 重启通道会打断进行中的 run 与卡片流，重连交给人。
+     */
+    void checkLiveness() {
+        if (liveness.disabled()) return;
+        ImChannel c = channel;
+        if (c == null) return;
+        ImLiveness.Verdict v;
+        try {
+            v = liveness.judge(c.liveness(), System.currentTimeMillis());
+        } catch (Throwable bad) {
+            log.debug("IM 活性检查异常（忽略，不影响收发）: {}", brief(bad));
+            return;
+        }
+        if (!liveness.shouldWarn(v, System.currentTimeMillis())) return;
+        log.warn("IM 长连接可能已失效（{}）：{}。阈值 {} 秒；恢复办法是重启 serve（本进程刻意不自动重连）",
+                v.level(), v.detail(), liveness.staleSeconds());
     }
 
     /**

@@ -58,6 +58,25 @@ public interface ImChannel extends AutoCloseable {
         return name() + (isConnected() ? " 已连接" : " 未连接");
     }
 
+    /**
+     * 连接<b>活性</b>快照（看门狗与网页管理台用）。空表=该通道不提供。
+     *
+     * <p>为什么不能只用 {@link #isConnected()}：实测长连接会<b>假活</b>——TCP 仍 Established、
+     * 平台侧早已把我们这条 device_id 摘掉，于是 {@code isConnected()} 恒 true，而事件一条不进
+     * （现象是"菜单点了、消息发了都毫无反应"，日志里连一行错误都没有）。
+     * 所以活性要看<b>两个正交信号</b>：
+     * <ul>
+     *   <li>{@code lastInboundMs}：最后一次<b>任何</b>入站事件（含被策略拒绝的）的时间，
+     *       0=本次启动以来从没收到；</li>
+     *   <li>{@code heartbeat}：底层心跳循环是否还在跑（{@code true/false/unknown}）。</li>
+     * </ul>
+     * "零入站 + 心跳在跑"＝只是没人用（不该报警）；"零入站 + 心跳已停"＝假死（该报警）。
+     * 只看前者会夜间盘误报，只看后者永远不会发现——两个都得给宿主。
+     */
+    default java.util.Map<String, String> liveness() {
+        return java.util.Map.of();
+    }
+
     @Override
     void close();
 

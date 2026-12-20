@@ -47,6 +47,16 @@ public final class FeishuChannel implements ImChannel {
     /** 宿主回调：start 时记住，供 SDK 回调 lambda 使用。 */
     private volatile ImHost host;
     /**
+     * 最后一次<b>任何</b>入站事件的毫秒时间戳（0=本次启动以来从没收到），供看门狗判活性。
+     *
+     * <p>打点刻意放在各 handler 的<b>第一行</b>，且在 reject 上也打：
+     * 被策略拒绝的消息同样是"飞书把事件送到我们手上"的铁证。少记这一条，
+     * 白名单挡了人会被误判成连接假死——这正是本次要修的那类误报。
+     */
+    private final java.util.concurrent.atomic.AtomicLong lastInboundAt = new java.util.concurrent.atomic.AtomicLong(0L);
+    /** 入站事件累计条数（分消息/菜单/卡片/拒绝，用于区分"完全没事件"与"只有事件没回复"）。 */
+    private final java.util.concurrent.atomic.AtomicLong inboundCount = new java.util.concurrent.atomic.AtomicLong(0L);
+    /**
      * 已确认为<b>单聊</b>的 chat_id（从入站消息的 chatType 学到，容量封顶防常驻进程长胖）。
      *
      * <p>卡片回调事件体里没有 chatType，实现层无法自己判断这条 chat 是群还是单聊。
@@ -119,9 +129,15 @@ public final class FeishuChannel implements ImChannel {
 
         c.<NormalizedMessage>on("message", ev -> onMessage(c, ev));
         c.<CardActionEvent>on("cardAction", this::onCardAction);
-        c.<RejectEvent>on("reject", ev -> log.info("飞书入站被策略拒绝 reason={} chat={} sender={}",
-                ev.getReason(), ImInboundUtil.shortId(ev.getChatId()), ImInboundUtil.shortId(ev.getSenderId())));
+        // reject 也要 markInbound：被策略挡掉的消息同样是"飞书把事件送到了我们手上"的证据。
+        // 漏了这一条，dm_allowlist 挡住别人就会被看门狗误判成连接假死。
+        c.<RejectEvent>on("reject", ev -> {
+            markInbound("reject");
+            log.info("飞书入站被策略拒绝 reason={} chat={} sender={}",
+                    ev.getReason(), ImInboundUtil.shortId(ev.getChatId()), ImInboundUtil.shortId(ev.getSenderId()));
+        });
         c.<ChannelErrorEvent>on("error", ev -> {
+            markInbound("error");
             ImHost h = host;
             log.warn("飞书通道事件异常 event={}", ev.getEventName());
             if (h != null) h.onChannelError("event:" + ev.getEventName(), ev.getError());
@@ -144,6 +160,7 @@ public final class FeishuChannel implements ImChannel {
 
     /** 入站消息 → 契约层归一对象 → 宿主。SDK 已按 policy 过滤，这里只做形状转换。 */
     private void onMessage(LarkChannel c, NormalizedMessage m) {
+        markInbound("message");
         ImHost h = host;
         if (h == null) return;
         try {
@@ -194,6 +211,7 @@ public final class FeishuChannel implements ImChannel {
      * 所以宿主拿 open_id 当投递目标也能把卡片发进那条单聊 —— 不必先有 chat 映射。
      */
     private void onMenuEvent(String openId, String eventKey) {
+        markInbound("menu");
         ImHost h = host;
         if (h == null) {
             log.debug("飞书菜单事件早于 start 完成，丢弃 event={}", eventKey);
@@ -209,6 +227,7 @@ public final class FeishuChannel implements ImChannel {
     }
 
     private void onCardAction(CardActionEvent ev) {
+        markInbound("card");
         ImHost h = host;
         if (h == null) return;
         try {
@@ -243,6 +262,91 @@ public final class FeishuChannel implements ImChannel {
         } catch (Throwable bad) {
             return false;
         }
+    }
+
+    /** 记一笔"事件送到了"：任何入站回调的第一行都调它（含被策略拒绝的）。 */
+    private void markInbound(String kind) {
+        lastInboundAt.set(System.currentTimeMillis());
+        inboundCount.incrementAndGet();
+        lastInboundKind = kind;
+    }
+
+    /** 通道创建时刻：入站一条都没有时，静默时长要量到它（见 {@link #liveness()}）。 */
+    private final long startedAtMs = System.currentTimeMillis();
+
+    /**
+     * 活性快照：{@code lastInboundMs}（0=本次启动从没收到）+ 累计条数 + <b>SDK 底层心跳状态</b>。
+     *
+     * <p>心跳只能反射读：{@code com.lark.oapi.ws.Client} 一个 getter 都没有（实测
+     * {@code javap | grep -c 'public.*get'} = 0），但它有 {@code pingLoopRunning} /
+     * {@code hasEverConnected} / {@code isReconnecting} / {@code reconnectCount} 四个字段，
+     * 恰好是区分"连接假死"与"只是没人用"的判据 —— 光看 {@link #isConnected()} 分不出来
+     * （假死时它仍返回 true，本次故障就这么骗过我们一轮）。
+     *
+     * <p>与 {@link FeishuMenuHook} 同理：读不到就退 {@code unknown}，绝不影响收发。
+     * 字段查找不缓存（每轮只读 4 个字段、且由低频轮询线程调用，不值得为它引入
+     * "字段名随版本变动后缓存到旧 Field"这个新失败模式）。
+     */
+    @Override
+    public java.util.Map<String, String> liveness() {
+        Map<String, String> m = new java.util.LinkedHashMap<>();
+        long last = lastInboundAt.get();
+        m.put("lastInboundMs", String.valueOf(last));
+        // 一条入站都没有时，静默时长要量到"通道起来"这一刻，否则看门狗算不出静默。
+        m.put("sinceStartMs", String.valueOf(System.currentTimeMillis() - startedAtMs));
+        m.put("lastInboundKind", lastInboundKind == null ? "" : lastInboundKind);
+        m.put("inboundCount", String.valueOf(inboundCount.get()));
+        m.put("connected", String.valueOf(isConnected()));
+        Object ws = rawWs();
+        m.put("heartbeat", boolField(ws, "pingLoopRunning"));
+        m.put("everConnected", boolField(ws, "hasEverConnected"));
+        m.put("reconnecting", boolField(ws, "isReconnecting"));
+        m.put("reconnectCount", numField(ws, "reconnectCount"));
+        return m;
+    }
+
+    private volatile String lastInboundKind = "";
+
+    /** 取 SDK 底层 ws 客户端（拿不到返回 null，后续反射一律退 unknown）。 */
+    private Object rawWs() {
+        LarkChannel c = channel;
+        if (c == null) return null;
+        try {
+            return c.getRawWsClient();
+        } catch (Throwable bad) {
+            return null;
+        }
+    }
+
+    /** 反射读 boolean/Boolean 字段：null=读不到；"true"/"false"=实读；"unknown"=异常。 */
+    private static String boolField(Object target, String name) {
+        Object v = readField(target, name);
+        if (v == null) return "unknown";
+        if (v instanceof Boolean b) return String.valueOf(b);
+        return "unknown";
+    }
+
+    /** 反射读数值字段；读不到给空串（管理台显示"—"，不谎报 0）。 */
+    private static String numField(Object target, String name) {
+        Object v = readField(target, name);
+        return v instanceof Number n ? String.valueOf(n.intValue()) : "";
+    }
+
+    private static Object readField(Object target, String name) {
+        if (target == null) return null;
+        // 沿继承链找：getClass() 万一是 SDK 内部子类，只查本类会漏字段而白报 unknown。
+        for (Class<?> k = target.getClass(); k != null; k = k.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = k.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(target);
+            } catch (NoSuchFieldException same) {
+                // 继续往父类找
+            } catch (Throwable bad) {
+                return null;    // setAccessible 被拒等：降级，不抛
+            }
+        }
+        return null;
     }
 
     @Override

@@ -35,6 +35,8 @@ public final class ImConfig {
     private final int historyTurns;
     private final int sessionListLimit;
     private final int pendingPollSeconds;
+    /** 看门狗告警阈值（秒）；0=关闭。口径见 {@link ImDefaults#DEF_WATCHDOG_STALE_SECONDS}。 */
+    private final int watchdogStaleSeconds;
     private final int textChunkChars;
     private final int streamThrottleMs;
     private final int streamThrottleChars;
@@ -72,6 +74,7 @@ public final class ImConfig {
         this.historyTurns = Math.max(1, integer(m, ImDefaults.KEY_HISTORY_TURNS, ImDefaults.DEF_HISTORY_TURNS));
         this.sessionListLimit = Math.max(1, integer(m, ImDefaults.KEY_SESSION_LIST_LIMIT, ImDefaults.DEF_SESSION_LIST_LIMIT));
         this.pendingPollSeconds = Math.max(0, integer(m, ImDefaults.KEY_PENDING_POLL_SECONDS, ImDefaults.DEF_PENDING_POLL_SECONDS));
+        this.watchdogStaleSeconds = Math.max(0, integer(m, ImDefaults.KEY_WATCHDOG_STALE_SECONDS, ImDefaults.DEF_WATCHDOG_STALE_SECONDS));
         this.textChunkChars = Math.max(200, integer(m, ImDefaults.KEY_TEXT_CHUNK_CHARS, ImDefaults.DEF_TEXT_CHUNK_CHARS));
         this.streamThrottleMs = Math.max(100, integer(m, ImDefaults.KEY_STREAM_THROTTLE_MS, ImDefaults.DEF_STREAM_THROTTLE_MS));
         this.streamThrottleChars = Math.max(10, integer(m, ImDefaults.KEY_STREAM_THROTTLE_CHARS, ImDefaults.DEF_STREAM_THROTTLE_CHARS));
@@ -215,6 +218,11 @@ public final class ImConfig {
 
     public int pendingPollSeconds() {
         return pendingPollSeconds;
+    }
+
+    /** 看门狗告警阈值（秒）；0=关闭。 */
+    public int watchdogStaleSeconds() {
+        return watchdogStaleSeconds;
     }
 
     public int textChunkChars() {

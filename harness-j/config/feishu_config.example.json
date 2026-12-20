@@ -24,6 +24,9 @@
   "session_list_limit": 12,
   "pending_poll_seconds": 45,
 
+  "_活性_说明": "watchdog_stale_seconds=长连接活性看门狗告警阈值（0=关闭），与上面的待办轮询共用一条线程但开关互相独立。判据是「久无入站」+「SDK 心跳循环已停」两个条件同时成立才 WARN：只看零入站会把夜间盘没人用报成故障，只看 isConnected() 则永远发现不了假活——TCP 还挂着、平台侧早已摘掉本连接，表现为点了菜单毫无反应而日志一行错误都没有。活性数据也会回显到管理台 /api/im 的 meta（lastInbound*/heartbeat）。刻意不自动重连：serve 上可能正跑长任务，重启通道会打断进行中的 run 与卡片流；恢复办法是重启 serve。",
+  "watchdog_stale_seconds": 900,
+
   "_出站_说明": "text_chunk_chars 是飞书单条上限内的分片阈值；stream_throttle_* 控制流式改同一条消息的频率，太密会被开放平台限流。",
   "text_chunk_chars": 3500,
   "stream_throttle_ms": 600,
