@@ -13,13 +13,22 @@ public final class ContextDefaults {
     /** 视图整形保护区轮数：最近 N 个 user 轮不整段掩码（仅温和掐头去尾）。可被 compaction.view_protect_turns 覆盖。 */
     public static final int DEF_VIEW_PROTECT_TURNS = 2;
     /** 远期工具输出超此长度即整段掩码（字符）。 */
-    public static final int DEF_TOOL_RESULT_MASK_THRESHOLD = 200;
-    /** 保护区单条工具输出超此即掐头去尾（字符）。 */
-    public static final int DEF_PROTECT_TOOLCAP = 1000;
+    public static final int DEF_TOOL_RESULT_MASK_THRESHOLD = 8000;
+    /**
+     * 保护区单条工具输出超此即掐头去尾（字符）。
+     * <p><b>须 &gt; {@link #DEF_TOOL_RESULT_MASK_THRESHOLD}</b>：两把尺子管的是不同操作，不是同一把尺子的两档——
+     * 远期那条触发「整段掩码」（近乎全丢），保护区这条只触发「削中段、留头尾」。门槛更高才配得上"保护"：
+     * 同一条 9000 字符输出，落在最近轮该整条留着（模型多半正在读它），落在两轮外就该清掉。
+     * 8000~12000 这段"保护区不动手"的落差是保护本身，不是遗漏的缓冲带，勿顺手把它调回比掩码阈值小。
+     * <p>另一侧下限：须大于裁剪后的地板长度（{@code MASK_HEAD + MASK_TAIL + 占位串}，当前 2414），
+     * 否则刚过线的样本被裁完反而更长，做负功。这三者的大小关系由
+     * {@code ContextDefaultsInvariantTest}（A–F 六条）守住，改值前先跑它。
+     */
+    public static final int DEF_PROTECT_TOOLCAP = 12_000;
     /** 掩码时保留头部（字符）。 */
-    public static final int DEF_MASK_HEAD = 500;
+    public static final int DEF_MASK_HEAD = 1_200;
     /** 掩码时保留尾部（字符）。 */
-    public static final int DEF_MASK_TAIL = 500;
+    public static final int DEF_MASK_TAIL = 1_200;
     /** 远期推理折叠阈值（字符）。 */
     public static final int DEF_REASONING_FOLD_THRESHOLD = 120;
 
@@ -45,7 +54,7 @@ public final class ContextDefaults {
     /** 送摘要的 head 上限（字符）。 */
     public static final int DEF_SUMMARY_HEAD_MAX_CHARS = 60_000;
     /** 工具输出送摘要取样上限（字符）。 */
-    public static final int DEF_SUMMARY_TOOL_SAMPLE_CHARS = 2000;
+    public static final int DEF_SUMMARY_TOOL_SAMPLE_CHARS = 3_000;
     /** 摘要可用预算下限（tokens）。 */
     public static final int DEF_SUMMARY_USABLE_MIN_TOKENS = 8_000;
     /** tail 预算下限（tokens）：usable 很小时 tailBudget 至少保这么多。 */
