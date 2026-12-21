@@ -141,6 +141,11 @@ public final class Assemble {
                 cfg.compaction().describe(cfg.limit()),
                 r.compactionSources);
 
+        // 启动校验·阶段二：必须放在这里而不是更前面——Assemble 是「编译期常量 × harness.json 覆盖」
+        // 的唯一合并点，只有 cfg.compaction() 拿到的是生效值；拿 ModelConfig.CompactionCfg 校验会漏掉
+        // "显式配了非法值"这一类（其字段全装箱，null 只代表该层未声明）。校验不过则 exit 2。
+        StartupGuards.checkConfigOrDie(cfg.compaction(), cfg.limit());
+
         AgentEngine engine = new AgentEngine(llm, registry, store, permission, approvals, bus, cfg,
                 snapshots, compaction);
         taskTool.bindRunner(engine); // 破 tools↔engine 环（AgentRunner 注入）。[JC 约束]

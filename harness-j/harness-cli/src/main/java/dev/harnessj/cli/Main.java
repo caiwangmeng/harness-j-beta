@@ -28,6 +28,9 @@ public final class Main {
         // 全局开关先落：级别必须早于第一次 Logs.get（绑定后 logger 会快照实现）。
         String lv = optValue(args, "--log-level");
         if (lv != null) dev.harnessj.log.Logs.setLevelSpec(lv);
+        // 启动校验·阶段一：只依赖 DEF_* 编译期常量，必须在任何引擎循环（run/serve/bench）之前跑。
+        // 为什么不能只靠单测：bin/harness-j.sh 重打包打的是 -DskipTests，测试对线上启动零保护。
+        StartupGuards.checkConstantsOrDie();
         String mode = args.length > 0 && (args[0].equals("serve") || args[0].equals("bench")
                 || args[0].equals("revert") || args[0].equals("sessions")
                 || args[0].equals("delete") || args[0].equals("deps")) ? args[0] : "run";

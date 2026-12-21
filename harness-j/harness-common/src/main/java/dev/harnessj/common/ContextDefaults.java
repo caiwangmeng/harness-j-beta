@@ -20,9 +20,11 @@ public final class ContextDefaults {
      * 远期那条触发「整段掩码」（近乎全丢），保护区这条只触发「削中段、留头尾」。门槛更高才配得上"保护"：
      * 同一条 9000 字符输出，落在最近轮该整条留着（模型多半正在读它），落在两轮外就该清掉。
      * 8000~12000 这段"保护区不动手"的落差是保护本身，不是遗漏的缓冲带，勿顺手把它调回比掩码阈值小。
-     * <p>另一侧下限：须大于裁剪后的地板长度（{@code MASK_HEAD + MASK_TAIL + 占位串}，当前 2414），
-     * 否则刚过线的样本被裁完反而更长，做负功。这三者的大小关系由
-     * {@code ContextDefaultsInvariantTest}（A–F 六条）守住，改值前先跑它。
+     * <p>另一侧下限：须大于裁剪后的地板长度（{@code MASK_HEAD + MASK_TAIL + 占位串}，
+     * 即 {@link ConstantGuards#CLIPPED_FLOOR}，当前 2414），否则刚过线的样本被裁完反而更长，做负功。
+     * <p>上述大小关系（规则 A–F）的唯一真源是 {@link ConstantGuards}，它在<b>启动时</b>由
+     * {@code StartupGuards.checkConstantsOrDie()} 校验，违反即 exit 2；单测只是同一份判据的构建期镜像。
+     * 改这些值前直接看 {@link ConstantGuards} 的注释即可——判据没写在这里，别去改测试迁就常量。
      */
     public static final int DEF_PROTECT_TOOLCAP = 12_000;
     /** 掩码时保留头部（字符）。 */
