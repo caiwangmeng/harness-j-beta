@@ -197,6 +197,15 @@ function addStopBanner(r) {
   if (!r || r === 'natural') return;
   if (r.startsWith('cancelled')) return addNote('已取消：' + r.slice(9), false);
   if (r.startsWith('llm_error')) return addNote('模型错误：' + r.slice(10), true);
+  /* 截断收口（truncated:length / truncated:stream-truncated）。前缀匹配而非查表 ——
+   * 后缀是引擎透传的收口原值，以后再加档位不必回来改这里。
+   * 必须显式区分：这两者的观感与"半句话就停了"完全一样，历史上都记 natural，
+   * 用户只能反复发"继续"（实测某会话 7 次）。 */
+  if (r.startsWith('truncated')) {
+    const kind = r.slice(10);
+    return addNote('输出被截断' + (kind ? '（' + kind + '）' : '')
+      + '：已自动续写仍未写完，发「继续」可接着写', true);
+  }
   const t = STOP_TXT[r] || ['■ 结束：' + r, ''];
   ensureTurn().appendChild(el('banner', '<b>' + esc(t[0]) + '</b>' + esc(t[1])));
 }

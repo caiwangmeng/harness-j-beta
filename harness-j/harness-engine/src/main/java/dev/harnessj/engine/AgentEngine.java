@@ -133,8 +133,32 @@ public final class AgentEngine implements AgentRunner {
         return t instanceof Task.Compaction c ? c.taskId() : ((Task.Subtask) t).taskId();
     }
 
+    /**
+     * 该 assistant 回合是否算「模型自己把话讲完了」（终态）。
+     *
+     * <p>旧判据是 {@code FINISH_STOP.equals(finishReason)}，而 FINISH_STOP 本身由
+     * 「本步有没有出工具」推导 —— 判据自证，只要模型把动作写进叙述而没发出 tool_use，
+     * run 就就地静默终止（实测 7 次，全部表现为「冒号收尾 + 用户手动发继续」）。
+     *
+     * <p>现在按收口来源分档，且<b>必须用白名单</b>：{@code tool-calls} 属于"还要继续"而非终态
+     * —— 它的 observation 写库后 {@code hasUnresolvedTools()} 即为 false，若误判成终态，
+     * 三重退出条件就会在第一步执行完工具时 break，工具结果永远喂不回模型（整个循环报废）。
+     * <ul>
+     *   <li>终态可退出：{@code stop}（end_turn/网关方言）、{@code refusal}（安全拒绝——
+     *       重试还是拒绝，纯烧钱，故算终态）。</li>
+     *   <li>非终态：{@code tool-calls}、{@code length}（max_tokens 触顶）、
+     *       {@code stream-truncated}（SSE 掐流）、{@code null}（空壳/崩溃残留）。</li>
+     *   <li>未知取值（如 mock 自定义串）非终态，与旧判据 {@code equals(FINISH_STOP)} 行为一致。</li>
+     * </ul>
+     */
     private static boolean isFinishedText(Message m) {
-        return Message.FINISH_STOP.equals(m.finishReason());
+        String f = m.finishReason();
+        return Message.FINISH_STOP.equals(f) || Message.FINISH_REFUSAL.equals(f);
+    }
+
+    /** 该收口是否「外力截断」——需要补发而非收工的那一类。 */
+    private static boolean isTruncatedFinish(String f) {
+        return Message.FINISH_LENGTH.equals(f) || Message.FINISH_STREAM_TRUNCATED.equals(f);
     }
 
     private static int countToolPrefix(List<Part> ps) {
@@ -324,6 +348,40 @@ public final class AgentEngine implements AgentRunner {
                     break;
                 }
 
+                // 外力截断（length / stream-truncated）：isFinishedText 判 false，于是上面那道闸口
+                // 拦不住 —— 不加控制就会一路 turn++ 重发整个请求直到 safety_cap。
+                // 这里做有界补发（SE-1 的核心）：截断确实该续（内容没写完），但每次补发都是一整个
+                // 请求（本机 max_tokens 上限 32000），必须封顶。
+                //
+                // 判据取 rs.lastFinish（streamOnce 每步亲写）而非 lastAssistant：后者来自视图，
+                // 而 HistoryFlattener:75 会丢掉"无 tool + 空文本 + 无 reasoning"的空壳 assistant。
+                // 实测过两种打穿：① 首步即零输出掐流 → lastAssistant=null → 分支整个跳过；
+                // ② 空壳被丢后露出更早那条 tool-calls → 判据为非截断 → 同样跳过。
+                // 两者的后果都是 truncationResumes 永不增长、一路重发到 safety_cap(实测 5000 次)。
+                String effFinish = rs.lastFinish != null ? rs.lastFinish
+                        : (lastAssistant == null ? null : lastAssistant.finishReason());
+                if (isTruncatedFinish(effFinish)) {
+                    if (rs.truncationResumes >= EngineDefaults.DEF_TRUNCATION_RESUME_LIMIT) {
+                        stopReason = EngineDefaults.DEF_STOP_TRUNCATED_PREFIX + effFinish;
+                        clog.session(sessionId).with("turn", turn)
+                                .warn("截断收口但补发已达上限，按截断终止 finish={} 已补发={} 次",
+                                        effFinish, rs.truncationResumes);
+                        store.appendEvent(sessionId, "truncation_giveup",
+                                obj("turn", turn, "finish", effFinish,
+                                        "resumes", rs.truncationResumes));
+                        break;
+                    }
+                    rs.truncationResumes++;
+                    clog.session(sessionId).with("turn", turn)
+                            .warn("检测到截断收口，自动补发续写（第 {}/{} 次）finish={}",
+                                    rs.truncationResumes, EngineDefaults.DEF_TRUNCATION_RESUME_LIMIT,
+                                    effFinish);
+                    store.appendEvent(sessionId, "truncation_resume",
+                            obj("turn", turn, "finish", effFinish,
+                                    "attempt", rs.truncationResumes));
+                    // 不 break：落到下面的真实轮次，重发请求让模型接着把没写完的写完。
+                }
+
                 // 溢出预检（发送前）：判定与观测同源（CTX-01/18）——锚点走 usageAnchor（与观测侧同规则），
                 // 无实测锚点时整段（含 tools）按密度估并收紧余量，不再"usage 缺失即哑火"。
                 // 增量与真实 body 同源：在规范化视图上计量（已 prune 的旧 observation 按占位符计）。
@@ -468,6 +526,9 @@ public final class AgentEngine implements AgentRunner {
         emitContextWindow(ctx, sessionId, "pre_request", rs.turn, anchor == null ? null : anchor.usage(),
                 anchor == null ? budget.total() : PromptSizer.deltaSince(body, anchor), body.size());
         List<Call> calls = new ArrayList<>();
+        // provider 报的收口原值（P0-1B）。null=该 provider 没发 Finish 事件（如 mock 脚本缺尾），
+        // 此时回落"有没有工具"的老判据，行为与改动前逐字节等价。
+        String[] providerFinish = {null};
         StringBuilder textBuf = new StringBuilder();
         StringBuilder reasonBuf = new StringBuilder();
         List<Part> newParts = new ArrayList<>();
@@ -528,6 +589,9 @@ public final class AgentEngine implements AgentRunner {
                 }
                 case LlmEvent.StepFinish sf -> usageRef.set(sf.usage());
                 case LlmEvent.Finish f -> {
+                    // 收口原值必须留痕：此前这里只读 f.usage()，reason 被整个丢弃，
+                    // 于是 length/掐流/半句收口在日志与库里全都长成 natural，无法归因。
+                    providerFinish[0] = f.finishReason();
                     if (f.usage() != null) usageRef.set(f.usage());
                     // 流内触发点语义：本轮请求的 prompt 实测值自己贴线 → "已溢出"（overflow=true）。
                     // "P 未过线但下一轮会过"的投影归发送前预检负责（下一轮循环顶必在再发请求前执行，无漏判窗口）。
@@ -556,9 +620,25 @@ public final class AgentEngine implements AgentRunner {
             stepSpan.attribute("interrupted", ctx.isCancelled());
             if (usageRef.get() != null) stepSpan.attribute("prompt_tokens", usageRef.get().promptTokens());
         }
-        String finish = calls.isEmpty() ? Message.FINISH_STOP : Message.FINISH_TOOL_CALLS;
+        // 收口判据（P0-1B）：provider 的话只能精化"没出工具"那一支，永不推翻"出了工具"。
+        // 旧写法是 calls.isEmpty() ? FINISH_STOP : FINISH_TOOL_CALLS —— 由引擎自己盖章，
+        // 于是 end_turn 的半句话、max_tokens 的截断、SSE 掐流三者同貌，全是 stop。
+        String finish;
+        if (!calls.isEmpty()) {
+            // 实测收到可执行调用：以引擎为准（网关回 end_turn 但确实吐了 tool_use 的方言不罕见）。
+            finish = Message.FINISH_TOOL_CALLS;
+        } else if (providerFinish[0] != null) {
+            finish = providerFinish[0];
+        } else {
+            finish = Message.FINISH_STOP;   // provider 没发 Finish（mock 脚本缺尾等）→ 保持旧行为
+        }
+        rs.lastFinish = finish;   // 权威兜底：视图看不见空壳（HistoryFlattener 丢弃）
         Message done = assistant.withParts(List.copyOf(newParts)).withFinish(finish, usageRef.get());
         store.replaceMessage(sessionId, done);
+        // 收口留痕：每步一行结构化事件（成本极低，是"截断/掐流/半句"唯一可回溯的凭据），
+        // 但只在异常收口时打 WARN —— 正常 tool-calls 一步一条会把日志刷没。
+        recordFinish(sessionId, rs.turn, finish, providerFinish[0], calls.size(),
+                usageRef.get() == null ? 0 : usageRef.get().output(), textBuf.length());
         // 上下文快照（本轮实测回传后）：锚点即本次真实 prompt，增量=刚落库这条 assistant 会被回放的部分
         // （推理不回放，故不计）。这一帧是页面在 run 结束后看到的最终占用。
         // provider 没回 usage 时不发帧——pre_request 那帧的整段估算仍是更可信的当前值。
@@ -1212,6 +1292,36 @@ public final class AgentEngine implements AgentRunner {
     }
 
 
+    /**
+     * 收口留痕（P0 可观测性）。两轨：
+     * <ul>
+     *   <li><b>事件轨</b>：每步一条 {@code finish} 事件落库（几十字节，成本可忽略），
+     *       是"截断/掐流/半句收口"事后唯一可回溯的凭据 —— 此前这些情况一律记 natural，
+     *       排查只能靠人肉比对"文本是不是以冒号结尾"。</li>
+     *   <li><b>日志轨</b>：只在<b>非 stop/tool-calls</b> 的异常收口打 WARN。正常一步一条
+     *       会把日志刷没（本会话单 run 就有 67 步），而异常收口才是要被人看见的那一条。</li>
+     * </ul>
+     * 观测写失败绝不影响推理链路，故整体吞异常。
+     */
+    private void recordFinish(String sessionId, int turn, String finish, String providerFinish,
+                              int toolCalls, int outputTokens, int textChars) {
+        boolean abnormal = !Message.FINISH_STOP.equals(finish) && !Message.FINISH_TOOL_CALLS.equals(finish);
+        try {
+            store.appendEvent(sessionId, "finish",
+                    obj("turn", turn, "finish", finish, "providerFinish", providerFinish,
+                            "toolCalls", toolCalls, "outputTokens", outputTokens, "textChars", textChars));
+        } catch (Exception ignore) {
+            // 观测写失败不影响推理链路
+        }
+        if (abnormal) {
+            log.session(sessionId).with("turn", turn)
+                    .warn("异常收口 finish={} provider原值={} 本步工具数={} 输出tok={} 正文字符={}"
+                                    + "（非自然结束：内容可能不完整，勿当答完）",
+                            finish, providerFinish == null ? "无(该provider未发Finish)" : providerFinish,
+                            toolCalls, outputTokens, textChars);
+        }
+    }
+
     private RunResult summarize(Session s, int turns, String stopReason) {
         return new RunResult(turns, stopReason,
                 s == null ? 0 : s.totalCost(), s == null ? 0 : s.inputTokens(), s == null ? 0 : s.outputTokens());
@@ -1241,6 +1351,22 @@ public final class AgentEngine implements AgentRunner {
                 new java.util.concurrent.atomic.AtomicInteger();
         volatile boolean compactionAbort; // thinking Phase1 触线：本轮作废，回循环顶先压（CTX-03）
         int overflowRecoveries;           // 本 run 内 provider 413 转压缩的已用次数（CTX-02）
+        /**
+         * 本 run 内因「外力截断」（length / stream-truncated）而自动补发的次数。
+         * 必须有上限：每次补发都是一整个请求（本机 max_tokens 上限 32000），
+         * 无上限时"被截断"会从"静默停住"变成"空转到 safety cap 烧钱"。
+         */
+        int truncationResumes;
+        /**
+         * 本 run 内<b>最近一步</b>的权威收口值，由 {@code streamOnce} 亲自写下。
+         *
+         * <p>存在的理由：截断检测若只看视图（{@code buildHistory} → {@code HistoryFlattener:75}
+         * 会丢弃"无 tool + 文本空 + 无 reasoning"的空壳 assistant），那么"模型一个字都没吐就
+         * 被掐流"这种形状会让闸口彻底失明 —— 实测退化为一路重发到 safety_cap(5000) 才停，
+         * 每轮最多 32000 output tokens，"有界"承诺直接落空。RunState 是 per-run 新建的
+         * （{@code run(...)} 里 {@code new RunState()}），所以这个兜底值不会跨会话串味。
+         */
+        volatile String lastFinish;
         int turn;                         // 仅观测用：事件/日志带轮次
     }
 

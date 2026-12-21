@@ -2,7 +2,10 @@
 # harness-j.sh —— Agent Harness 启动器（薄壳已于 2026-12-19 移除：命令名就是文件名）
 #   harness-j.sh                启动/复用后台 Web 控制台并自动打开浏览器
 #   harness-j.sh <子命令...>  透传给 CLI，如: harness-j.sh run -p "任务" / sessions / bench / serve 5000
-#   harness-j.sh build       强制重新打包（jar 缺失时上述两种都会自动打包）
+#   harness-j.sh build       只打包不启动
+# 自 2026-12-20 起，上面两种入口**每次启动都会先 `mvn clean package` 全量重打包**（约 30s），
+# 因为 SystemPrompts/EngineDefaults 这类 static final 常量是编译期烧进字节码的，
+# "改了源码+重启"不等于生效。不想等就显式写 HARNESS_AUTO_BUILD=0（详见 ensure_jar 上方注释）。
 #
 # 工作区（新建会话的默认目录 + .harness 数据目录落在哪）优先级：
 #   HARNESS_WORK_DIR > HARNESS_WORKSPACE（兼容旧名） > 当前目录 $PWD
@@ -174,9 +177,19 @@ fi
 # ---- JVM 参数（本机 2核4线程/8GB 定档；逐项说明见 bin/jvm-opts.sh）----
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jvm-opts.sh"
 
-# ---- Maven 打包（jar 缺失时自动构建；HARNESS_AUTO_BUILD=0 关闭，harness-j.sh build 强制重建）----
+# ---- Maven 打包：每次启动都「全量」重建（旧逻辑是 jar 缺失才建，已于 2026-12-20 废弃）----
+# 为什么必须每次重编译，而不是"jar 存在就用"：
+#   SystemPrompts.KERNEL 是 static final String，属于**编译期常量**，会被烧进字节码；
+#   harness-context 里 `private static final String KERNEL = SystemPrompts.KERNEL;` 还会二次内联。
+#   于是"改了 .java + 重启进程"完全不等于生效——2026-12-20 实测：13:35 提交新提示词，
+#   15:54 重启 serve，加载的仍是 12-19 14:36 的 class，页面看到的还是 4 条老规则。
+# 为什么必须带 clean（不做增量）：
+#   跨模块常量内联意味着改动会扩散到所有引用方的字节码；增量编译在 -pl 单模块或
+#   依赖图判定不严时会漏掉下游模块，表现为"只有一半模块是新的"。全量重编实测 29s（依赖已缓存），
+#   比"少等 29 秒但怀疑跑的是旧代码"划算得多。
+# 逃生开关：HARNESS_AUTO_BUILD=0 → 跳过重打包直接用现有 jar（离线/赶时间时用）。
 build_hint() {
-  echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && ${JAVA_HOME:+JAVA_HOME=\"$JAVA_HOME\" }mvn -q package -DskipTests"
+  echo "缺少可执行 jar，先构建：cd $HARNESS_J_HOME && ${JAVA_HOME:+JAVA_HOME=\"$JAVA_HOME\" }mvn -q clean package -DskipTests"
 }
 # mvn 只看 JAVA_HOME，而本机系统默认常是 1.8（javac 会报「不是语句/孤立的 case」这类看不懂的语法错）
 # → 回退到 JAVA_BIN 所在的 JDK（resolve-jdk 已确认它是 ${NEED_JDK}+；不是有效 JDK 就放弃）
@@ -187,25 +200,102 @@ mvn_jdk() {
   jdk_ok "$H/bin/java" || return 1
   export JAVA_HOME="$H"
 }
+# 需要跨 clean 保住的 jar：除 cli fat jar 外，还有两个「不在 reactor 默认构建内」的外挂件
+# —— feishu 由 -Pfeishu 才编，探针 serve 启动即挂。它们若在 clean 后没能重建，
+# 会让 IM 通道静默消失 / 探针挂空，比主 jar 旧一点更难查。
+BUILD_KEEP="harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar
+d-impl/harness-im-feishu/target/harness-im-feishu-0.1.0-SNAPSHOT-all.jar
+d-impl/harness-probe-agent/target/harness-probe-agent-0.1.0-SNAPSHOT.jar"
+
+# clean 前先把上一次的产物挪到 target 之外：失败时还能原样放回，让「回退旧 jar」真的有事可做
+backup_jars() {
+  local bak="$HARNESS_TMP_DIR/build-keep" rel src
+  mkdir -p "$bak" 2>/dev/null || return 1
+  for rel in $BUILD_KEEP; do
+    src="$HARNESS_J_HOME/$rel"
+    [ -f "$src" ] || continue
+    # 飞书 all.jar 不在默认 reactor 内，clean 根本不会碰它（实测 inode 不变）——
+    # 内容没变就别每次白拷 28MB，本机盘慢，这一步能省 1~2s。
+    [ -f "$bak/$(basename "$rel")" ] && cmp -s "$src" "$bak/$(basename "$rel")" && continue
+    cp -f "$src" "$bak/$(basename "$rel")" 2>/dev/null
+  done
+  echo "$bak"
+}
+restore_jars() {   # $1=备份目录；只补 target 里缺失的那些，绝不覆盖已重建出来的新货
+  local bak="$1" rel name dst
+  [ -d "$bak" ] || return 0
+  for rel in $BUILD_KEEP; do
+    name="$(basename "$rel")"; dst="$HARNESS_J_HOME/$rel"
+    [ -f "$dst" ] && continue
+    [ -f "$bak/$name" ] || continue
+    mkdir -p "$(dirname "$dst")" 2>/dev/null || continue
+    cp -f "$bak/$name" "$dst" 2>/dev/null && echo "[build] 已回位旧产物: $dst" >&2
+  done
+}
 build_jar() {
   if ! command -v mvn >/dev/null 2>&1; then
-    echo "未找到 mvn，无法自动打包：安装 Maven 后执行 cd $HARNESS_J_HOME && mvn -q package -DskipTests" >&2
+    echo "[build] 未找到 mvn，无法重打包：安装 Maven，或用 HARNESS_AUTO_BUILD=0 明确沿用现有 jar" >&2
     return 1
   fi
   if ! mvn_jdk; then
-    echo "自动打包需要 JDK ${NEED_JDK} 的 JAVA_HOME（当前 JAVA_HOME=${JAVA_HOME:-未设置}）" >&2
+    echo "[build] 重打包需要 JDK ${NEED_JDK} 的 JAVA_HOME（当前 JAVA_HOME=${JAVA_HOME:-未设置}）" >&2
     return 1
   fi
   # mvn 自身也是 JDK 21 进程，默认 Xmx=物理内存1/4=2G；本机空闲只剩百来 MB，这里封顶
   export MAVEN_OPTS="${MAVEN_OPTS:--Xmx512m -XX:MaxMetaspaceSize=192m -Djava.io.tmpdir=$HARNESS_TMP_DIR}"
-  echo "[build] cd $HARNESS_J_HOME && mvn -q package -DskipTests（JAVA_HOME=${JAVA_HOME}，首次约 1 分钟）"
-  ( cd "$HARNESS_J_HOME" && mvn -q package -DskipTests ) || { echo "[build] 打包失败，见上方 maven 输出" >&2; return 1; }
-  [ -f "$JAR" ] || { echo "[build] 打包完成但没找到 $JAR" >&2; return 1; }
+  mkdir -p "$HARNESS_TMP_DIR" 2>/dev/null   # build.log / build-keep 都要落在这里
+  local bak; bak="$(backup_jars)"   # 必须在 clean 之前
+  echo "[build] 全量重打包：cd $HARNESS_J_HOME && mvn -q clean package -DskipTests（JAVA_HOME=${JAVA_HOME}，约 30s）"
+  # 管道会把退出码换成最后一个命令(tail)的，mvn 失败就查不出来了 → 显式 pipefail；
+  # 本脚本只 set -u，这里用子 shell 承接，不改全局选项影响后面的逻辑。
+  local rc=0
+  ( set -o pipefail
+    cd "$HARNESS_J_HOME" && mvn -q clean package -DskipTests 2>&1 \
+      | tee "$HARNESS_TMP_DIR/build.log" | tail -20
+  ) || rc=$?
+  # 成败一律以 mvn 退出码为准，不能用「jar 在不在」判断：mvn 是逐模块跑 clean→package 的，
+  # 失败点若在靠前的模块（如 harness-common），后面的 harness-cli/target 根本没轮到被 clean，
+  # 旧 jar 会完好地【幸存】下来——只看文件存在就会误判成功，静默跑旧构建（实测踩过）。
+  if [ "$rc" -ne 0 ]; then
+    echo "[build] 打包失败(exit=$rc)，完整日志: $HARNESS_TMP_DIR/build.log" >&2
+    [ -n "$bak" ] && restore_jars "$bak"
+    return 1
+  fi
+  if [ ! -f "$JAR" ]; then
+    echo "[build] mvn 报告成功但没产出 $JAR" >&2
+    [ -n "$bak" ] && restore_jars "$bak"
+    return 1
+  fi
+  [ -n "$bak" ] && restore_jars "$bak"   # 外挂件这次没编出来的话也补回去
+  return 0
+}
+jar_stamp() {   # jar 的构建时间，用于告警里说清"旧"到什么程度
+  stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$1" 2>/dev/null || echo "未知"
 }
 ensure_jar() {
-  [ -f "$JAR" ] && return 0
-  [ "${HARNESS_AUTO_BUILD:-1}" = "0" ] && { build_hint; return 1; }
-  build_jar
+  if [ "${HARNESS_AUTO_BUILD:-1}" = "0" ]; then
+    [ -f "$JAR" ] || { build_hint; return 1; }
+    echo "[build] HARNESS_AUTO_BUILD=0 → 跳过重打包，沿用现有 jar（构建于 $(jar_stamp "$JAR")）"
+    echo "[build] 注意：源码若有改动将不会生效（SystemPrompts 这类编译期常量尤其如此）"
+    return 0
+  fi
+  build_jar && return 0
+  # 重打包失败 → 按约定"回退旧 jar + 醒目告警"，绝不让启动挂死
+  if [ -f "$JAR" ]; then
+    echo "" >&2
+    echo "================================================================" >&2
+    echo "!!! [build] 重打包失败，本次将使用【旧 jar】启动" >&2
+    echo "!!!         旧 jar 构建于 $(jar_stamp "$JAR")" >&2
+    echo "!!!         ⇒ 你之后的源码改动（尤其是 SystemPrompts / EngineDefaults" >&2
+    echo "!!!           这类 static final 编译期常量）在本次运行里【不会生效】，" >&2
+    echo "!!!           行为对不上代码时先回来查这里，别去改提示词或配置。" >&2
+    echo "!!!         完整日志: $HARNESS_TMP_DIR/build.log" >&2
+    echo "================================================================" >&2
+    echo "" >&2
+    return 0
+  fi
+  echo "[build] 重打包失败且无可用旧 jar，放弃启动" >&2
+  return 1
 }
 
 # ---- serve 进程探测 ----

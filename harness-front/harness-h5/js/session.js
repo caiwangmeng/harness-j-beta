@@ -34,6 +34,12 @@ const done = { sessions: {}, skew: 0, boot: true };
  * 未知原因一律走 DONE_FALLBACK 而不是当成功：绿勾骗人比不骗人更糟。 */
 const DONE_KIND = [
   [/^natural$/, 'ok', '✓', '已答完', true],
+  /* 外力截断（服务端 P0 新增，后接收口值 truncated:length / truncated:stream-truncated）：
+   * 话没说完就停了。必须与"到轮数上限"分开——前者说明模型还想继续（多半是被 max_tokens
+   * 或掐流打断），后者是预算用完。混在一起就又回到"中断了却查不出原因"。 */
+  [/^truncated:length/, 'err', '✕', '输出被 max_tokens 截断，已自动续写仍未写完', true],
+  [/^truncated:stream-truncated/, 'err', '✕', '响应流被掐断，已自动续写仍未写完', true],
+  [/^truncated/, 'err', '✕', '输出被截断，未跑完', true],
   [/^(max_turns|safety_cap)/, 'part', '◑', '到轮数上限，未跑完', true],
   [/^blocked/, 'warn', '⚠', '被拦停（审批被拒/超时），需要你处理', true],
   [/^(llm_error|error|overflow)/, 'err', '✕', '模型出错，本轮中断', true],

@@ -20,9 +20,27 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
 
     /**
      * 退出原因常量：与 OpenAI 兼容语义对齐。[JC §2.3]
+     *
+     * <p><b>终态性分两类</b>（P0-1B 的判据基础）：{@link #FINISH_STOP}/{@link #FINISH_REFUSAL}
+     * 是"模型自己说完了"——可作为退出闸口的终态；{@link #FINISH_LENGTH}/
+     * {@link #FINISH_STREAM_TRUNCATED} 是"外力打断"——内容不完整，不能当自然结束，
+     * 否则就把截断读成收工（实测：飞书会话 7 次半句收口即此类，见
+     * 历史迭代/20261220_飞书会话反复中断-半句收口根因.md）。
+     *
+     * <p>新增值的兼容约束：{@code finishReason} 以字符串落库（{@code MessageJson}），
+     * 旧数据只有 stop/tool-calls，反序列化按原样取回，不需要迁移。
      */
     public static final String FINISH_STOP = "stop";
     public static final String FINISH_TOOL_CALLS = "tool-calls";
+    /** 被 max_tokens 触顶切断：输出不完整，<b>非终态</b>（provider: {@code max_tokens}/{@code length}）。 */
+    public static final String FINISH_LENGTH = "length";
+    /** 安全策略拒绝：内容不会续写，<b>终态</b>（provider: {@code refusal}/{@code content_filter}）。 */
+    public static final String FINISH_REFUSAL = "refusal";
+    /**
+     * SSE 流没收到收口事件就结束（掐流/半开连接）：内容不完整，<b>非终态</b>。
+     * 与 {@link #FINISH_LENGTH} 分开是因为处置不同——截断可重试，触顶重试也是白烧钱。
+     */
+    public static final String FINISH_STREAM_TRUNCATED = "stream-truncated";
 
     public static Message system(String id, String text) {
         return new Message(id, Role.SYSTEM, null, List.of(new Part.Text(text, false)), null, null, false, now());

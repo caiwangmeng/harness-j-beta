@@ -95,6 +95,15 @@ public final class EngineDefaults {
     public static final String DEF_STOP_CANCELLED_PREFIX = "cancelled:";
     public static final String DEF_STOP_LLM_ERROR_PREFIX = "llm_error:";
     public static final String DEF_STOP_ERROR_PREFIX = "error:";
+    /**
+     * 外力截断（max_tokens 触顶 / SSE 掐流）且续跑已达上限后的收口<b>前缀</b>。
+     * 与 {@code cancelled:}/{@code llm_error:}/{@code error:} 同风格，后接具体收口值
+     * （{@code truncated:length} / {@code truncated:stream-truncated}），便于分档排查。
+     * 不复用 natural：那正是"半句话被当成答完、事后查不出原因"的源头。
+     */
+    public static final String DEF_STOP_TRUNCATED_PREFIX = "truncated:";
+    /** 截断后自动补发的次数上限（防止空转烧钱：每次补发都是一整个请求）。 */
+    public static final int DEF_TRUNCATION_RESUME_LIMIT = 2;
 
     private EngineDefaults() {
     }

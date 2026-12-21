@@ -123,7 +123,11 @@ public final class ImReporter {
     private String summary(Events.RunDone e) {
         String sr = e.stopReason() == null ? "?" : e.stopReason();
         boolean bad = sr.contains("error") || sr.contains("abort") || sr.contains("overflow");
-        return (bad ? "⚠️ 本轮结束：" : "✅ 本轮完成 ")
+        // 截断收口必须进 bad：它是"话没说完就停了"，正是用户在飞书侧感知最强、
+        // 却最容易与"答完了"混淆的一种（历史上它一路记 natural，只能靠人肉比对冒号）。
+        // truncated 只打 ⚠️ 不当 ✕ —— 引擎已尽力补发过，不算运行故障。
+        boolean truncated = sr.startsWith("truncated");
+        return (bad ? "⚠️ 本轮结束：" : truncated ? "⚠️ 本轮未写完：" : "✅ 本轮完成 ")
                 + "· " + e.turns() + " 轮"
                 + (e.totalCost() > 0 ? " · $" + String.format(java.util.Locale.ROOT, "%.4f", e.totalCost()) : "")
                 + " · " + sr

@@ -37,6 +37,7 @@ import java.util.Map;
 public final class OpenAICompatClient implements LlmClient {
 
     private static final ObjectMapper M = new ObjectMapper();
+    private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(OpenAICompatClient.class);
 
     private final String baseUrl;
     private final String apiKey;
@@ -80,11 +81,25 @@ public final class OpenAICompatClient implements LlmClient {
         return s;
     }
 
+    /**
+     * finish_reason 归一。{@code hasCalls} 优先——provider 只能精化"没出工具"那一支，
+     * 不能推翻"出了工具"（否则 {@code length} 会把合法调用一起吞掉）。
+     *
+     * <p>注意 {@code hasCalls=true} 时 {@code length} 这个信号会被掩盖：参数可能正是被
+     * max_tokens 腰斩的那一段。该场景由调用侧的 {@code droppedTruncatedArgs} 兜住
+     * （全部残参时统一降为 TRUNCATED），这里不再重复判定。
+     */
     private static String mapFinish(String fr, boolean hasCalls) {
         if (hasCalls) return Message.FINISH_TOOL_CALLS;
         if (fr == null) return Message.FINISH_STOP;
         return switch (fr) {
             case "tool_calls", "function_call" -> Message.FINISH_TOOL_CALLS;
+            // 被 max_tokens 触顶：非终态，不能读成"说完了"。
+            case "length" -> Message.FINISH_LENGTH;
+            // 安全过滤：内容不会续写，算终态（重试也还是拒绝，别烧钱）。
+            case "content_filter" -> Message.FINISH_REFUSAL;
+            case "stop" -> Message.FINISH_STOP;
+            // 未知方言降级放行，宁可漏判也不因判据本身打断正常流量。
             default -> Message.FINISH_STOP;
         };
     }
@@ -195,6 +210,9 @@ public final class OpenAICompatClient implements LlmClient {
         boolean textOpen = false;
         Message.Usage usage = null;
         String finishReason = null;
+        // 是否见到 [DONE]：把「没拿到 finish_reason」拆成两种（SE-4）——
+        // 见了 [DONE] 只是网关不发该字段（方言，内容完整），没见才是真掐流（内容不完整）。
+        boolean sawDone = false;
         boolean errored = false;
         StringBuilder errBody = new StringBuilder();
 
@@ -207,7 +225,10 @@ public final class OpenAICompatClient implements LlmClient {
                 }
                 if (line.startsWith("data:")) {
                     String data = line.substring(5).strip();
-                    if (data.equals("[DONE]")) break;
+                    if (data.equals("[DONE]")) {
+                        sawDone = true;
+                        break;
+                    }
                     JsonNode chunk;
                     try {
                         chunk = M.readTree(data);
@@ -267,15 +288,55 @@ public final class OpenAICompatClient implements LlmClient {
         }
         if (errored) throw ErrorClassifier.classify(0, null, errBody.toString());
         if (textOpen) handler.onEvent(new LlmEvent.TextEnd());
+        // 残缺参数拦截（SE-3）。判据刻意用「arguments 是否为合法 JSON」而非「收口是否异常」：
+        // 后者会误伤"参数其实发完了、只是网关没带 finish_reason"这种情况，把该执行的一次调用白白丢掉。
+        // 合法就照发（语义等价于旧行为），非法才丢弃并留痕——丢弃后该 tool_use 无 result，
+        // 由 HistoryFlattener.normalize 补成 Failed(INTERRUPTED)，不会造成下一轮 400。
+        boolean droppedTruncatedArgs = false;
+        for (Map.Entry<Integer, String[]> en : new java.util.ArrayList<>(callAcc.entrySet())) {
+            String[] acc = en.getValue();
+            String args = acc[2].isEmpty() ? LlmTexts.EMPTY_ARGS : acc[2];
+            if (!argsValid(args)) {
+                callAcc.remove(en.getKey());
+                droppedTruncatedArgs = true;
+                log.with("provider", "openai-compat")
+                        .warn("tool 调用参数被截断，已丢弃 name={} 残参长度={} 前 120 字符={}",
+                                acc[1], acc[2].length(),
+                                dev.harnessj.log.Redaction.truncate(acc[2], 120));
+            }
+        }
         for (String[] acc : callAcc.values()) {
             handler.onEvent(new LlmEvent.ToolCallReady(acc[0].isEmpty() ? LlmDefaults.DEF_CALL_ID_PREFIX_OPENAI + System.nanoTime() : acc[0], acc[1],
                     acc[2].isEmpty() ? LlmTexts.EMPTY_ARGS : acc[2]));
         }
         if (usage == null) usage = Message.Usage.ZERO;
-        String reason = mapFinish(finishReason, !callAcc.isEmpty());
+        // finish_reason 缺失时不能一律当"说完了"（复核报告 §7.1 的隐患）。分三种：
+        //   ① 没收到 [DONE] —— 真掐流，内容不完整；
+        //   ② 收到 [DONE] 但没有 finish_reason —— 网关方言，内容其实是完整的，交给 mapFinish；
+        //   ③ 参数全部残缺且没有任何可执行调用 —— 模型本步的动作没兑现，若记 stop 引擎就直接
+        //      收工（正是半句收口的形状）。
+        // ③ 只在 callAcc 已被清空时才降级：仍有合法调用时保持 TOOL_CALLS —— provider 只能精化
+        // "没出工具"那一支，不能推翻"出了工具"（否则合法的那几次会被一起丢掉）。
+        // 不在此抛错重试：重试复用同一个 handler，而引擎 textBuf/newParts 跨尝试不重置，
+        // 会把已吐的半句话拼两遍（SE-2）。
+        String reason = (finishReason == null && !sawDone)
+                || (droppedTruncatedArgs && callAcc.isEmpty())
+                ? Message.FINISH_STREAM_TRUNCATED
+                : mapFinish(finishReason, !callAcc.isEmpty());
         if (!callAcc.isEmpty()) {
             handler.onEvent(new LlmEvent.StepFinish(usage));
         }
         handler.onEvent(new LlmEvent.Finish(reason, usage));
+    }
+
+    /** arguments 能否被解析成 JSON 值（空串按"无参"算合法，与 EMPTY_ARGS 语义一致）。 */
+    private static boolean argsValid(String args) {
+        if (args == null || args.isBlank()) return true;
+        try {
+            M.readTree(args);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 }

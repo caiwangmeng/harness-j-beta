@@ -167,9 +167,13 @@ public final class AnthropicClient implements LlmClient {
         return body;
     }
 
-    private void parseSse(Ctx ctx, java.io.InputStream in, LlmEventHandler handler) throws Exception {
+    /** 包级可见以便单测直接喂 SSE 文本断言收口分类（P0 的可测性前提）。 */
+    void parseSse(Ctx ctx, java.io.InputStream in, LlmEventHandler handler) throws Exception {
         int[] inputTk = {0}, outputTk = {0}, cacheReadTk = {0}, cacheWriteTk = {0};
         String[] stop = {null};
+        // 是否见到 message_stop：用于把 stop==null 再拆成「真掐流」与「网关不带 stop_reason 字段」
+        // 两种（SE-4）。后者是方言差异，判成非终态会让每轮都白多跑一次；前者才可能真缺内容。
+        boolean[] sawMessageStop = {false};
         int[] blockType = new int[32];   // 0 text 1 tool 2 thinking
         String[] blockId = new String[32];
         String[] blockName = new String[32];
@@ -258,6 +262,7 @@ public final class AnthropicClient implements LlmClient {
                         cacheWriteTk[0] = nz(cacheWriteTk[0], u, "cache_creation_input_tokens");
                         cacheReadTk[0] = nz(cacheReadTk[0], u, "cache_read_input_tokens");
                     }
+                    case "message_stop" -> sawMessageStop[0] = true;
                     case "error" -> throw ErrorClassifier.classify(0, null, d.path("error").toString());
                     default -> {
                     }
@@ -265,10 +270,32 @@ public final class AnthropicClient implements LlmClient {
             }
         }
         Message.Usage usage = new Message.Usage(inputTk[0], outputTk[0], 0, cacheReadTk[0], cacheWriteTk[0]);
-        String reason = switch (String.valueOf(stop[0])) {
-            case "tool_use" -> Message.FINISH_TOOL_CALLS;
-            default -> Message.FINISH_STOP;
-        };
+        // 收口分类（P0-1A）。刻意不用 String.valueOf(stop[0]) —— 那会把 null 变成字符串 "null"
+        // 落进 default，于是"流被掐断"与"网关回了我不认识的方言"两种情况同貌，正是本次排查
+        // 查不到原因的直接来源（三者都记成 natural）。
+        String reason;
+        if (stop[0] == null && !sawMessageStop[0]) {
+            // HTTP 200 但流没走完（掐流/半开连接）——真·不完整。不在此抛错重试：重试要复用同一个
+            // handler，而引擎的 textBuf/newParts 跨尝试不重置，会把已吐的半句话拼两遍（SE-2）。
+            reason = Message.FINISH_STREAM_TRUNCATED;
+        } else if (stop[0] == null) {
+            // 走到了 message_stop 却没有 stop_reason：网关方言差异，内容其实是完整的。
+            // 判成非终态会让每轮白白多跑一次并烧一份钱（SE-4），这里按 stop 放行、由日志留痕。
+            reason = Message.FINISH_STOP;
+        } else {
+            reason = switch (stop[0]) {
+                case "tool_use" -> Message.FINISH_TOOL_CALLS;
+                case "max_tokens" -> Message.FINISH_LENGTH;
+                case "refusal" -> Message.FINISH_REFUSAL;
+                // pause_turn=thinking 暂停（模型要我们原样发回继续）；end_turn/stop_sequence=真说完。
+                // 未知方言降级为 stop 放行 —— 宁可漏判截断，不可因判据本身打断正常流量。
+                case "end_turn", "stop_sequence", "pause_turn" -> Message.FINISH_STOP;
+                default -> Message.FINISH_STOP;
+            };
+        }
+        // 残参风险（SE-3）不在此处理：Anthropic 侧 ToolCallReady 只在 content_block_stop 才发，
+        // 流中途断掉时参数根本不会成为可执行调用（且本类从不发 ToolInputStart，引擎的
+        // argAcc 分支是惰性的）。该风险在 OpenAICompatClient —— 它无条件 flush callAcc。
         handler.onEvent(new LlmEvent.StepFinish(usage));
         handler.onEvent(new LlmEvent.Finish(reason, usage));
     }
