@@ -54,7 +54,10 @@ const SNAP = `(() => {
       panelX: p ? (getComputedStyle(p).transform || 'none') : null,
       n: list ? list.querySelectorAll('.rail-i').length : -1,
       kinds: list ? [...list.querySelectorAll('.rail-i')].map((b) => b.className.slice(0, 8) + ':' + (b.textContent || '').trim().slice(0, 24)) : [],
-      hotPE: (() => { const h = r.querySelector('.rail-hot'); return h ? getComputedStyle(h).pointerEvents : 'none'; })(),
+      // .rail-hot（右缘 hover 热区）已删除 —— 它压在 #stream 的滚动条上，鼠标一去拖滚动条
+      // 就先弹出面板。入口只剩 .rail-tab，所以这里改量把手本身吃不吃事件。
+      tabPE: (() => { const h = r.querySelector('.rail-tab'); return h ? getComputedStyle(h).pointerEvents : 'none'; })(),
+      hotGone: !r.querySelector('.rail-hot'),
       railPE: getComputedStyle(r).pointerEvents,
       bubbles: list ? [...list.querySelectorAll('.rail-i span')].map((s) => s.innerHTML.includes('<') ? 'RAW!' : 'ok') : [],
     };
@@ -188,8 +191,9 @@ async function main() {
   ok('C2b 一键按钮文案由 DOM 现状推导（首屏有 err 卡展开 → 「全部收起」）',
     (await ev(`document.querySelector('#rail [data-foldall]').textContent`)) === '全部收起',
     await ev(`document.querySelectorAll('#stream .foldable.think:not(.folded), #stream .tool.open').length`));
-  ok('C2 #rail 本体不吃事件（不挡正文点击），热区吃事件',
-    s.rail.railPE === 'none' && s.rail.hotPE === 'auto', { railPE: s.rail.railPE, hotPE: s.rail.hotPE });
+  ok('C2 #rail 本体不吃事件（不挡正文点击），把手吃事件且右缘 hover 热区已移除',
+    s.rail.railPE === 'none' && s.rail.tabPE === 'auto' && s.rail.hotGone === true,
+    { railPE: s.rail.railPE, tabPE: s.rail.tabPE, hotGone: s.rail.hotGone });
 
   /* ---------- 历史回放：推理/工具默认收起 ---------- */
   ok('H1 历史回放的推理块默认收起', s.fold.length >= 1 && s.fold.every((f) => f.folded), s.fold);
@@ -286,10 +290,28 @@ async function main() {
     const w = document.querySelector('#stream .wrap.turn');
     return JSON.stringify(w ? Math.round(w.getBoundingClientRect().width) : -1);
   })()`));
-  const hotBox = JSON.parse(await ev(`(() => { const r = document.querySelector('#rail .rail-hot').getBoundingClientRect();
-     return JSON.stringify({x: Math.round(r.right - 3), y: Math.round(r.top + r.height / 2),
-       vw: innerWidth, vh: innerHeight, hit: (() => { const e = document.elementFromPoint(Math.round(r.right - 3), Math.round(r.top + r.height / 2)); return e ? e.className : null; })()}); })()`));
-  say('  ·热区几何 ' + JSON.stringify(hotBox));
+  // 主滚动条轨道必须命中 #stream 自己 —— 这是"拖不动滚动条"的直接反证：只要有浮层
+  // 盖在那条带上，elementFromPoint 就会返回浮层节点。
+  // 坐标刻意取 `#stream 盒子右缘 - 4`（= 9px 滚动条的正中间），而不是 innerWidth - 4：
+  // 后者在 headless 里会被文档级滚动条再吃掉 9px（实测 innerWidth 1440 / clientWidth 1431），
+  // 于是落点跑到视口之外，elementFromPoint 直接返回 null —— 那是探针坐标算错，不是页面有病。
+  const railBox = JSON.parse(await ev(`(() => { const r = document.querySelector('#rail .rail-tab').getBoundingClientRect();
+     return JSON.stringify({x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+       vw: innerWidth, vh: innerHeight}); })()`));
+  say('  ·把手几何 ' + JSON.stringify(railBox));
+  const barHit = () => ev(`(() => { const st = document.getElementById('stream');
+    const x = Math.round(st.getBoundingClientRect().right - 4), y = 450;
+    const e = document.elementFromPoint(x, y);
+    return JSON.stringify({ x, y, right: Math.round(st.getBoundingClientRect().right),
+      id: e ? (e.id || e.className || e.tagName) : null,
+      isStream: !!e && e.id === 'stream' }); })()`);
+  /* 内缩必须由实测的滚动条宽度决定，而不是 CSS 里写死一个数：
+   * Chrome 的 ::-webkit-scrollbar 是 9px，Firefox 不认那条规则会用平台默认（约 11~12px），
+   * 写死 9 在 Firefox 上就会重新压上滚动条 —— 本条断言守的就是"改完又复发"这条路。 */
+  const insetNow = JSON.parse(await ev(`(() => { const st = document.getElementById('stream');
+    const r = document.getElementById('rail');
+    return JSON.stringify({ bar: st.offsetWidth - st.clientWidth,
+      inset: parseFloat(getComputedStyle(r).right) || 0 }); })()`));
   // 预热一次：headless 下第一条 mouseMoved 只用于初始化光标位置，不产生 hover 转移
   const warp = async (x, y) => {
     await raw('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 700, y: 300 }, S.id);
@@ -297,11 +319,31 @@ async function main() {
     await raw('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, S.id);
     await wait(320);
   };
-  await warp(hotBox.x, hotBox.y);   // 真的把光标移到右缘热区
+  // 用户原话的病症：鼠标移到屏幕最右缘想拖滚动条，结果先弹出侧边栏。
+  // 现在划过那条轨道必须"什么都不发生"（落点同 barHit，取 #stream 右缘内的滚动条带）。
+  const barPt = JSON.parse(await ev(`(() => { const st = document.getElementById('stream');
+    return JSON.stringify({ x: Math.round(st.getBoundingClientRect().right - 4), y: 450 }); })()`));
+  await warp(barPt.x, barPt.y);
+  await wait(400);
+  s = await snap();
+  ok('C3a 鼠标移到右缘滚动条轨道上 → 不再弹出面板', s.rail.open === false, { barPt, open: s.rail.open });
+  const barIdle = JSON.parse(await barHit());
+  ok('C3a2 收起态下滚动条轨道命中 #stream 本体（浮层没占住那条带）',
+    barIdle.isStream === true, barIdle);
+  ok('C3a3 浮层内缩 ≥ 实测滚动条宽度（内缩值来自 JS 实测而非写死，换内核不会复发）',
+    insetNow.inset >= insetNow.bar && insetNow.inset > 0, insetNow);
+  // 展开：唯一的入口 = 点把手（真实点击，不是 .click()，顺带验命中测试）
+  await warp(railBox.x, railBox.y);
+  await raw('Input.dispatchMouseEvent', { type: 'mousePressed', x: railBox.x, y: railBox.y, button: 'left', clickCount: 1, buttons: 1 }, S.id);
+  await raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: railBox.x, y: railBox.y, button: 'left', clickCount: 1, buttons: 0 }, S.id);
   await wait(300);
   s = await snap();
-  ok('C3 鼠标移到右缘 → 面板展开（.open + opacity 1）',
+  ok('C3 点击右缘把手 → 面板展开（.open + opacity 1）',
     s.rail.open === true && s.rail.panelOpacity === '1', s.rail.panelOpacity);
+  // 展开后面板让开主滚动条：这条断言是本次修复的正题
+  const barOpen = JSON.parse(await barHit());
+  ok('C3b2 面板展开时主滚动条仍可命中（不被浮层盖住，用户照样能拖）',
+    barOpen.isStream === true, barOpen);
   // 关键几何验收：浮层展开不得改动正文排版（改动 = 整屏 reflow，本页最怕这个）
   const geo = JSON.parse(await ev(`(() => {
     const w = document.querySelector('#stream .wrap.turn');
@@ -329,18 +371,38 @@ async function main() {
   ok('C3c 面板展开时「↓ 最新」按钮可见且不被遮挡',
     visible === true && clash.skip !== true && clash.overlap === false && clash.hitSelf === true,
     { visible, clash });
-  // 热区不得侵入输入区：否则鼠标去点发送键会顺带弹出面板
-  const hotVsComposer = JSON.parse(await ev(`(() => {
-    const h = document.querySelector('#rail .rail-hot').getBoundingClientRect();
-    const c = document.getElementById('composer').getBoundingClientRect();
+  // 入口不得侵入输入区：原先那条 14px 右缘热区从 top 铺到 bottom:120，鼠标去点发送键
+  // 就会顺带弹出面板。现在只剩把手，仍然要守住"离输入区远一点"这条线。
+  const tabVsComposer = JSON.parse(await ev(`(() => {
+    const h = document.querySelector('#rail .rail-tab').getBoundingClientRect();
     const ids = ['send', 'stop', 'mic', 'think', 'input'];
     const touch = ids.filter((i) => { const e = document.getElementById(i); if (!e) return false;
       const r = e.getBoundingClientRect();
       return !(r.right < h.left || r.left > h.right || r.bottom < h.top || r.top > h.bottom); });
-    return JSON.stringify({ touch, belowComposer: h.bottom <= Math.round(c.top) + 1 });
+    return JSON.stringify({ touch, x: Math.round(h.x), y: Math.round(h.y) });
   })()`));
-  ok('C3d 右缘热区不侵入输入区（发送/停止/麦克风/输入框都不与热区重叠）',
-    hotVsComposer.touch.length === 0, hotVsComposer);
+  ok('C3d 把手不侵入输入区（发送/停止/麦克风/输入框都不与把手重叠）',
+    tabVsComposer.touch.length === 0, tabVsComposer);
+  /* 展开态下把手已让到面板左缘之外（见 css/rail.css 的 .open .rail-tab），
+     位置与收起态不同，必须重新量一次再走鼠标。
+     这条守的是"把手也绑了 mouseleave"：鼠标路径 面板 → 把手 → 正文 若缺了后一绑，
+     hide 永远不触发，面板就赖在屏幕上收不起来。 */
+  const tabOpen = JSON.parse(await ev(`(() => { const r = document.querySelector('#rail .rail-tab').getBoundingClientRect();
+     const p = document.querySelector('#rail .rail-panel').getBoundingClientRect();
+     return JSON.stringify({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+       clearOfPanel: Math.round(r.right) <= Math.round(p.left) + 1 }); })()`));
+  ok('C3e 展开态把手让到面板左缘之外（不压面板自己的滚动条）', tabOpen.clearOfPanel === true, tabOpen);
+  await warp(tabOpen.x, tabOpen.y);
+  await wait(200);
+  const openOnTab = await ev(`document.getElementById('rail').classList.contains('open')`);
+  await warp(400, 300);                       // 从把手移回正文
+  await wait(700);
+  const openAfter = await ev(`document.getElementById('rail').classList.contains('open')`);
+  ok('C3f 面板 → 把手 → 正文 这条路径能自动收起（把手补绑了 mouseleave）',
+    openOnTab === true && openAfter === false, { openOnTab, openAfter });
+  // 恢复展开现场：后面 C7 要用真实鼠标点面板内的条目，面板收着就打空了
+  await ev(`document.querySelector('#rail .rail-tab').click()`);
+  await wait(400);
   ok('C3b 面板展开不挤正文：.wrap 宽度不变、主区不出现横向溢出',
     geo.wrapW === wrapWBefore && geo.overflowX === 0, { now: geo, before: wrapWBefore });
   // stub 会话只有 1 条真实用户指令（另一条是 synthetic note，按设计不进速览）+ 多段回答

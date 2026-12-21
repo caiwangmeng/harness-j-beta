@@ -1,36 +1,51 @@
-/* harness-h5 · 由 style.css 拆分而来（原第 774-895 行，严格连续切片，内容未改一字）
- * 右缘对话速览栏（需求 c）：热区 / 小把手 / 面板 / 条目 / 影子条目 / 底部状态行。
- *  * 行为见 js/rail.js。最后一条 @media (max-width:760px) 关掉整个浮层（触屏没有 hover）。
+/* harness-h5 · 由 style.css 拆分而来（原第 774-895 行）
+ * 右缘对话速览栏（需求 c）：小把手 / 面板 / 条目 / 影子条目 / 底部状态行。
+ *  * 行为见 js/rail.js。最后一条 @media (max-width:760px) 关掉整个浮层
+ *  * （窄屏没有空间再压一块面板，会挡阅读；这是既有的产品取舍，与开合方式无关）。
+ *
+ * ⚠ 本文件不再是"逐字节切片"：修「拖右缘滚动条总是先弹出侧栏」时删掉了右缘 hover
+ * 热区那 4 条规则（.rail-hot 三态），并新增一条 `#rail.open .rail-tab`（把手让位）。
+ * 因此 tools/h5-css-equal.js 会在 #385~#388 报出偏差 —— 那是行为变更的必然结果，
+ * 不是拆分事故。（该闸门早先已因 css/stream.css 的 overflow-anchor 处于 FAIL，
+ * 本仓库后续对切片文件的改动都会累加到这里，判读时按"偏差是否= 本次有意的改动"来看。）
  */
 /* ================= 右缘速览栏（需求 c） =================
  * 默认不可见、不占布局宽度：#rail 只是一个绝对定位的浮层宿主（pointer-events:none，
- * 绝不挡正文点击），里面真正吃事件的只有 ①右缘 14px 热区 .rail-hot ②小把手 .rail-tab
- * ③展开后的面板本体。鼠标进入热区 → JS 给 #rail 打 .open → 面板滑出。
+ * 绝不挡正文点击），里面真正吃事件的只有 ①小把手 .rail-tab ②展开后的面板本体。
+ * **展开的唯一入口是点击把手**，鼠标划过右缘不再弹出（原因见下）。
  *
- * 为什么用 JS 而不是纯 CSS :hover：#rail 自身是 pointer-events:none，
- * `#rail:hover` 不会命中（hover 只落在命中链上的元素），所以开合交给 rail.js
- * 的 mouseenter/mouseleave 打 .open —— 顺带触屏点把手也能走同一条路径。
+ * 这里原本还有一条 14px 宽的右缘 hover 热区 `.rail-hot`，已删除：
+ * `#stream` 的纵向滚动条就贴在视口最右（`::-webkit-scrollbar { width: 9px }`），
+ * 而热区是 `right: 0; width: 14px; pointer-events: auto` —— 两条完全叠在一起。
+ * 于是"去抓滚动条"这个动作必然先命中热区 → mouseenter → 面板滑出 → 面板
+ * （z-index:6 + pointer-events:auto）反过来盖住滚动条，滚动条就再也拖不动了。
+ * 悬停即弹出本身就带有误触属性（路过右缘、拖滚动条、甚至只是手抖），
+ * 而速览是个低频导航件，不值得用"整条右缘都是触发区"去换它的可发现性。
+ *
+ * 同时 #rail 整体从右缘内缩 `--rail-inset`（由 js/rail.js 实测滚动条宽度后写入，
+ * 兜底 14px），把手与面板都不再压在那条轨道上：即便面板正开着，右侧滚动条也照常可拖。
+ * 面板原本是"贴边、右边不描边"的半胶囊，让开轨道后右缘悬空，故补回右侧描边。
+ *
+ * 为什么用 JS 而不是纯 CSS :hover 控制面板开合：#rail 自身是 pointer-events:none，
+ * `#rail:hover` 不会命中（hover 只落在命中链上的元素），所以 .open 的增删交给 rail.js
+ * 绑在 .rail-tab / .rail-panel 上 —— 触屏点把手也走同一条路径。
  * #main 是 position:relative，面板相对它定位，天然避开左侧会话栏。 */
 #rail {
-  position: absolute; top: 46px; right: 0; bottom: 0; width: 296px; z-index: 6;
+  /* --rail-inset 必须由 JS 按真实滚动条宽度实测（见 js/rail.js 的 syncRailInset），
+     这里的 14px 只是"脚本还没跑/量不到"时的兜底：Chrome 走 ::-webkit-scrollbar 是 9px，
+     Firefox 不认那条规则、默认滚动条约 11~12px，写死一个数迟早会有一边的内核重新压上。 */
+  position: absolute; top: 46px; right: var(--rail-inset, 14px); bottom: 0; width: 320px; z-index: 6;
   pointer-events: none;
+  /* 面板宽度只声明一次：展开时把手要按它把自己挪到面板左缘之外（见 .open .rail-tab），
+     写死两个数字迟早会不同步 —— 那时把手就会压在面板的滚动条上，又变成本次要修的那个毛病。 */
+  --rail-w: min(280px, 34vw);
 }
-/* 右缘热区：一条 14px 的带子，靠内侧给一点弱提示，不然没人知道那儿能展开。
-   bottom 收到 120px：#rail 铺到 main 底部，不切断就会把 #composer 右缘也变成热区——
-   鼠标去点发送/麦克风时顺带弹出一块面板，属于凭空多出来的干扰。 */
-#rail .rail-hot {
-  position: absolute; right: 0; top: 0; bottom: 120px; width: 14px; pointer-events: auto;
-  /* 用主题变量而不是写死灰色：亮色下 #888 这种中灰会在白底上留下一条脏边 */
-  background: linear-gradient(to left, var(--border-strong), transparent 70%);
-  opacity: .5; cursor: pointer;
-}
-#rail .rail-hot:hover { opacity: 1; }
-#rail.open .rail-hot { background: none; opacity: 1; }
-/* 小把手：贴在热区中段，默认压到近乎不可见（常驻就违反"默认不展示"） */
+/* 小把手：展开的唯一入口，默认压到近乎不可见（常驻就违反"默认不展示"） */
 #rail .rail-tab {
   position: absolute; right: 0; top: 42%; z-index: 2; pointer-events: auto;
   width: 20px; height: 46px; padding: 0; cursor: pointer;
-  border: 1px solid var(--border); border-right: none; border-radius: 8px 0 0 8px;
+  /* 四边都描边：容器已让开滚动条轨道，按钮不再"切出屏幕"，单边留白反而像没画完 */
+  border: 1px solid var(--border); border-radius: 8px;
   background: var(--panel2); color: var(--dim); font: 11px var(--mono);
   /* 「入口」可发现、「侧栏内容」默认不展示 —— 这两件事要分开。
      透明度压到 .16 实测图标对比度仅 1.17（等于没有入口），.85 + --dim ≈ 3.4
@@ -40,18 +55,23 @@
 }
 #rail .rail-tab:hover, #rail.open .rail-tab { opacity: 1; }
 #rail .rail-tab:hover { color: var(--accent); }
+/* 展开后把手让到面板左缘之外：它 z-index 比面板高，若仍留在 right:0，
+   就等于一块 20×46 的板子压在面板自身 .rail-list 的滚动条上 —— 那正是本次要消灭的
+   "想拖滚动条却被浮层吃掉"的毛病，不能在面板内部把它复制一遍。
+   让位后它同时充当"这块面板是从这儿开的"的视觉指针。 */
+#rail.open .rail-tab { right: var(--rail-w); }
 /* bottom 让开「↓ 最新」悬浮按钮（.jump 占 main 底 104~134px）：
    速览 z-index 比它高，不留空隙就会把那颗按钮整个盖住、点不到。 */
 #rail .rail-panel {
-  position: absolute; right: 0; top: 8px; bottom: 146px; width: min(280px, 34vw); pointer-events: none;
+  position: absolute; right: 0; top: 8px; bottom: 146px; width: var(--rail-w); pointer-events: none;
   display: flex; flex-direction: column; overflow: hidden;
   /* 半透 + 毛玻璃：浮层必然压到正文右缘（.wrap 是居中的 820px），
      实心面板会让那块文字"凭空消失"，透出轮廓才知道下面还有内容 */
   background: var(--panel);
   background: color-mix(in srgb, var(--panel) 88%, transparent);
   backdrop-filter: blur(6px) saturate(1.1); -webkit-backdrop-filter: blur(6px) saturate(1.1);
-  border: 1px solid var(--border); border-right: none;
-  border-radius: 10px 0 0 10px; box-shadow: -8px 0 24px #00000059;
+  border: 1px solid var(--border);
+  border-radius: 10px; box-shadow: -8px 0 24px #00000059;
   transform: translateX(104%); opacity: 0;
   transition: transform .16s ease, opacity .12s ease;
 }

@@ -1,13 +1,16 @@
 /* harness-j H5 · 右缘速览栏（需求 c）
  *
  * 每一轮压成两条一句话索引：用户说了什么 / 模型最终答了什么。默认不可见，
- * 鼠标移到屏幕右缘才滑出；点一条就把对应内容滚到视口上方 1/4 处并短暂描边。
+ * 点右缘那个 ☰ 把手才滑出（划过右缘不弹，见 css/rail.css）；点一条就把对应内容滚到视口上方 1/4 处并短暂描边。
  *
  * 为什么浮在右缘而不是往左侧 #sidebar 里塞一节：
  *  · 左栏是「会话级」（会话列表 / 待办），速览是「轮次级」，混在一起两边都不能各自折叠；
  *  · 浮层不占布局宽度 —— 收起时 .wrap 排版完全不变，展开也不会把正文挤窄导致整屏 reflow 跳动；
  *  · 只有 #stream 一个滚动根（贴底跟随 pump/settleBottom 都建立在这之上）。面板内部的
- *    overflow:auto 仅在 hover 展开时存在，不影响主滚动区，也不会与滚轮打架。
+ *    overflow:auto 仅在展开时存在，不影响主滚动区，也不会与滚轮打架；#rail 整体从右缘
+ *    内缩一条带（宽度按实测滚动条算，见 syncRailInset），正是把 #stream 那条 9px 的滚动条
+ *    留在可点范围内（原先贴着 right:0 铺过去，面板一展开就把主滚动条盖住，
+ *    用户"想拖滚动条"反而拖不动）。
  *
  * 为什么摘要缓存在 WeakMap 而不是 DOM dataset：
  * refreshTail()/上滑加载会整块替换 .wrap.turn 节点（见 cull.js §4.4），挂在节点上的派生
@@ -568,7 +571,32 @@ async function loadRailIndex() {
   if (idx.hasMore) fillIndex();
 }
 
-/** 面板开合（触屏没有 hover，靠右缘把手点击切换）。 */
+/**
+ * 浮层从右缘内缩多少像素：让开 #stream 的主滚动条。
+ *
+ * 病症（"拖右边的滚动条总是先弹出侧边栏"）的机制就是浮层原先铺到 right:0 ——
+ * 那条带子和 9px 的滚动条完全重合，鼠标去抓滚动条必然先命中浮层。这里按
+ * `offsetWidth - clientWidth` **实测**滚动条宽度，而不是写死 9：
+ *  · Chrome 走 css/composer.css 的 `::-webkit-scrollbar { width: 9px }` → 9；
+ *  · Firefox 不认那条伪元素规则、用平台默认滚动条（约 11~12px）→ 写死 9 就又压上了；
+ *  · macOS 开"滚动条自动隐藏"时是 overlay 滚动条 → 差值 0，退回兜底值，浮层略靠内，
+ *    仍然不会挡住任何东西（overlay 滚动条浮在最上层，本就不吃命中测试）。
+ * +4px 是手指/鼠标的容差余量。窗口尺寸变化不改这个数，但换显示器/改系统设置会，
+ * 所以 resize 时重测一次（走 rAF 合并，不跟布局抢帧）。
+ */
+function syncRailInset() {
+  if (!railEl) return;
+  const bar = streamEl.offsetWidth - streamEl.clientWidth;
+  const px = (Number.isFinite(bar) && bar > 0 ? bar : 14) + 4;
+  const want = px + 'px';
+  // 属性存在性判断：tools/h5-check.js 的 DOM 桩里 style 只是裸 {}，
+  // 没有 CSSStyleDeclaration 的方法，脚本自检里直接调会抛 TypeError。
+  const st = railEl.style;
+  if (!st || typeof st.setProperty !== 'function') return;
+  if (st.getPropertyValue('--rail-inset') !== want) st.setProperty('--rail-inset', want);
+}
+
+/** 面板开合（触屏没有 hover，靠把手点击切换）。 */
 function toggleRail(on) {
   if (!railEl) return;
   const open = on == null ? !railEl.classList.contains('open') : !!on;
@@ -594,9 +622,8 @@ function initRail() {
   if (!railEl.querySelector('.rail-list')) {
     // 兜底：脱离 index.html 单独跑时也要有面板（正常路径由 index.html 首屏就带着，
     // 免得"面板先没有、boot 后闪出来"）
-    railEl.innerHTML = '<div class="rail-hot"></div>'
-      + '<button class="rail-tab" type="button"'
-      + ' title="对话速览：鼠标移到屏幕右缘展开，点一条直接跳到该处">☰</button>'
+    railEl.innerHTML = '<button class="rail-tab" type="button"'
+      + ' title="对话速览：点击展开/收起，点一条直接跳到该处">☰</button>'
       + '<div class="rail-panel"><div class="rail-hd">速览'
       + '<span class="rail-sub">全部轮次 · 你 / AI 各一句 · 点击定位</span>'
       + '<button class="rail-all" type="button" data-foldall="1">全部收起</button></div>'
@@ -619,21 +646,28 @@ function initRail() {
   }
   // 开合的事件源只能是"参与命中测试"的节点：#rail 自身 pointer-events:none，
   // 不会成为 event target，浏览器也不保证给它派发 mouseenter（Chrome 实测不派）——
-  // 所以绑定点必须是 .rail-hot / .rail-tab / .rail-panel 这三个 auto 的节点本身，
+  // 所以绑定点必须是 .rail-tab / .rail-panel / .rail-ft 这些 auto 的节点本身，
   // 而不是它们的父容器。CSS 侧同理不用 #rail:hover。
-  const show = () => {
-    clearTimeout(hideAt);
-    if (!railEl.classList.contains('open')) toggleRail(true); else queueRail();  // 展开即保证数据新鲜
-  };
+  //
+  // **展开只能由点击把手触发**（原先挂在右缘热区上的 mouseenter 已随 .rail-hot 一起删）：
+  // 把手 hover 刻意也不开面板 —— 鼠标要从把手划进面板时经过它，若 hover 即弹，
+  // "点一下收起"就永远做不成（收起的瞬间手还搭在把手上，立刻又被弹开）。
+  // 把手只参与"别在半路收起"：mouseenter 撤掉收起定时器，mouseleave 重新计时 ——
+  // 少了后者，鼠标路径「面板 → 把手 → 正文」就永远不会触发 hide，面板收不起来。
+  const hold = () => clearTimeout(hideAt);                 // 鼠标回到浮层上：取消收起
   const hide = () => {
-    // 延时收：鼠标斜着划过热区与面板之间的缝隙、或面板内滚动瞬间让位，都不该立刻收走
+    // 延时收：鼠标斜着划过面板与把手之间的缝隙、或面板内滚动瞬间让位，都不该立刻收走
     clearTimeout(hideAt);
     hideAt = setTimeout(() => railEl.classList.remove('open'), HIDE_MS);
   };
-  for (const sel of ['.rail-hot', '.rail-tab', '.rail-panel', '.rail-ft']) {
+  if (tab) {
+    tab.addEventListener('mouseenter', hold);
+    tab.addEventListener('mouseleave', hide);
+  }
+  for (const sel of ['.rail-panel', '.rail-ft']) {
     const n = railEl.querySelector(sel);
     if (!n) continue;
-    n.addEventListener('mouseenter', show);
+    n.addEventListener('mouseenter', hold);
     n.addEventListener('mouseleave', hide);
   }
   railEl.addEventListener('click', (e) => {
@@ -644,6 +678,14 @@ function initRail() {
     if (tickQueued) return;
     tickQueued = requestAnimationFrame(() => { tickQueued = 0; markActive(); });
   }, { passive: true });
+  syncRailInset();
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    let rz = 0;
+    window.addEventListener('resize', () => {
+      if (rz) return;
+      rz = requestAnimationFrame(() => { rz = 0; syncRailInset(); });
+    }, { passive: true });
+  }
   queueRail();
   return railEl;
 }
@@ -651,4 +693,4 @@ function initRail() {
 export { HIDE_MS, JUMP_PAGES, RAIL_PAGE, LEAD, LEAD_VIEW, ONE, THROTTLE, build, cache, fetchIndex,
   fillIndex, floorTurn, focusNode, ghostRows, idx, initRail, jump, loadRailIndex, markActive,
   markRailStale, mergeRows, oneLine, paintFoot, queueRail, resetIndex, resetRail, reveal, rid,
-  rowsOf, setActive, sig, slice, syncFoldAll, toggleRail, turnBySeq };
+  rowsOf, setActive, sig, slice, syncFoldAll, syncRailInset, toggleRail, turnBySeq };

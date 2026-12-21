@@ -144,11 +144,21 @@ async function main() {
     ok('P5d 降级不影响页面其它部分（无 JS 异常）', R.exceptions.length === 0, R.exceptions.slice(0, 3));
   }
 
-  /* ---------- 展开面板（hover 右缘） ---------- */
-  ok('X0 展开面板', await hover('#rail .rail-hot'), '');
+  /* ---------- 展开面板（点右缘把手；hover 右缘已不再弹出，见 css/rail.css） ---------- */
+  const click = async (sel) => {
+    const b = JSON.parse(await ev(`(() => { const e = document.querySelector(${JSON.stringify(sel)});
+      if (!e) return '{}'; const r = e.getBoundingClientRect();
+      return JSON.stringify({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }); })()`));
+    if (!b.x) return false;
+    await raw('Input.dispatchMouseEvent', { type: 'mouseMoved', x: b.x, y: b.y }, S.id);
+    await raw('Input.dispatchMouseEvent', { type: 'mousePressed', x: b.x, y: b.y, button: 'left', clickCount: 1, buttons: 1 }, S.id);
+    await raw('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', clickCount: 1, buttons: 0 }, S.id);
+    return true;
+  };
+  ok('X0 展开面板（真实点击把手，不吃 .click() 后门）', await click('#rail .rail-tab'), '');
   await wait(600);
   const open = await ev(`document.getElementById('rail').classList.contains('open')`);
-  ok('X1 鼠标移到右缘 → 面板展开', open === true, open);
+  ok('X1 点击把手 → 面板展开', open === true, open);
   const notClamp = JSON.parse(await ev(`(() => { const p = document.querySelector('#rail .rail-panel').getBoundingClientRect();
     const w = document.querySelector('#stream .wrap'); return JSON.stringify({ pw: Math.round(p.width), wrapW: w ? Math.round(w.getBoundingClientRect().width) : 0 }); })()`));
   ok('X2 面板展开不挤正文（.wrap 宽度不变）', notClamp.pw > 100 && notClamp.wrapW === 820, notClamp);
