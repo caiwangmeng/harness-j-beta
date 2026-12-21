@@ -1,6 +1,7 @@
 package dev.harnessj.cli;
 
 import dev.harnessj.common.CliDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.WebDefaults;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -109,9 +110,10 @@ public final class ServeCommand {
     }
 
     /**
+    /**
      * @param workDirArg 装配级工作区（新建会话的默认目录）。null/空 = 沿用 {@code user.dir}。
      *                   这里必须由调用方（bin/harness-j.sh）显式给，否则「在家目录误启动一次」就会
-     *                   永久污染之后所有新建会话的 workdir——实测踩过，页面新会话全落在 /Users/apple。
+     *                   永久污染之后所有新建会话的 workdir——实测踩过，页面新会话全落在用户主目录。
      */
     public ServeCommand(int port, String webDirArg, String workDirArg) {
         this.port = port;
@@ -165,11 +167,23 @@ public final class ServeCommand {
         new ServeCommand(port, web, work).start();
     }
 
+    /**
+     * 前端目录解析：显式参数/env → 工作区兄弟目录 → 运行时推断的仓库根 → 家目录约定。
+     *
+     * <p>兜底不再是"某台机器某个账号的绝对路径"（那个常量已删）：换机器/换账号时它必然指向空气，
+     * 页面表现为一片 404 却看不出根因。现在按 {@link RepoPaths} 推断，全落空时退回工作区，
+     * 并在 404 文案里带上实际生效的 webDir（见 {@link #staticFile}）便于自查。
+     */
     private static Path resolveWebDir(String arg, Path workDir) {
-        if (arg != null && !arg.isBlank()) return Path.of(arg);
-        Path guess = workDir.resolveSibling(CliDefaults.DEF_WEB_DIR_SIBLING).normalize();
-        if (Files.isDirectory(guess)) return guess;
-        return Path.of(CliDefaults.DEF_FALLBACK_WEB_DIR);
+        if (arg != null && !arg.isBlank()) return Path.of(RepoPaths.expandHome(arg));
+        List<Path> candidates = RepoPaths.webDirCandidates(workDir);
+        for (Path p : candidates) {
+            if (Files.isDirectory(p)) return p;
+        }
+        Path last = candidates.isEmpty() ? workDir : candidates.get(candidates.size() - 1);
+        log.warn("未找到前端目录（已试 {} 个候选，末位 {}）。请用 {} 指定，serve 本体与 API 不受影响",
+                candidates.size(), last, CliDefaults.DEF_WEB_DIR_ENV);
+        return last;
     }
 
     /**
@@ -358,10 +372,7 @@ public final class ServeCommand {
         if (raw == null) return null;
         String s = raw.strip();
         if (s.isEmpty()) return null;
-        if (s.equals("~") || s.startsWith("~/") || s.startsWith("~" + java.io.File.separator)) {
-            s = System.getProperty("user.home") + s.substring(1);
-        }
-        return s;
+        return RepoPaths.expandHome(s);
     }
 
     private static String eventJson(Object e) {
@@ -1550,7 +1561,7 @@ public final class ServeCommand {
     }
 
     private static boolean isHomeDir(Path p) {
-        return p.toAbsolutePath().equals(Path.of(System.getProperty("user.home")).toAbsolutePath());
+        return p.toAbsolutePath().equals(Path.of(RepoPaths.home()).toAbsolutePath());
     }
 
     private AsrEngine asr() {

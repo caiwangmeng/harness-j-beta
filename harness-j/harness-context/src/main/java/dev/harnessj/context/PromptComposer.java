@@ -1,6 +1,7 @@
 package dev.harnessj.context;
 
 import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.prompts.SystemPrompts;
 
 import java.io.IOException;
@@ -73,7 +74,7 @@ public final class PromptComposer {
     static final class InstructionFinder {
 
         private static final List<Path> GLOBALS = java.util.Arrays.stream(ContextDefaults.DEF_GLOBAL_INSTRUCTION_FILES)
-                .map(rel -> Path.of(System.getProperty("user.home"), rel)).toList();
+                .map(rel -> Path.of(RepoPaths.home(), rel)).toList();
 
         static String find(Path workDir) {
             StringBuilder out = new StringBuilder();
@@ -134,7 +135,7 @@ public final class PromptComposer {
 
     /** 全局技能目录：~/.harness/skills。 */
     public static Path globalSkillsDir() {
-        return Path.of(System.getProperty("user.home"), ContextDefaults.DEF_GLOBAL_SKILLS_DIR);
+        return Path.of(RepoPaths.home(), ContextDefaults.DEF_GLOBAL_SKILLS_DIR);
     }
 
     /**

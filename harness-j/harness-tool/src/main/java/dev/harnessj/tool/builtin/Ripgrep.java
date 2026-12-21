@@ -1,5 +1,6 @@
 package dev.harnessj.tool.builtin;
 
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.ToolDefaults;
 import dev.harnessj.ctx.Ctx;
 
@@ -79,16 +80,16 @@ public final class Ripgrep {
         String name = isWindows() ? "rg.exe" : "rg";
         String path = System.getenv("PATH");
         if (path != null) {
+            // 分隔符按平台取：Windows 是 ';'，硬写 ':' 会让 PATH 探测整段失效
             for (String dir : path.split(File.pathSeparator)) {
                 if (dir.isBlank()) continue;
                 Path c = Path.of(dir, name);
                 if (Files.isRegularFile(c) && Files.isExecutable(c)) return c.toString();
             }
         }
-        String home = System.getProperty("user.home");
         for (String tpl : ToolDefaults.DEF_SEARCH_RG_CANDIDATES) {
-            Path c = Path.of(tpl.replace("~", home));
-            if (Files.isRegularFile(c) && Files.isExecutable(c)) return c.toString();
+            Path c = RepoPaths.expandHomePath(tpl);   // ~ → user.home，换用户自动跟着走
+            if (c != null && Files.isRegularFile(c) && Files.isExecutable(c)) return c.toString();
         }
         return "";
     }
@@ -138,7 +139,7 @@ public final class Ripgrep {
             cmd.addAll(args);
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(cwd.toFile());
-            pb.redirectInput(ProcessBuilder.Redirect.from(new File(isWindows() ? "NUL" : "/dev/null")));
+            pb.redirectInput(ProcessBuilder.Redirect.from(new File(RepoPaths.nullDevice())));
             p = pb.start();
 
             // stderr 独立虚拟线程排空（否则管道满会把 rg 阻塞死），只保留前 8KB 用于报错。[OC rg ERROR_BYTES]

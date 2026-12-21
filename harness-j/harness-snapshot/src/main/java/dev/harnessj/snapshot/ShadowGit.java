@@ -1,5 +1,6 @@
 package dev.harnessj.snapshot;
 
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.SnapshotDefaults;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -78,7 +79,7 @@ public final class ShadowGit implements SnapshotHook {
         if (disabled) return false;
         if (probed) return probeOk;
         // 家目录/根级大目录禁止影子快照：git add -A 会全盘扫描阻塞主循环。
-        Path home = Path.of(System.getProperty("user.home"));
+        Path home = Path.of(RepoPaths.home());
         if (workTree.equals(home) || workTree.getParent() == null) {
             disabled = true;
             probeOk = false;

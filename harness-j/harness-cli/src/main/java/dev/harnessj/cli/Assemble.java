@@ -2,6 +2,7 @@ package dev.harnessj.cli;
 
 import dev.harnessj.common.CliDefaults;
 import dev.harnessj.common.EngineDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.engine.AgentEngine;
 import dev.harnessj.engine.EngineConfig;
 import dev.harnessj.event.EventBus;
@@ -107,7 +108,7 @@ public final class Assemble {
         approvals.bindGrant(permission);
 
         // 快照钩子：家目录工作区自动关闭（防 git add -A 全盘扫描）。
-        boolean homeDir = workDir.toAbsolutePath().equals(Path.of(System.getProperty("user.home")).toAbsolutePath());
+        boolean homeDir = workDir.toAbsolutePath().equals(Path.of(RepoPaths.home()).toAbsolutePath());
         if (homeDir && !o.noSnapshot) log.warn("工作区=家目录，快照已自动关闭（请在项目目录启动，避免 git add -A 全盘扫描）");
         // of() 而非 new：同一工作区复用同一实例（共享 init/index/熔断状态），不同工作区各自独立
         // —— 会话切目录后 forSession() 会取到对应目录的实例，快照范围与工具写入范围这才对得上。
@@ -390,7 +391,10 @@ public final class Assemble {
                     int eq = l.indexOf('=');
                     if (eq <= 0) continue;
                     m.put(l.substring(0, eq).strip(),
-                            l.substring(eq + 1).strip().replaceAll("^\"|\"$|'$", ""));
+                            // 展开 ~/$HOME/$HARNESS_REPO_ROOT：conf 是 shell 语法，脚本 source 时会自动展开，
+                            // 而这里逐行自解析不会 —— 不补这一步，IDE/裸 java -jar 起进程时
+                            // conf 里写的 "~/x" 就是个字面量路径（换机器/换账号必挂）。
+                            RepoPaths.expandVars(l.substring(eq + 1).strip().replaceAll("^\"|\"$|'$", "")));
                 }
                 log.info("已加载 legacy 配置 {}", f);
                 return m;
@@ -474,10 +478,7 @@ public final class Assemble {
         String v = System.getenv(CliDefaults.DEF_WORK_DIR_ENV);
         if (v == null || v.isBlank()) v = System.getenv(CliDefaults.DEF_WORKSPACE_ENV);
         if (v == null || v.isBlank()) return Path.of(System.getProperty("user.dir"));
-        if (v.equals("~") || v.startsWith("~/")) {
-            v = System.getProperty("user.home") + v.substring(1);
-        }
-        return Path.of(v).toAbsolutePath().normalize();
+        return Path.of(RepoPaths.expandHome(v)).toAbsolutePath().normalize();
     }
 
     private static String deriveId(Path workDir) {

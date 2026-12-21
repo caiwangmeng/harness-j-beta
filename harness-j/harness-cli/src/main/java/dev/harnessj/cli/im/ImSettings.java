@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import dev.harnessj.common.CliDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.im.ImConfig;
 import dev.harnessj.im.ImDefaults;
 
@@ -38,8 +39,6 @@ public final class ImSettings {
 
     /** 相对仓库根的默认配置位置（与 harness.conf 同风格：真实密钥不进 git）。 */
     private static final String REL_PATH = "self/feishu/feishu_config.json";
-    /** 本机兜底：与 {@code CliDefaults.DEF_FALLBACK_WEB_DIR} 同一套做法（工程既有风格）。 */
-    private static final String FALLBACK_ABS = "/Users/apple/soft/ai/harness-j-beta/" + REL_PATH;
 
     private ImSettings() {
     }
@@ -92,7 +91,7 @@ public final class ImSettings {
         List<Path> out = new ArrayList<>();
         add(out, System.getenv(ImDefaults.ENV_CONFIG));
         // HARNESS_J_HOME 由 bin/harness-j.sh 导出；没导出时从工作区往上找 self/feishu。
-        Path home = child(System.getenv("HARNESS_J_HOME"), "../" + REL_PATH);
+        Path home = child(RepoPaths.expandHome(System.getenv("HARNESS_J_HOME")), "../" + REL_PATH);
         if (home != null) out.add(home);
         if (dataDir != null) out.add(sibling(dataDir.getParent(), "feishu.json"));
         if (workDir != null) {
@@ -100,9 +99,18 @@ public final class ImSettings {
             out.add(sibling(workDir.getParent(), REL_PATH));
             out.add(sibling(workDir.getParent(), "../" + REL_PATH));
         }
-        out.add(Path.of(FALLBACK_ABS));
+        // 兜底：运行时推断的仓库根（换机器/换账号都能命中）。原先这里是写死的
+        // /Users/xxx/... 绝对路径，一旦不在那台机器上就永久落空，且落空得毫无征兆。
+        Path root = RepoPaths.repoRoot();
+        if (root != null) {
+            out.add(root.resolve(REL_PATH).normalize());
+            // 推断到的若是 harness-j/ 本身（有人把工程目录当仓库根用），其父目录也试一次
+            if (root.getParent() != null) {
+                out.add(root.getParent().resolve(REL_PATH).normalize());
+            }
+        }
 
-        // 去重：workDir 本身、它的父目录、FALLBACK_ABS 常常指向同一个文件。
+        // 去重：workDir 本身、它的父目录、仓库根候选常常指向同一个文件。
         // 不去重的话一个格式写坏的配置会连报 4 遍（实测），既刷屏也让人误以为有 4 个文件。
         return new ArrayList<>(new java.util.LinkedHashSet<>(out));
     }
@@ -260,7 +268,8 @@ public final class ImSettings {
     private static void add(List<Path> list, String raw) {
         if (raw == null || raw.isBlank()) return;
         try {
-            list.add(Path.of(raw.strip()).toAbsolutePath().normalize());
+            Path p = RepoPaths.expandHomePath(raw);   // 允许写 "~/feishu.json"：换账号不用改配置
+            if (p != null) list.add(p);
         } catch (Exception bad) {
             // 路径写畸形就跳过：配置装载不该把异常抛给启动流程
         }

@@ -17,6 +17,19 @@
 # 为什么结构化日志优先：历史上 stdout 渲染流与 stderr 混写一份 ~/.harness-j.log，ANSI 碎片占掉
 # 99% 的行数（实测 36MB/29.7 万行里只有 2361 行带时间戳），"翻半天看不到日志"就是这么来的。
 # 现在三条流各自落盘，本命令默认给你能 grep 的那份。
+# HOME 兜底：pid/日志/runtime 副本/临时目录全落在 $HOME 下，而 cron、CI runner、
+# 部分 su/sudo 会话里 HOME 是未设置的——那时不是"起不来"，而是静默把日志、
+# runtime jar 副本写到 "/.harness/..."（文件系统根部），换环境后才炸且归因极难。
+# 这里先补齐（主脚本 set -u 之前、其余脚本取值之前），保证任何调用环境下都有一个可写的家目录。
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+  # 退到临时目录下的专属家（而不是 $(pwd)）：起进程的位置十有八九就是工程目录，
+  # 拿它当 HOME 会把 pid/日志写进 git 仓库，污染 git status 还被误当成工程产物。
+  _HT="${TMPDIR:-/tmp}"; _HT="${_HT%/}"      # TMPDIR 末自带 '/'，不去掉会拼出 //harness-home
+  HOME="$_HT/harness-home"
+  mkdir -p "$HOME" 2>/dev/null || HOME="$_HT"
+  export HOME; unset _HT
+fi
+
 LOG="${HARNESS_LOG_TARGET:-$HOME/.harness-j/harness.log}"
 RAW_LOG="${HARNESS_LOG_FILE:-$HOME/.harness-j.stderr.log}"
 RENDER_LOG="${HARNESS_RENDER_LOG:-$HOME/.harness-j.render.log}"
@@ -33,14 +46,36 @@ PROBE_DIR="${HARNESS_PROBE_DIR:-$GCLOG_DIR}"
 # 顺序：HARNESS_WORK_DIR > HARNESS_WORKSPACE(旧名) > 运行中 serve 的真实 cwd > $PWD。
 # 第 3 级是关键：serve 的 .harness 落在它自己的 cwd，人在别的目录敲 `harness-j-log.sh db`
 # 就会看到"库不存在"，或者翻到几周前的旧库并据此误判工作目录（实测踩过）。
+# 谁在监听 $PORT：lsof 优先，没装 lsof 的极简 Linux 回落 ss/netstat。
+# 少了这层回落，本命令在容器里会"看不见"活着的 serve，ws 子命令报的 cwd 就成了空。
+port_listeners() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null
+    return 0
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp 2>/dev/null | grep -E "[:.]$PORT[[:space:]]" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+    return 0
+  fi
+  netstat -ltnp 2>/dev/null | awk -v p="[:.]$PORT\$" '$4 ~ p {split($7,a,"/"); print a[1]}' | sort -u
+}
+
 serve_pid() {
   local p=""
   if [ -f "$PIDF" ]; then p=$(tr -dc '0-9' <"$PIDF" 2>/dev/null); fi
   [ -n "$p" ] && kill -0 "$p" 2>/dev/null || p=""
-  [ -z "$p" ] && p=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)
+  [ -z "$p" ] && p=$(port_listeners | head -1)
   [ -z "$p" ] && p=$(ps -ww -eo pid=,command= 2>/dev/null \
-      | grep -E -- '-jar [^ ]*harness-cli[^ ]*\.jar( [^ ]+)* serve' | awk '{print $1; exit}')
+      | grep -E -- '(-jar|-cp) [^ ]*harness-cli[^ ]*\.jar( [^ ]+)* serve' | awk '{print $1; exit}')
   printf '%s' "$p"
+}
+
+# 文件 mtime：BSD(stat -f) 与 GNU(stat -c) 语法不同，两种都试，取不到就报"未知"。
+file_mtime() {
+  local t
+  t=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$1" 2>/dev/null) && [ -n "$t" ] && { printf '%s' "$t"; return; }
+  t=$(stat -c '%y' "$1" 2>/dev/null | cut -c1-19) && [ -n "$t" ] && { printf '%s' "$t"; return; }
+  printf '未知'
 }
 
 phys() {   # 归一到物理路径：macOS 下 /tmp→/private/tmp，JVM user.dir 与 lsof 都报物理路径，
@@ -50,7 +85,10 @@ phys() {   # 归一到物理路径：macOS 下 /tmp→/private/tmp，JVM user.di
 
 SERVE_CWD=""
 SPID=$(serve_pid)
-[ -n "$SPID" ] && SERVE_CWD=$(lsof -a -p "$SPID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+if [ -n "$SPID" ]; then
+  command -v lsof >/dev/null 2>&1 && SERVE_CWD=$(lsof -a -p "$SPID" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+  [ -z "$SERVE_CWD" ] && [ -r "/proc/$SPID/cwd" ] && SERVE_CWD=$(readlink "/proc/$SPID/cwd" 2>/dev/null)
+fi
 
 # ---------- 日志落点：优先信运行中进程的真实 JVM 参数 ----------
 # 本命令不会 source config/harness.conf，而 conf 能改 HARNESS_TMP_DIR / HARNESS_LOG_TARGET；
@@ -139,7 +177,7 @@ case "${1:-50}" in
        fi
        SNAP="$PROBE_DIR/probe.json"
        if [ -f "$SNAP" ]; then
-         echo "# $SNAP (改于 $(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$SNAP" 2>/dev/null))"
+         echo "# $SNAP (改于 $(file_mtime "$SNAP"))"
          if command -v python3 >/dev/null; then python3 -m json.tool "$SNAP" 2>/dev/null || cat "$SNAP"
          else cat "$SNAP"; fi
        fi ;;

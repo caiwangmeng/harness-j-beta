@@ -1,6 +1,7 @@
 package dev.harnessj.multiinput;
 
 import dev.harnessj.common.AsrDefaults;
+import dev.harnessj.common.RepoPaths;
 import java.util.function.Function;
 
 /**
@@ -26,9 +27,10 @@ public final class AsrFactory {
 
         String style = nz(cfg.apply("HARNESS_ASR_STYLE"), AsrDefaults.DEF_ASR_STYLE);
         AsrEngine qwen = new QwenAsr(base, key, model, style);
+        // 用户显式给的路径也支持 ~ 前缀：配置文件里写 "~/soft/whisper-cli" 换账号才不用改
         AsrEngine whisper = new WhisperCppAsr(new WhisperCppAsr.Options(
-                nz(cfg.apply("HARNESS_WHISPER_BIN"), WhisperCppAsr.findBin()),
-                nz(cfg.apply("HARNESS_WHISPER_MODEL"), WhisperCppAsr.findModel()),
+                nz(RepoPaths.expandHome(cfg.apply("HARNESS_WHISPER_BIN")), WhisperCppAsr.findBin()),
+                nz(RepoPaths.expandHome(cfg.apply("HARNESS_WHISPER_MODEL")), WhisperCppAsr.findModel()),
                 AsrDefaults.DEF_ASR_LANG.equals(lang) ? AsrDefaults.DEF_WHISPER_LANG : lang,
                 num(nz(cfg.apply("HARNESS_WHISPER_THREADS"), String.valueOf(AsrDefaults.DEF_WHISPER_THREADS)), AsrDefaults.DEF_WHISPER_THREADS),
                 "1".equals(nz(cfg.apply("HARNESS_WHISPER_GPU"), "0")),

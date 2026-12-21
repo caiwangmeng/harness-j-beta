@@ -1,6 +1,7 @@
 package dev.harnessj.tool.builtin;
 
 import dev.harnessj.common.ContextDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.ToolDefaults;
 import dev.harnessj.common.ToolNames;
 import dev.harnessj.common.prompts.ToolPrompts;
@@ -29,7 +30,7 @@ public final class ReadSkillTool implements BaseTool {
         for (String d : DIRS) {
             roots.add(workDir.resolve(d));
         }
-        roots.add(Path.of(System.getProperty("user.home"), ContextDefaults.DEF_GLOBAL_SKILLS_DIR));
+        roots.add(Path.of(RepoPaths.home(), ContextDefaults.DEF_GLOBAL_SKILLS_DIR));
         for (Path dir : roots) {
             if (!Files.isDirectory(dir)) continue;
             try (Stream<Path> s = Files.walk(dir, ToolDefaults.DEF_SKILL_WALK_DEPTH)) {

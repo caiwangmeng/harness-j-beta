@@ -1,7 +1,7 @@
 # harness-j 运行时外部输入 · 运行产物落盘清单
 
 > 实测口径：2026-12-19 15:53，macOS 12.7.6 / Temurin 21.0.13.1，2 核 4 线程 / 8GB。
-> 活体进程：`pid=53021`（`harness-cli serve`，cwd=`/Users/apple/soft/ai/harness-j-beta`，uptime≈3.2h，fd=126/256）。
+> 活体进程：`pid=53021`（`harness-cli serve`，cwd=`<仓库根>`，uptime≈3.2h，fd=126/256）。
 > 本文所有路径/体量均为**本机实测值**（`lsof -p 53021` + `du` + `stat` + `sqlite3` + 读代码取证），
 > 代码证据格式 `类名:行号`。与 `self/清库与清日志-风险评估-20261219.md` 互为引用（那篇讲"能不能删"，这篇讲"有什么"）。
 
@@ -103,7 +103,7 @@ HARNESS_ASR  HARNESS_WHISPER_BIN  HARNESS_WHISPER_MODEL  HARNESS_WHISPER_THREADS
 | ↳ anthropic 协议 | `HARNESS_BASE_URL` / provider 段 | `base[/v1]/messages`，头 `x-api-key` + `anthropic-version: 2023-06-01` | `AnthropicClient.java:80-87` |
 | ↳ openai 兼容 | 同上 | `base + /chat/completions`，头 `Authorization: Bearer` | `OpenAICompatClient.java:122-128` |
 | **API KEY** | `provider.options.apiKey`（推荐写 `{env:...}`/`{file:...}`）→ 否则 env：anthropic `HARNESS_API_KEY\|ANTHROPIC_API_KEY`；openai `HARNESS_API_KEY\|OPENAI_API_KEY\|ZHIPU_API_KEY\|DEEPSEEK_API_KEY` | 缺失且无 harness.json → 退回 `mock` 演示 | `Assemble.java:304-308,277-284` |
-| 飞书 IM 通道 | `$HARNESS_FEISHU_CONFIG` → `self/feishu/feishu_config.json` → `.harness/feishu.json` → … → **硬编码兜底** `/Users/apple/soft/ai/harness-j-beta/self/feishu/feishu_config.json`（本机命中，145B） | 域名默认 `https://open.feishu.cn`；`HARNESS_FEISHU=off` 连文件都不读 | `ImSettings.java:91-107,40-42,57-61`；`ImDefaults.java:60` |
+| 飞书 IM 通道 | `$HARNESS_FEISHU_CONFIG` → `$HARNESS_J_HOME/../self/feishu/…` → `.harness/feishu.json` → 工作区及父/祖父目录下的 `self/feishu/…` → **运行时推断的仓库根** `RepoPaths.repoRoot()/self/feishu/feishu_config.json`（本机命中） | 域名默认 `https://open.feishu.cn`；`HARNESS_FEISHU=off` 连文件都不读；env 值支持 `~/` 展开 | `ImSettings.java:candidates()/add()`；`RepoPaths.java`；`ImDefaults.java:60` |
 | 飞书通道实现 jar | `$HARNESS_FEISHU_JAR` 或 `d-impl/harness-im-feishu/target/*-all.jar`（本机命中，`ServiceLoader` 挂载） | 缺则 `ImMount` 只 WARN | `bin/harness-j.sh:38-47`；`ImChannelLoader.java:27` |
 | 云 ASR（备选） | `HARNESS_ASR_KEY/BASE_URL/MODEL/STYLE/LANG`，base 未给时从 `HARNESS_BASE_URL` 推导，兜底 `https://dashscope.aliyuncs.com/compatible-mode/v1` | 本机 `HARNESS_ASR=whisper`（离线，不走云） | `AsrFactory.java:20-24`；`QwenAsr.java:56-67` |
 | `web_fetch` 任意 URL | 模型给 | UA `harness-j/0.1`，上限 8MB/15s | `WebFetchTool.java:47-60` |
@@ -125,8 +125,8 @@ HARNESS_ASR  HARNESS_WHISPER_BIN  HARNESS_WHISPER_MODEL  HARNESS_WHISPER_THREADS
 ### 1.7 前端静态资源（serve 的输入，不打进 jar）
 
 - `serve` 从**磁盘目录**按 URL 路径直读：`Files.readAllBytes(webDir/<path>)`，防穿越（`f.startsWith(webDir)`），手写 Content-Type + `Cache-Control: no-cache`（ES Module 免构建直发）— `ServeCommand.java:1591-1620`。
-- 解析序：位置参 / `--web` → `HARNESS_WEB_DIR` → `workDir/../harness-front/harness-h5`（兄弟目录存在才用）→ **硬编码兜底 `/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5`**（`CliDefaults.java:74,84,86`；`bin/harness-j.sh:94,241`）。本机命中该目录，40 个文件。
-- 实测 jar 内**无任何** `.html/.css/.js`（`harness-cli/pom.xml` 的 shade 只合 class + `META-INF/services`）→ **换机必须改兜底路径或显式传 `--web`**，否则页面 404 而接口正常。
+- 解析序（Java 侧 `ServeCommand.resolveWebDir` → `RepoPaths.webDirCandidates`）：位置参 / `--web` → `HARNESS_WEB_DIR` → 工作区兄弟目录 `harness-front/harness-h5` → 工作区内同名相对路径 → **推断出的仓库根 / 工程根** → 家目录约定；全落空则取末位候选并 WARN，绝不返回一个凭空写死的路径。脚本侧 `bin/harness-j.sh:resolve_web_dir` 同口径。本机命中 `<仓库根>/harness-front/harness-h5`。
+- 实测 jar 内**无任何** `.html/.css/.js`（`harness-cli/pom.xml` 的 shade 只合 class + `META-INF/services`）→ 前端必须与工程一起部署。**换机不再需要改任何常量**：目录位置由脚本/`RepoPaths` 现场推断；只有把前端挪出上述候选布局时才需显式 `--web`/`HARNESS_WEB_DIR`。（旧实现在 `CliDefaults.DEF_FALLBACK_WEB_DIR` 写死某机器某账号的绝对路径，换环境即 404 且无提示，已废弃。）
 
 ---
 
@@ -244,7 +244,7 @@ HARNESS_ASR  HARNESS_WHISPER_BIN  HARNESS_WHISPER_MODEL  HARNESS_WHISPER_THREADS
 ~/.harness-j.log               36.6MB ← 历史遗留混写
 ~/.harness-j.pid               6B
 
-<工作区>/                      /Users/apple/soft/ai/harness-j-beta
+<工作区>/                      $HARNESS_REPO_ROOT（本机即 harness-j-beta 根）
 ├── .harness/                  465MB
 │   ├── harness.db 13MB + -wal 4.9MB + -shm   ★ 现役会话库（pid 53021 持有）
 │   ├── harness.db.bak-20261218 4.4MB(+shm/wal) 手备

@@ -8,10 +8,13 @@
  * 顺带覆盖：/api/done 被真调用（服务端登记必须作废，否则下次轮询角标又长回来）、
  *          侧栏收起态（52px 窄栏）下角标塌成色点仍可见。
  *
- * 跑法（与 h5-sort-test 同一套前置）：
- *   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
- *       --headless=new --remote-debugging-port=9333 --user-data-dir=/tmp/h5-done-prof &
- *   node tools/h5-done-test.js [devtoolsPort=9333] [stubPort=8799] */
+ * 跑法（与 h5-sort-test 同一套前置；Chrome 路径与 profile 目录按本机实际情况替换，
+ *   可直接用 node -e "console.log(require('./tools/h5-env').chromeBin())" 查）：
+ *   "$(node -e "console.log(require('./tools/h5-env').chromeBin())")" \
+ *       --headless=new --remote-debugging-port=9333 \
+ *       --user-data-dir="$(node -e "console.log(require('./tools/h5-env').profileDir('h5-done-prof'))")" &
+ *   node tools/h5-done-test.js [devtoolsPort=9333] [stubPort=8799]
+ * 注意 --user-data-dir 别写死 /tmp/...：os.tmpdir() 才是跨平台可写的落点（见 h5-env.js）。 */
 const http = require('http');
 const fs = require('fs');
 const path = require('path');

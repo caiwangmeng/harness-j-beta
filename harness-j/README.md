@@ -112,8 +112,12 @@
 - `limit.context/output` 直接喂给溢出判定与 `maxOutputTokens`，取代原先写死的模型限额简表（无配置时才按模型名猜）。
 - 模板：`config/harness.json.example`；真实文件 `config/harness.json`（含密钥，已 gitignore）。
 
-**非模型配置**仍在 `config/harness.conf`（600 权限，已 gitignore）：`JAVA_HOME`、`HARNESS_PROMPT_CACHE`、
-ASR（`HARNESS_ASR/WHISPER_*`）。查找顺序 `$HARNESS_CONF → ./config/harness.conf → ../config/harness.conf`，
+**非模型配置**仍在 `config/harness.conf`（600 权限，已 gitignore；从 `config/harness.conf.example` 复制）：
+`JAVA_HOME`（**可留空**，`bin/resolve-jdk.sh` 会按 JAVA_HOME → `/usr/libexec/java_home -v 21` → PATH 逐级探测）、
+`HARNESS_PROMPT_CACHE`、ASR（`HARNESS_ASR/WHISPER_*`）。conf 里的路径可写 `~/` 或 `$HOME/`
+（shell source 与 Java 侧 `Assemble.loadConf` 都会展开），所以同一份配置换机器/换账号仍然有效；
+工程位置类变量（`HARNESS_J_HOME`、`HARNESS_REPO_ROOT`）由启动脚本按自身所在目录推导并导出，无需手写。
+查找顺序 `$HARNESS_CONF → ./config/harness.conf → ../config/harness.conf`，
 环境变量优先。**无 harness.json 时**，其中的 `HARNESS_PROVIDER/BASE_URL/API_KEY/MODEL` 仍作为兜底老路径。
 
 一键使用：`./config/harness.sh run -d <dir> -p "任务"` 或 `./config/harness.sh serve 48080`。
@@ -231,15 +235,21 @@ harness-j/
 
 ## Web 控制台
 
-前端目录：`/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5`（零构建 vanilla JS）。
+前端目录：`<仓库根>/harness-front/harness-h5`（与 `harness-j/` 同级；零构建 vanilla JS）。
+位置由启动脚本按自身所在目录推导（`bin/harness-j.sh` 的 `resolve_web_dir`）与 Java 侧
+`RepoPaths.webDirCandidates()` 兜底，换机器/换账号不用改任何配置；`harness-j.sh status` 会打印实际取值。
 JS 在 `js/`（24 个 ES Module，地图见 `js/main.js` 顶部注释），CSS 在 `css/`（15 个按域拆分的样式表，
 引入顺序即层叠顺序，`index.html` 里有说明）。后端 `handleStatic` 按 webDir 取任意路径并按后缀给
 `text/javascript` / `text/css`，所以两侧都不需要打包。
 
 ```bash
-HARNESS_WEB_DIR=/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5 \
-  $JAVA_HOME/bin/java -jar harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar serve 48080
+# 在仓库根执行：前端目录能自动推断出来，HARNESS_WEB_DIR 只在非常规布局时才需要写
+$JAVA_HOME/bin/java -jar harness-j/harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar serve 48080
 # 打开 http://localhost:48080
+
+# 前端不在默认位置时再显式指定（支持 ~ 与 $HOME，Java 侧也会展开）：
+HARNESS_WEB_DIR=~/work/harness-j-beta/harness-front/harness-h5 \
+  $JAVA_HOME/bin/java -jar harness-j/harness-cli/target/harness-cli-0.1.0-SNAPSHOT.jar serve 48080
 ```
 
 能力：多会话侧栏 / SSE 流式打字机 / 思考块 / 工具卡片(状态+输出展开) / 审批卡片(once/always/reject) /

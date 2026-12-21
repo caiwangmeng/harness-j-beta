@@ -12,8 +12,11 @@
  *   4) 拖拽期间 SSE/轮询触发的 loadSessions 不得把列表重建（拖到一半不能飞）。
  *
  * 跑法（需 Chrome for Testing 或 Chrome，用临时 profile 起远程调试口）：
- *   "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" \
- *       --headless=new --remote-debugging-port=9333 --user-data-dir=/tmp/h5-prof &
+ *   "$(node -e "console.log(require('./tools/h5-env').chromeBin())")" \
+ *       --headless=new --remote-debugging-port=9333 \
+ *       --user-data-dir="$(node -e "console.log(require('./tools/h5-env').profileDir('h5-prof'))")" &
+ *   # Chrome 位置交给 h5-env.chromeBin()（mac/Linux/Windows + CHROME_BIN 覆盖），
+ *   # 不再写死 /Applications/...；profile 落点同理不用 /tmp。
  *   node tools/h5-sort-test.js [devtoolsPort=9333] [stubPort=8797] */
 const http = require('http');
 const fs = require('fs');

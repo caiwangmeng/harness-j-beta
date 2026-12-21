@@ -1,5 +1,6 @@
 package dev.harnessj.tool.builtin;
 
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.ToolDefaults;
 import dev.harnessj.common.prompts.ToolPrompts;
 import dev.harnessj.schema.ToolDefinition;
@@ -125,7 +126,7 @@ public final class BashTool implements BaseTool {
         ProcessBuilder pb = new ProcessBuilder("bash", "-c", ToolDefaults.DEF_BASH_PIPEFAIL_PREFIX + command);
         pb.directory(ctx.workDir().toFile());
         pb.redirectErrorStream(true); // 合并 stdout+stderr [JC]
-        pb.redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null"))); // stdin 忽略 [OC shell.ts:303]
+        pb.redirectInput(ProcessBuilder.Redirect.from(new java.io.File(RepoPaths.nullDevice()))); // stdin 忽略 [OC shell.ts:303]
 
         Process p = pb.start();
         // 滚动缓冲保留尾部行，超限从头部丢弃；reader 独立虚拟线程，主轮询负责超时与取消。[OC shell.ts:439-450]

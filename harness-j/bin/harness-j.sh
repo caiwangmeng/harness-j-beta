@@ -10,12 +10,40 @@
 # 工作区（新建会话的默认目录 + .harness 数据目录落在哪）优先级：
 #   HARNESS_WORK_DIR > HARNESS_WORKSPACE（兼容旧名） > 当前目录 $PWD
 # 显式指定过 HARNESS_WORK_DIR 时，它赢过 $PWD——因为 serve 是常驻的，靠"在哪个目录敲命令"
-# 决定工作区太脆弱：实测在家目录误启动一次，之后所有新会话都落在 /Users/apple。
+# 决定工作区太脆弱：实测在家目录误启动一次，之后所有新会话都落在用户主目录。
+# HOME 兜底：pid/日志/runtime 副本/临时目录全落在 $HOME 下，而 cron、CI runner、
+# 部分 su/sudo 会话里 HOME 是未设置的——那时不是"起不来"，而是静默把日志、
+# runtime jar 副本写到 "/.harness/..."（文件系统根部），换环境后才炸且归因极难。
+# 这里先补齐（主脚本 set -u 之前、其余脚本取值之前），保证任何调用环境下都有一个可写的家目录。
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+  # 退到临时目录下的专属家（而不是 $(pwd)）：起进程的位置十有八九就是工程目录，
+  # 拿它当 HOME 会把 pid/日志写进 git 仓库，污染 git status 还被误当成工程产物。
+  _HT="${TMPDIR:-/tmp}"; _HT="${_HT%/}"      # TMPDIR 末自带 '/'，不去掉会拼出 //harness-home
+  HOME="$_HT/harness-home"
+  mkdir -p "$HOME" 2>/dev/null || HOME="$_HT"
+  export HOME; unset _HT
+fi
+
 set -u
 
-HARNESS_J_HOME="${HARNESS_J_HOME:-/Users/apple/soft/ai/harness-j-beta/harness-j}"
-# 脚本自身所在目录：调用 harness-j-stop 之类兄弟脚本时用它，不依赖 HARNESS_J_HOME 是否被改错
-BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 脚本自身所在目录：既是兄弟脚本（harness-j-stop 等）的调用基准，也是下面推断工程根的锚点。
+# 必须排在 HARNESS_J_HOME 之前——工程位置一律由「脚本在哪」推出来，绝不写死某台机器某个账号的路径，
+# 否则换用户/换机器/改目录名就会静默失效（jar 找不到、前端 404、飞书配置读不到）。
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# harness-j 工程根（含 pom.xml / bin / config）：默认＝脚本上一级。
+# HARNESS_J_HOME 可显式覆盖，但覆盖值必须是绝对路径或相对当前目录可解析的路径。
+HARNESS_J_HOME="${HARNESS_J_HOME:-$(cd "$BIN_DIR/.." && pwd -P)}"
+# 仓库根（含 harness-front/、self/ 的那一层）：优先父目录里有 harness-front 的情况，
+# 其次认为工程自身就是仓库根（有人把 harness-j 直接当 repo root 用）。
+if [ -d "$HARNESS_J_HOME/../harness-front" ]; then
+  HARNESS_REPO_ROOT="$(cd "$HARNESS_J_HOME/.." && pwd -P)"
+else
+  HARNESS_REPO_ROOT="$HARNESS_J_HOME"
+fi
+# 导出这两个：serve 是常驻 JVM，Java 侧 RepoPaths 靠它们定位仓库（jar 会被拷到
+# ~/.harness/runtime 下跑，那时「代码在哪」推不出工程根，只有 env 这条链路可靠）。
+# 注意：以前只赋值没 export，等于 Java 侧那条候选路径从未生效过。
+export HARNESS_J_HOME HARNESS_REPO_ROOT
 # 把本目录自注册进 PATH 并 export：serve 是常驻进程，它的 PATH 冻结在"谁把它启动"那一刻；
 # Agent 派生的 bash 是非登录 shell 不读 rc 文件，PATH 里若只有失效的旧工程路径，
 # 会话里 harness-j.sh / harness-j-stop.sh 就找不到（2026-12-18 目录迁移后实测踩到）。
@@ -71,12 +99,17 @@ CONF="$HARNESS_J_HOME/config/harness.conf"
 # harness.conf 是纯 source，同名 Key 会直接把外部环境变量冲掉——而"命令行临时指定"必须赢过
 # 常驻配置，否则 `HARNESS_PORT=5000 harness-j.sh` 会被 conf 悄悄改回 48080、日志写进别人正在看的
 # 文件（实测踩过）。做法：先快照 → source → 回填非空原值。
-# JAVA_HOME 是例外：conf 写死 JDK 21 是有意的（本机系统默认 java 是 1.8），保持 conf 优先。
+# JAVA_HOME 是例外：conf 若显式写了它，就按 conf 走（本机系统默认 java 可能是 1.8，需要指定 21）；
+# 但 conf 模板已不再写死绝对路径，改由 resolve-jdk.sh 探测——换机器不用改配置。
 _E_WORK="${HARNESS_WORK_DIR:-}"; _E_WSP="${HARNESS_WORKSPACE:-}"
 _E_PORT="${HARNESS_PORT:-}"; _E_PIDF="${HARNESS_PID_FILE:-}"
 _E_LOGF="${HARNESS_LOG_FILE:-}"; _E_LOGD="${HARNESS_LOG_DIR:-}"; _E_WEB="${HARNESS_WEB_DIR:-}"
 _E_LOGT="${HARNESS_LOG_TARGET:-}"; _E_REND="${HARNESS_RENDER_LOG:-}"
 if [ -f "$CONF" ]; then
+  # conf 里允许写 $HOME/$HARNESS_REPO_ROOT：source 时由 shell 展开（这两个变量上面已 export）。
+  # HARNESS_REPO_ROOT 缺省（比如别人直接 source 本脚本外的路径）时兜一个推导值，
+  # 否则 conf 里的 HARNESS_WORK_DIR=$HARNESS_REPO_ROOT 会展开成空串，工作区直接变成 "/"。
+  : "${HARNESS_REPO_ROOT:=$(cd "$HARNESS_J_HOME/.." && pwd -P)}"; export HARNESS_REPO_ROOT
   set -a; . "$CONF"; set +a
 fi
 [ -n "$_E_WORK" ] && HARNESS_WORK_DIR="$_E_WORK"
@@ -92,7 +125,7 @@ fi
 # 当前目录为准，否则 run 的"每目录一个会话"（Assemble.deriveId）会被 conf 固定死。
 _CONF_WORK="${HARNESS_WORK_DIR:-}"     # 此时只可能来自 conf（env 原值已在上面回填）
 _WORK_FROM_ENV="${_E_WORK:-$_E_WSP}"
-WEB_DIR="${HARNESS_WEB_DIR:-/Users/apple/soft/ai/harness-j-beta/harness-front/harness-h5}"
+# 前端目录兜底：不再写死某台机器的绝对路径。实际取值见 resolve_web_dir()（在工作区定完之后算）。
 PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
 # 三条流分三个落点，切勿合并（尤其别让下面两个与 HARNESS_LOG_TARGET 同名）：
 #   LOG_FILE    ← 进程 stderr（log4j2 副本 + 未被门面接管的裸 stderr）。
@@ -151,6 +184,38 @@ if ! WORK_DIR=$(cd "$WORK_DIR" 2>/dev/null && pwd -P); then
   exit 2
 fi
 export HARNESS_WORK_DIR="$WORK_DIR"
+
+# ---- 前端目录（webDir）：显式指定 > 仓库根推导 > 工作区兄弟 > 工程内 > 家目录约定 ----
+# 原先这里写死 /Users/xxx/... 的绝对路径：换机器/换账号后 conf 一丢就直接指向空气，
+# 页面表现为满屏 404 但看不出根因。改成按"工程在哪"推导，任何部署位置都能自洽。
+resolve_web_dir() {
+  # 布局名与 Java 侧 RepoPaths.REL_WEB_DIR 是同一约定；shell 引不到 Java 常量，
+  # 两处同值需一起维护（改一边就会出现"脚本找到了、Java 找不到"这类分裂现象）。
+  local rel="harness-front/harness-h5" cand
+  for cand in "${HARNESS_WEB_DIR:-}" \
+              "${HARNESS_REPO_ROOT:-$HARNESS_J_HOME/..}/$rel" \
+              "$WORK_DIR/$rel" \
+              "$WORK_DIR/../$rel" \
+              "$HARNESS_J_HOME/$rel" \
+              "$HOME/soft/ai/$rel"; do
+    [ -n "$cand" ] || continue
+    case "$cand" in "~"|"~/"*) cand="$HOME${cand:1}" ;; esac
+    case "$cand" in /*) : ;; *) cand="$PWD/$cand" ;; esac
+    if [ -d "$cand" ]; then (cd "$cand" && pwd -P); return 0; fi
+  done
+  # 全落空：仍返回第一个推导值，让 404 文案里能看到它找的是哪（调用方用 -d 再判缺失）
+  printf '%s/%s' "${HARNESS_REPO_ROOT:-$HARNESS_J_HOME}" "$rel"
+}
+WEB_DIR="${WEB_DIR:-$(resolve_web_dir)}"
+export HARNESS_WEB_DIR="$WEB_DIR"
+# 只有起服务（无参=后台 serve / serve 子命令）才值得提醒：sessions/run 之类用不到前端，
+# 为它们刷两行 WARN 只会让人觉得"这脚本坏了"。
+maybe_warn_web() {
+  case "${1:-serve}" in serve) ;; *) return 0 ;; esac
+  [ -n "${WEB_DIR:-}" ] && [ -d "$WEB_DIR" ] && return 0   # 找得到就别刷提示
+  echo "[web] 未找到前端目录，已回落 $WEB_DIR（后端与 API 正常，仅页面会 404）" >&2
+  echo "[web]   放好 harness-front/harness-h5，或显式 HARNESS_WEB_DIR=<绝对路径> 后重启" >&2
+}
 
 # ---- 定位 JDK 21（JAVA_HOME 可能是系统默认的 1.8，见 bin/resolve-jdk.sh）----
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resolve-jdk.sh"
@@ -270,8 +335,25 @@ build_jar() {
   return 0
 }
 jar_stamp() {   # jar 的构建时间，用于告警里说清"旧"到什么程度
-  stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$1" 2>/dev/null || echo "未知"
+  # BSD(stat -f) 与 GNU(stat -c) 语法不兼容，硬写一种在另一平台上只会输出"未知"（静默失效），
+  # 于是"跑的到底是哪天构建的 jar"这条关键排障线索就没了 → 两种都试。
+  local f="$1" t
+  t=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$f" 2>/dev/null) && [ -n "$t" ] && { echo "$t"; return; }
+  t=$(stat -c '%y' "$f" 2>/dev/null | cut -c1-16) && [ -n "$t" ] && { echo "$t"; return; }
+  echo "未知"
 }
+
+# 打开浏览器：macOS 用 open，Linux 用 xdg-open，都没有就只打印地址（绝不能因为弹不出
+# 浏览器就让启动流程报错——serve 已经起来了，这是最不该打断用户的一步）。
+open_url() {
+  local u="$1"
+  if command -v open >/dev/null 2>&1; then open "$u" 2>/dev/null && return 0
+  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$u" >/dev/null 2>&1 && return 0
+  fi
+  echo "  （未找到浏览器打开命令，请手动访问）$u"
+  return 0
+}
+
 ensure_jar() {
   if [ "${HARNESS_AUTO_BUILD:-1}" = "0" ]; then
     [ -f "$JAR" ] || { build_hint; return 1; }
@@ -302,8 +384,22 @@ ensure_jar() {
 # pid 文件不可作为唯一依据：手工 nohup / kill -9 / stop 中途失败都会让它与真实进程脱钩，
 # 于是"已在运行"判断失效 → 脚本走到端口检查报错，而用户以为重启成功了，实际还在用旧工作区。
 # 三级兜底：pid 文件 → 端口监听者 → 全量 ps 匹配 `-jar …harness-cli….jar serve`。
+
+# 谁在监听 $PORT：首选 lsof（mac/Linux 都有）；没装 lsof 的极简 Linux 镜像回落 ss/netstat。
+port_listeners() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null
+    return 0
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp 2>/dev/null | tr -d ' ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+    return 0
+  fi
+  netstat -ltnp 2>/dev/null | awk -v p=":$PORT\$" '$4 ~ p {split($7,a,"/"); print a[1]}' | sort -u
+}
+
 listens_port() {   # 该 pid 是否真的在监听 $PORT（多端口实例/并行测试必须靠它区分）
-  lsof -nP -a -p "$1" -iTCP -sTCP:LISTEN 2>/dev/null | grep -q ":$PORT " 
+  case " $(port_listeners | tr '\n' ' ') " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
 serve_pid() {
@@ -312,7 +408,7 @@ serve_pid() {
     p=$(tr -dc '0-9' <"$PID_FILE" 2>/dev/null)
     if [ -n "$p" ] && kill -0 "$p" 2>/dev/null && listens_port "$p"; then echo "$p"; return 0; fi
   fi
-  p=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)
+  p=$(port_listeners | head -1)
   [ -n "$p" ] && { echo "$p"; return 0; }
   # 兜底：pid 文件丢了/过时时（手工 nohup、kill -9、stop 中途失败）按命令行找，
   # 但必须校验监听端口——否则 HARNESS_PORT=5000 起测试实例会被 48080 上的正式服务误拦。
@@ -330,11 +426,17 @@ serve_pid() {
 }
 
 # 进程真实 cwd —— 决定 .harness 数据目录与（未显式传 --dir 时的）会话默认目录。
-proc_cwd() { lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1; }
+# 进程真实 cwd。lsof 优先（跨 mac/Linux 一致）；没装 lsof 时 Linux 可走 /proc，mac 无解就返回空。
+proc_cwd() {
+  local c=""
+  command -v lsof >/dev/null 2>&1 && c=$(lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+  [ -z "$c" ] && [ -r "/proc/$1/cwd" ] && c=$(readlink "/proc/$1/cwd" 2>/dev/null)
+  printf '%s' "$c"
+}
 
 port_busy_by_other() {   # 端口被占用，但占用者不是我们认得的 serve
   local p="$1" q
-  q=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)
+  q=$(port_listeners | head -1)
   [ -n "$q" ] && [ "$q" != "$p" ]
 }
 
@@ -348,6 +450,14 @@ if [ "${1:-}" = "status" ]; then
   CUR=$(serve_pid || true)
   echo "harness-j.sh status"
   echo "  期望工作区 : $WORK_DIR   ← $WORK_SRC"
+  # 工程自定位结果：换机器/换账号后页面 404、jar 找不到时，先看这三行对不对
+  echo "  工程根     : $HARNESS_J_HOME"
+  echo "  仓库根     : $HARNESS_REPO_ROOT"
+  if [ -d "$WEB_DIR" ]; then
+    echo "  前端目录   : $WEB_DIR"
+  else
+    echo "  前端目录   : $WEB_DIR （不存在！serve 起来后页面会 404，用 HARNESS_WEB_DIR 指定）"
+  fi
   echo "  端口       : $PORT"
   if [ -f "$PID_FILE" ]; then
     echo "  pid 文件   : $PID_FILE (存在，内容 $(tr -dc '0-9' <"$PID_FILE"))"
@@ -374,6 +484,7 @@ if [ "$#" -gt 0 ]; then
   ensure_jar || exit 1
   # serve 子命令用常驻档，其余一次性命令用省启动档
   if [ "$1" = serve ]; then
+    maybe_warn_web serve
     harness_jvm_opts serve
     # 没显式给目录就补上，让 serve 的装配工作区 = 本次认知的工作区，
     # 而不是取决于"这条命令是在哪个 pwd 敲的"。（一次性命令不注入：它们各有自己的 -d 语义）
@@ -398,7 +509,7 @@ if [ -n "$CUR" ]; then
   CWD_NOW=$(proc_cwd "$CUR")
   if [ "$CWD_NOW" = "$WORK_DIR" ]; then
     echo "harness-j 已在运行 (pid $CUR) → http://localhost:$PORT  工作区=$CWD_NOW"
-    open "http://localhost:$PORT"
+    open_url "http://localhost:$PORT"
     exit 0
   fi
   # 服务活着但工作区不对：绝不能"顺手复用"，否则新会话又落到别的目录
@@ -416,12 +527,12 @@ if [ -n "$CUR" ]; then
     exit 3
   fi
 fi
+maybe_warn_web serve
 ensure_jar || exit 1
 if port_busy_by_other "${CUR:-}"; then
   echo "端口 $PORT 已被非 harness 进程占用，可先执行 harness-j-stop.sh 或用 HARNESS_PORT=5000 harness-j.sh"; exit 1
 fi
 
-export HARNESS_WEB_DIR="$WEB_DIR"
 # 后台启动 serve：cd 到工作区（决定 dataDir），同时显式 --dir 传给装配，两者不再依赖调用者 pwd
 harness_jvm_opts serve
 # 轮转必须在 nohup 之前：子进程长期持有 fd，mv 之后再 rotate 会让它继续写被改名的旧 inode。
@@ -447,4 +558,4 @@ fi
 
 echo "harness-j 已启动  pid=$(cat "$PID_FILE")  工作区=$WORK_DIR"
 echo "  →  http://localhost:$PORT   (日志: ${HARNESS_LOG_TARGET:-$HOME/.harness-j/harness.log}，停止: harness-j-stop.sh)"
-open "http://localhost:$PORT"
+open_url "http://localhost:$PORT"

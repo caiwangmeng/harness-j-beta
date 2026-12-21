@@ -3,9 +3,9 @@
 > 技术栈：**Java 21+，虚拟线程，零应用框架，纯手工装配**。
 > 融合来源（正文以来源标签标注）：
 > - **[JC]** 原两份文档（极客时间《从0开始构建 Harness》，原型 go-tiny-claw）
-> - **[OC]** opencode 1.17.13 本地源码（`/Users/apple/workspace/ai/opencode-1.17.13`），本次深度精读的主要借鉴对象
+> - **[OC]** opencode 1.17.13 本地源码（`$HOME/workspace/ai/opencode-1.17.13`），本次深度精读的主要借鉴对象
 > - **[CC] [CX] [PI] [A] [SWE]** Claude Code / Codex CLI / pi / Aider / SWE-agent 的公开设计经验
-> - **[LE]** 本地 loop-engineering 参考库（`/Users/apple/workspace/ai/loop-engineering`）
+> - **[LE]** 本地 loop-engineering 参考库（`$HOME/workspace/ai/loop-engineering`）
     > 配套文档：[Harness详细设计-v2.md](./Harness详细设计-v2.md)
 
 ## 1. 一句话定位

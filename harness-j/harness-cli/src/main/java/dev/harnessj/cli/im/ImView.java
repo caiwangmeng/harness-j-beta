@@ -1,5 +1,6 @@
 package dev.harnessj.cli.im;
 
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.StoreDefaults;
 import dev.harnessj.common.WebDefaults;
 import dev.harnessj.schema.Message;
@@ -191,7 +192,7 @@ final class ImView {
     static Path expandPath(String raw) {
         if (raw == null || raw.isBlank()) return null;
         String s = raw.strip();
-        if (s.startsWith("~")) s = System.getProperty("user.home") + s.substring(1);
+        s = RepoPaths.expandHome(s);   // 支持 "~/x"，配置换机器/换账号不用改
         try {
             return Path.of(s).toAbsolutePath().normalize();
         } catch (Exception bad) {

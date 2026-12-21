@@ -1,7 +1,9 @@
 package dev.harnessj.multiinput;
 
 import dev.harnessj.common.AsrDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.common.prompts.AsrPrompts;
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -23,12 +25,32 @@ public final class WhisperCppAsr implements AsrEngine {
     public static final String DEFAULT_PROMPT = AsrPrompts.WHISPER_DEFAULT_PROMPT;
     private static final Pattern TS = Pattern.compile("^\\s*\\[\\d\\d:\\d\\d:\\d\\d\\.\\d{3}\\s*-->.*]\\s*");
     private static final List<String> BIN_CANDIDATES = List.of("whisper-cli", "whisper-cpp", "main");
+    /** 模型文件名优先级：量化 small → small → base（base 只在没有 small 时聊胜于无）。 */
+    private static final List<String> MODEL_NAMES =
+            List.of("ggml-small-q5_1.bin", "ggml-small.bin", "ggml-base.bin");
+    /**
+     * 模型候选路径（{@code ~} 由 {@link RepoPaths#expandHome} 展开，因此不含任何账号/机器专有信息）。
+     *
+     * <p>次序即"通用约定优先"：先官方缓存目录，再本机 whisper.cpp 自带 models/（跟着二进制走，
+     * 换机器只要装法一样就命中），最后才是"某台机器上个人爱放的目录"这类经验项——它们存在就用，
+     * 不存在自然跳过，所以留着无害，但绝不能再是写死的 /Users/xxx。
+     * 私有布局用 {@code HARNESS_WHISPER_MODEL} 显式指定更稳，候选表只覆盖通用装法。
+     */
     private static final List<String> MODEL_CANDIDATES = List.of(
-            System.getProperty("user.home") + "/soft/models/ggml-small-q5_1.bin",
-            System.getProperty("user.home") + "/soft/models/ggml-small.bin",
-            System.getProperty("user.home") + "/soft/models/ggml-base.bin",
-            "/usr/local/models/ggml-small.bin", "/opt/homebrew/models/ggml-small.bin",
-            System.getProperty("user.home") + "/.cache/whisper/ggml-small.bin");
+            "~/.cache/whisper/ggml-small-q5_1.bin",
+            "~/.cache/whisper/ggml-small.bin",
+            "~/.cache/whisper/ggml-base.bin",
+            "~/Library/Application Support/harness/models/ggml-small-q5_1.bin",   // macOS 规范位置
+            "~/.local/share/harness/models/ggml-small-q5_1.bin",                  // Linux/XDG 规范位置
+            "~/harness/models/ggml-small-q5_1.bin",
+            "~/models/ggml-small-q5_1.bin",
+            "~/.harness/models/ggml-small-q5_1.bin",
+            "/usr/local/share/whisper/ggml-small.bin",
+            "/opt/homebrew/share/whisper/ggml-small.bin",
+            "/usr/local/models/ggml-small.bin",
+            "/opt/homebrew/models/ggml-small.bin");
+    /** 与 whisper-cli 同工程的模型目录（源码构建的通用布局：{@code <bin>/../../models}）。 */
+    private static final List<String> BIN_REL_MODEL_DIRS = List.of("../../models", "../models");
     private final Options o;
 
     public WhisperCppAsr(Options o) {
@@ -37,14 +59,19 @@ public final class WhisperCppAsr implements AsrEngine {
 
     public static String findBin() {
         String env = System.getenv("HARNESS_WHISPER_BIN");
-        if (env != null && Files.isExecutable(Path.of(env))) return env;
+        if (env != null) {
+            Path p = RepoPaths.expandHomePath(env);   // 允许 "~/soft/whisper-cli"，换账号不用改
+            if (p != null && Files.isExecutable(p)) return p.toString();
+        }
         String path = System.getenv("PATH");
+        String exe = RepoPaths.isWindows() ? ".exe" : "";
         for (String name : BIN_CANDIDATES) {
-            if (path != null) {
-                for (String dir : path.split(":")) {
-                    Path f = Path.of(dir, name);
-                    if (Files.isExecutable(f)) return f.toString();
-                }
+            if (path == null) continue;
+            // 分隔符按平台：Windows 是 ';'，硬写 ':' 会让整条 PATH 变成一个不存在的目录
+            for (String dir : path.split(File.pathSeparator)) {
+                if (dir.isBlank()) continue;
+                Path f = Path.of(dir, name + exe);
+                if (Files.isExecutable(f)) return f.toString();
             }
         }
         return null;
@@ -52,9 +79,26 @@ public final class WhisperCppAsr implements AsrEngine {
 
     public static String findModel() {
         String env = System.getenv("HARNESS_WHISPER_MODEL");
-        if (env != null && Files.isRegularFile(Path.of(env))) return env;
-        for (String c : MODEL_CANDIDATES) {
-            if (Files.isRegularFile(Path.of(c))) return c;
+        if (env != null) {
+            Path p = RepoPaths.expandHomePath(env);
+            if (p != null && Files.isRegularFile(p)) return p.toString();
+        }
+        // 先跟着二进制找 models/：装在同一处的人，换机器不用重新配模型路径
+        String bin = findBin();
+        if (bin != null) {
+            Path b = Path.of(bin).toAbsolutePath().normalize().getParent();
+            for (String rel : BIN_REL_MODEL_DIRS) {
+                if (b == null) break;
+                Path dir = b.resolve(rel).normalize();
+                for (String name : MODEL_NAMES) {
+                    Path f = dir.resolve(name);
+                    if (Files.isRegularFile(f)) return f.toString();
+                }
+            }
+        }
+        for (String tpl : MODEL_CANDIDATES) {
+            Path p = RepoPaths.expandHomePath(tpl);
+            if (p != null && Files.isRegularFile(p)) return p.toString();
         }
         return null;
     }

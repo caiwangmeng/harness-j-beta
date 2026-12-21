@@ -5,13 +5,29 @@
 # 从页面里让 Agent 执行它 = 自杀（bin/harness-j-stop.sh 的祖先自检会拦下来，
 # 这层保护是对的，别绕过）。所以重启这一步必须在**系统终端**里跑。
 #
-# 用法：在 iTerm 里执行  ~/soft/ai/harness-j-beta/harness-j/bin/restart-serve.sh
-#   工作区固定取 config/harness.conf 的 HARNESS_WORK_DIR，不依赖你在哪个目录敲。
+# 用法（路径由脚本自身位置决定，装在哪都能跑；下面两种等价）：
+#   <工程目录>/harness-j/bin/restart-serve.sh
+#   harness-j/bin/restart-serve.sh        # 把 bin/ 放进 PATH 后（harness-j.sh 会自注册）
+#   工作区取 config/harness.conf 的 HARNESS_WORK_DIR，不依赖你在哪个目录敲。
 set -uo pipefail
-BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONF="${HARNESS_J_HOME:-$BIN/..}/config/harness.conf"
+# HOME 兜底（与 bin/harness-j.sh 同口径）：本脚本用 $HOME 指 pid 文件，
+# 而 set -u 下 cron/CI 里未设置的 HOME 会让脚本直接退出。
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+  _HT="${TMPDIR:-/tmp}"; _HT="${_HT%/}"      # TMPDIR 末自带 '/'，不去掉会拼出 //harness-home
+  HOME="$_HT/harness-home"
+  mkdir -p "$HOME" 2>/dev/null || HOME="$_HT"
+  export HOME; unset _HT
+fi
+BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# 与 bin/harness-j.sh 同口径：先推出工程根/仓库根，再 source conf
+# （conf 里可能写 $HARNESS_REPO_ROOT，缺了它会被 source 成空串）。
+export HARNESS_J_HOME="${HARNESS_J_HOME:-$(cd "$BIN/.." && pwd -P)}"
+export HARNESS_REPO_ROOT="${HARNESS_REPO_ROOT:-$(cd "$HARNESS_J_HOME/.." && pwd -P)}"
+CONF="${HARNESS_J_HOME}/config/harness.conf"
 [ -f "$CONF" ] && { set -a; . "$CONF"; set +a; }
 WORK="${HARNESS_WORK_DIR:-$PWD}"
+case "$WORK" in "~"|"~/"*) WORK="$HOME${WORK:1}" ;; esac
+WORK="$(cd "$WORK" 2>/dev/null && pwd -P)" || { echo "[restart] 工作区不存在：${HARNESS_WORK_DIR:-}" >&2; exit 2; }
 
 echo "[restart] 停止旧 serve（pid 文件: ${HARNESS_PID_FILE:-$HOME/.harness-j.pid}）"
 "$BIN/harness-j-stop.sh" || true

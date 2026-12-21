@@ -12,8 +12,29 @@
 # 排障项默认不开：tracePinnedThreads 有可观开销，NativeMemoryTracking 有 5% 左右 native 开销。
 
 
+# HOME 兜底：pid/日志/runtime 副本/临时目录全落在 $HOME 下，而 cron、CI runner、
+# 部分 su/sudo 会话里 HOME 是未设置的——那时不是"起不来"，而是静默把日志、
+# runtime jar 副本写到 "/.harness/..."（文件系统根部），换环境后才炸且归因极难。
+# 这里先补齐（主脚本 set -u 之前、其余脚本取值之前），保证任何调用环境下都有一个可写的家目录。
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+  # 退到临时目录下的专属家（而不是 $(pwd)）：起进程的位置十有八九就是工程目录，
+  # 拿它当 HOME 会把 pid/日志写进 git 仓库，污染 git status 还被误当成工程产物。
+  _HT="${TMPDIR:-/tmp}"; _HT="${_HT%/}"      # TMPDIR 末自带 '/'，不去掉会拼出 //harness-home
+  HOME="$_HT/harness-home"
+  mkdir -p "$HOME" 2>/dev/null || HOME="$_HT"
+  export HOME; unset _HT
+fi
+
 HARNESS_TMP_DIR="${HARNESS_TMP_DIR:-$HOME/.harness/tmp}"     # sqlite-jdbc 解 libsqlitejdbc.dylib 的地方
+# HOME 缺失（cron / 某些 CI runner 会这样）时上面的展开会变成 "/.harness/tmp"，
+# 于是 mkdir 直接失败、sqlite 解包回落系统 /tmp —— 现象是"偶发打不开 db"。兜一个可写目录。
+case "$HARNESS_TMP_DIR" in
+  /.harness/*|/.harness) HARNESS_TMP_DIR="${TMPDIR:-/tmp}/harness-tmp" ;;
+esac
 HARNESS_LOG_DIR="${HARNESS_LOG_DIR:-$HOME/.harness/logs}"    # GC 日志 / heap dump / hs_err
+case "$HARNESS_LOG_DIR" in
+  /.harness/*|/.harness) HARNESS_LOG_DIR="${TMPDIR:-/tmp}/harness-logs" ;;
+esac
 # 日志主目录：log4j2 的结构化滚动日志与 serve 的 stdout/stderr 镜像都归这里（与 .harness-j.log 同族）。
 HARNESS_LOG_HOME="${HARNESS_LOG_HOME:-$HOME/.harness-j}"
 # log4j2 RollingFile 的落点。注意变量名：门面读的是 HARNESS_LOG_TARGET（或 -Dharness.log.file），
@@ -57,11 +78,17 @@ unset _rl _RJ
 # 代理例外表（http 与 socks 共用一份，见下方两个 -D）。config/harness.conf 可覆盖，
 # 追加自己的内网域名时要把原有项带上，别整体顶掉 *.feishu.cn / *.aliyuncs.com。
 HARNESS_NON_PROXY_HOSTS="${HARNESS_NON_PROXY_HOSTS:-localhost|127.*|[::1]|*.aliyuncs.com|*.feishu.cn}"
+# 时区：默认沿用工程既有约定（日志时间戳与 harness-j-log 里 sqlite datetime(...,'localtime') 对齐）。
+# 跨机器可覆盖：HARNESS_TIMEZONE=UTC 换成自己的时区；HARNESS_TIMEZONE= （显式置空）则跟随系统时区。
+# 注意用 ${VAR-def} 而非 ${VAR:-def}——后者会把"显式置空 = 跟随系统"也吃掉。
+HARNESS_TIMEZONE="${HARNESS_TIMEZONE-Asia/Shanghai}"
 HARNESS_OPTS_NET=(
   "-Djava.io.tmpdir=$HARNESS_TMP_DIR"
   "-Dorg.sqlite.tmpdir=$HARNESS_TMP_DIR"
   "-Dharness.log.file=$HARNESS_LOG_TARGET"
-  "-Duser.timezone=Asia/Shanghai"
+  # 时区：默认沿用本机约定（Asia/Shanghai，与 harness-j-log 里 sqlite datetime(...,'localtime')
+  # 以及日志时间戳口径对齐）。换到别的时区的机器想跟着系统走，就在 conf 里设 HARNESS_TIMEZONE=""。
+  ${HARNESS_TIMEZONE:+-Duser.timezone=$HARNESS_TIMEZONE}
   -Dstdout.encoding=UTF-8
   -Dstderr.encoding=UTF-8
   # *.feishu.cn：飞书开放平台（IM 通道长连接）。实测三个域名 open.feishu.cn / msg-frontier.feishu.cn /

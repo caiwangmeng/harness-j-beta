@@ -100,10 +100,17 @@ public final class ToolDefaults {
     public static final long DEF_SEARCH_READER_JOIN_MS = 500L;
     /** rg 环境变量覆盖名。 */
     public static final String DEF_SEARCH_RG_ENV = "HARNESS_RG";
-    /** PATH 未命中时的候选路径（~ 会展开成 user.home）。 */
+    /**
+     * PATH 未命中时的候选路径（~ 会展开成 user.home）。
+     * <p>只列「与账号/机器无关」的通用安装位置：Unix 包管理器目录 + 各平台用户级目录，
+     * 因此换用户、换机器仍成立；真正的私有路径用 {@code HARNESS_RG} 显式指定。
+     */
     public static final String[] DEF_SEARCH_RG_CANDIDATES = {
             "~/.local/bin/rg", "/opt/homebrew/bin/rg", "/usr/local/bin/rg",
-            "~/.cargo/bin/rg", "/usr/bin/rg", "~/.cache/opencode/bin/rg"};
+            "~/.cargo/bin/rg", "/usr/bin/rg", "~/.cache/opencode/bin/rg",
+            // Windows 常见安装位置（非 win 平台探测时被 isRegularFile 自然过滤掉）
+            "~/scoop/shims/rg.exe", "~/AppData/Local/Microsoft/WinGet/Links/rg.exe",
+            "C:/ProgramData/chocolatey/bin/rg.exe"};
     /** Java 兜底路径剪枝的重目录（rg 侧靠 .gitignore，兜底没有这个能力）。 */
     public static final String[] DEF_SEARCH_SKIP_DIRS = {
             ".git", ".hg", ".svn", "node_modules", "target", "build", "dist", "out",

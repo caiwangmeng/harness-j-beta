@@ -1,7 +1,7 @@
 # harness-j 实现纪要 v1（M1-M3 骨架：入口层 + 核心引擎层）
 
 > 对应设计：`Harness概要设计-v2.md` / `Harness详细设计-v2.md`
-> 生成时间：2026-11-27。工程根：`/Users/apple/soft/ai/harness-j/`（11 个 Maven 模块，49 个 Java 文件，约 3400 行）
+> 生成时间：2026-11-27。工程根：`<旧工程根>/`（11 个 Maven 模块，49 个 Java 文件，约 3400 行）
 > 本轮目标：按"分层即模块"原则搭建工程，**先落地入口层与核心引擎层**，其余层给接口+可运行实现。
 
 ---
@@ -122,7 +122,7 @@ harness-j/
 
 ```bash
 export JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
-cd /Users/apple/soft/ai/harness-j
+cd <旧工程根>
 mvn -q -o clean package -DskipTests
 
 # headless：演示完整循环（bash→observation→文本→退出）

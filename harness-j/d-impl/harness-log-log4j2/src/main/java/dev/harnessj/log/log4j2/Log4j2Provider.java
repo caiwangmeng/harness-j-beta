@@ -227,7 +227,7 @@ public final class Log4j2Provider implements LogProvider {
     private static String file() {
         String f = first(System.getProperty(PROP_FILE), System.getenv("HARNESS_LOG_TARGET"));
         if (f == null || f.isBlank() || f.equalsIgnoreCase("off") || f.equalsIgnoreCase("none")) return null;
-        if (f.startsWith("~")) f = System.getProperty("user.home") + f.substring(1);
+        if (f != null && f.startsWith("~")) f = System.getProperty("user.home") + f.substring(1);
         return f;
     }
 

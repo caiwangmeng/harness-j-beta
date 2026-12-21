@@ -10,12 +10,20 @@
  * timing.js 只碰 document/CSS/performance/setInterval，桩起来很薄，不需要浏览器。
  */
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-const H5 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'harness-h5');
-const TMP = '/tmp/h5-timing-freeze';
-fs.mkdirSync(TMP, { recursive: true });
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const H5 = path.resolve(HERE, '..', 'harness-h5');
+// 落点走 os.tmpdir()（可被 $HARNESS_TMP_DIR 覆盖）：写死 /tmp 在别的机器上未必可写，
+// macOS 上它还是 /private/tmp 的软链，与后端脚本的目录对不上。
+// 刻意内联而不 import 同目录的 CJS h5-env.js —— ESM 载入 CJS 的具名导出跨 node 版本不稳。
+const TMP = (() => {
+  const d = path.join(process.env.HARNESS_TMP_DIR || os.tmpdir(), 'harness', 'h5-tools', 'timing-freeze');
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+})();
 
 let pass = 0, fail = 0;
 const ok = (c, m) => { if (c) { pass++; console.log('  ok   ' + m); } else { fail++; console.log('  FAIL ' + m); } };

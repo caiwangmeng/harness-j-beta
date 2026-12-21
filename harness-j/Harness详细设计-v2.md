@@ -2,7 +2,7 @@
 
 > 实现语言：**Java 21+（虚拟线程、StructuredTaskScope、record/sealed interface）**，零应用框架，纯手工装配。
 > 溯源标签：[JC]=原两份文档(go-tiny-claw 课程)，[OC]=opencode 1.17.13 本地源码（路径相对
-`/Users/apple/workspace/ai/opencode-1.17.13/packages`，附文件:行号），[CC]/[CX]/[LE]/[PI] 等同概要设计。
+`$HOME/workspace/ai/opencode-1.17.13/packages`，附文件:行号），[CC]/[CX]/[LE]/[PI] 等同概要设计。
 > 上位文档：[Harness概要设计-v2.md](./Harness概要设计-v2.md)
 
 ---

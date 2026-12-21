@@ -92,7 +92,9 @@ public class SearchCheck {
         ok(cap.contains("glob") && !cap.contains("find <dir>"), "READ_DIR_CAP_TMPL 改指 glob");
 
         // 11 真·回归：整个家目录（就是撞满 120s 的体量），命中够数即止
-        Path home = Path.of(System.getProperty("user.home"));
+        // 家目录取 RepoPaths.home()（$HOME 优先），与运行时工具实际用的口径一致，
+        // 否则 HOME 指向别处做隔离验证时，这里扫的和线上扫的不是同一个目录。
+        Path home = Path.of(dev.harnessj.common.RepoPaths.home());
         long t1 = System.nanoTime();
         ToolOutput big = reg.execute(Ctx.background(), "s", "b1", home, "glob",
                 "{\"pattern\":\"*.md\",\"path\":\"" + home + "\"}", List.of(), ALLOW);

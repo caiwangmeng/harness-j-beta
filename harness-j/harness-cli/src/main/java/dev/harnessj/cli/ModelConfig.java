@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import dev.harnessj.common.CliDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.schema.ModelLimit;
 
 import java.nio.file.Files;
@@ -127,7 +128,7 @@ public final class ModelConfig {
                     // 注：这里取环境变量而不是 -d 参数——ModelConfig 可能在 Assemble 拿到 dir 之前就被
                     // 访问，run -d <dir> 的配置搜索根仍按 env/cwd 走（与改动前一致，非回归）。
                     cached = load(files(Assemble.defaultWorkDir(),
-                                    Path.of(System.getProperty("user.home")), forced),
+                                    Path.of(RepoPaths.home()), forced),
                             System.getenv(CliDefaults.DEF_CONFIG_CONTENT_ENV));
                 }
                 mc = cached;

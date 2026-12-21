@@ -1,6 +1,7 @@
 package dev.harnessj.cli.im;
 
 import dev.harnessj.common.CliDefaults;
+import dev.harnessj.common.RepoPaths;
 import dev.harnessj.im.ImCard;
 import dev.harnessj.im.ImChannel;
 import dev.harnessj.im.ImConfig;
@@ -348,7 +349,7 @@ public final class ImBridge implements ImHost {
             return;
         }
         if (!p.toAbsolutePath().normalize().startsWith(Path.of(runner.defaultWorkDir()).toAbsolutePath().normalize())
-                && !p.toAbsolutePath().normalize().startsWith(Path.of(System.getProperty("user.home")))) {
+                && !p.toAbsolutePath().normalize().startsWith(Path.of(RepoPaths.home()))) {
             // 与 Web 的 /api/workdir 同一道闸：避免一条群消息把工作区指到 / 或别人的家目录。
             reply(chatId, "为安全起见只允许切到 " + runner.defaultWorkDir() + " 或家目录之下。");
             return;

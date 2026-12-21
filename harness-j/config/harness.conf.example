@@ -1,84 +1,44 @@
-# harness-j 运行配置（cli 的 Assemble 自动加载；也是 shell 可直接 source 的格式）
-# ⚠ 含密钥：本目录 .gitignore 已排除 harness.conf / harness.json；勿提交、勿外发。
+$version = 1
+
+# ---------- 工程位置（一般不用改）----------
+# 由 bin/harness-j.sh 在启动时按"脚本自己在哪"推断，因此换机器/换账号无需配置。
+# 只有把工程挪到非常规布局（或想让多个 checkout 共用一份配置）时才显式覆盖：
+# HARNESS_REPO_ROOT=~/work/harness-j-beta      # 含 harness-front/、self/ 的那一层
+# HARNESS_J_HOME=~/work/harness-j-beta/harness-j   # 含 pom.xml、bin/ 的那一层
 
 # ---------- Java 21 ----------
-JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
+# 留空即可：bin/resolve-jdk.sh 会按 JAVA_HOME → /usr/libexec/java_home -v 21（macOS）
+# → PATH 里的 java 逐级探测，只要版本 ≥21 就能起来。
+# 仅当这台机器上默认 java 版本不对、且 java_home 也选不出 21 时，才需要写死。
+# ⚠ 别写某台机器独有的 /Library/Java/… 绝对路径 —— 换机器后 mvn 会直接找不到 JDK。
+# JAVA_HOME=/path/to/jdk-21
 
 # ---------- Agent 工作区 ----------
-# 新建会话的默认目录 + .harness 数据目录（会话库/traces/快照）落在哪。
-# 不写就用敲 harness-j 时的当前目录——serve 是常驻的，"在家目录误启动一次"会让之后
-# 每个新会话都落在 ~（实测踩过），所以固定一个项目目录更稳。
-# 优先级：命令行 env > 本文件 > $PWD；改这里必须 harness-j-stop 后重启才生效。
-# HARNESS_WORK_DIR=/Users/apple/soft/ai/harness-j-beta
+# 新建会话默认目录 + .harness 数据目录所在处。固定它，避免"在家目录误启动一次
+# → 之后所有新会话都落在用户主目录"（2026-12-15 实测踩过，那次 serve 的 cwd 就是 ~）。
+# 换项目：改这里后 harness-j-stop.sh && harness-j.sh；或只在页面顶部逐会话指定目录。
+# 默认＝仓库根（脚本推出来的，见上），所以这里注释掉也能正常工作。
+# HARNESS_WORK_DIR=$HARNESS_REPO_ROOT
 
-# ---------- JVM 参数（默认档位与逐项说明见 bin/jvm-opts.sh，本机按 2核4线程/8GB 定档）----------
-# 不设就用脚本内置档位：serve 常驻 -Xmx768m + G1 + 周期归还内存；一次性命令 -Xmx256m + SerialGC。
-# 本文件被 set -a source，所以这里的赋值都会变成环境变量传给 java。
-# HARNESS_JAVA_OPTS=        # 整套替换（连内置系统属性一起不要），自己兜全责时用
-# HARNESS_JAVA_OPTS_EXTRA=  # 在默认档位后追加（同 -D 后者赢）。排障例：-Djdk.tracePinnedThreads=full
-# HARNESS_TMP_DIR=          # 默认 ~/.harness/tmp（sqlite-jdbc 解 native 库处，别放 /tmp：系统会清）
-#                           # 副作用：RunLog 的会话日志落在 <此目录>/harness/logs/harness-<sid>.log
-# HARNESS_LOG_DIR=          # 默认 ~/.harness/logs（GC 日志 / heap dump / hs_err / JFR）
-# HARNESS_TMP_KEEP_DAYS=14  # 会话运行日志保留天数（0=不清理）。会同时清 ~/.harness/tmp 与旧默认
-#                           # 落点 $TMPDIR/harness/logs 两处（后者只收录未走 bin/harness-j.sh 启动的残留）
-
-# ---------- 日志落点（三个文件，别指望它们同名）----------
-# 排障时最容易踩的坑是"以为开了文件日志其实没开"：log4j2 的 RollingFile 只在解析出
-# harness.log.file / HARNESS_LOG_TARGET 时才装载，解析不出就是 console-only（无默认路径）。
-# 而 shell 重定向用的是另一组变量，名字相近但完全不同——所以务必看清下面对照表。
-# HARNESS_LOG_TARGET=$HOME/.harness-j/harness.log
-#       ↑ log4j2 结构化日志（带时间戳/级别/线程，无 ANSI，20MB×5 自动轮转）。首选看这个。
-#         等价写法：HARNESS_JAVA_OPTS_EXTRA="-Dharness.log.file=/path/to/log"
-# HARNESS_LOG_FILE=$HOME/.harness-j.stderr.log
-#       ↑ serve 进程 stderr 的落盘副本（log4j2 的 Console appender 走 stderr，故与上是同一批
-#         内容的两份拷贝）。留着是因为它还能抓到未被门面接管的裸 stderr。
-# HARNESS_RENDER_LOG=$HOME/.harness-j.render.log
-#       ↑ serve 进程 stdout 的落盘副本（CLI 渲染流：token 碎片 + ANSI 色码）。只有排 UI 才用。
-# HARNESS_SHELL_LOG_MAX=20971520   # 上面两个 shell 落盘副本的轮转阈值（shell 重定向不会自转）
-# HARNESS_SHELL_LOG_KEEP=3         # 保留几份历史（0=不轮转，会无限增长）
-# 读法一律走 harness-j-log（默认输出结构化日志；raw / render / sessions 分别是上面三份）。
-# 历史遗留：改造前 stdout+stderr 混写 ~/.harness-j.log，渲染碎片占 99% 行数，已停用但文件保留。
-# MAVEN_OPTS=               # 默认 -Xmx512m（自动打包时的 mvn 进程）
-
-# ---------- 进程自述探针（d-impl/harness-probe-agent，-javaagent；整层可摘）----------
-# 只读观测：启动自述（生效 JVM 参数/崩溃现场认领）、周期心跳（heap/meta/direct/fd/threads/gc）、
-# 越水位告警、未捕获异常兜底、退出遗言。详见 README「进程自述探针」与编码要求 CR-11。
-# HARNESS_PROBE=serve           # off=全关 / serve=只挂常驻（默认）/ on=一次性命令也挂
-# HARNESS_PROBE_INTERVAL=60     # 心跳秒数（0=只出启动横幅；数值没变化时会自动静默）
-# HARNESS_PROBE_DIR=            # 默认跟随 HARNESS_LOG_DIR（~/.harness/logs）
-# HARNESS_PROBE_JAR=            # 探针 jar 路径（默认 d-impl/harness-probe-agent/target/…；不存在则静默跳过）
-# HARNESS_PROBE_VERBOSE=1       # jar 缺失时打一行提示（默认静默）
-# 读法：harness-j-log probe / crash / jfr / gc
+# ---------- JVM 参数（默认档位与逐项说明见 bin/jvm-opts.sh）----------
+# serve 常驻：-Xmx768m + G1 + SoftMaxHeapSize/周期 GC 归还内存 + GC 日志与 OOM dump 到 ~/.harness/logs
+# 一次性命令：-Xmx256m + SerialGC + TieredStopAtLevel=1（启动优先）
+# 档位是按本机 2 核 8GB 定的；核多内存大的机器可以调大 Xmx（改这里或加 EXTRA）。
+# HARNESS_JAVA_OPTS=        # 整套替换
+# HARNESS_JAVA_OPTS_EXTRA=  # 追加；排障用 -Djdk.tracePinnedThreads=full
 
 # ---------- 模型 ----------
-# 模型相关配置已迁移到 opencode 全局 JSON 风格的 config/harness.json（provider/models/model/small_model）。
+# 已迁移到 opencode 风格的 JSON：config/harness.json（解析见 ModelConfig）
 # 合并链（后者深覆盖前者）：~/.config/harness/config.json → ~/.config/harness/harness.json
 #   → $HARNESS_CONFIG（排他单文件）→ 自 cwd 向上到 git root 每级 harness.json|harness.jsonc|.harness/harness.json|config/harness.json
 #   → $HARNESS_CONFIG_CONTENT（内联 JSON，最高优先级）；CLI 也可 -c <file>；字符串支持 {env:VAR}/{file:path} 占位。
-# 模板见 config/harness.json.example；mcp 段本版本忽略（暂不支持）。
-# 若无任何 harness.json，下列 KEY=VALUE 仍作为兜底：
-# HARNESS_PROVIDER=anthropic          # anthropic | openai | mock
-# HARNESS_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1
-# HARNESS_API_KEY=sk-xxxxxxxxxxxxxxxx
+# 本文件仍保留 JAVA_HOME / ASR / 提示缓存等非模型项；若 JSON 缺失，下列 KEY=VALUE 仍可作为兜底。
+# HARNESS_PROVIDER=anthropic
+# HARNESS_BASE_URL=https://api.anthropic.com
+# HARNESS_API_KEY=sk-xxxx
 # HARNESS_MODEL=auto
 
-# ---------- 审批（高危命令人工确认）----------
-# 审批等待上限（毫秒），默认 900000 = 15 分钟。
-# 旧值 120s 隐含「人就在终端前秒答」的假设，Web 多会话下必然踩空：SSE 按会话过滤、
-# 且服务端每 5 分钟主动断一次流，页面切到别的会话就收不到本会话的审批；2 分钟一到判超时
-# → blocked → 整轮作废（实测一次扔掉 33 轮 / 53 轮）。到期前 1 分钟再推一次 PermissionReminder，
-# 页面也可随时 GET /api/pending 重建待办卡片。
-# HARNESS_APPROVAL_TIMEOUT_MS=900000
-
-# 审批被拒或超时后，本轮是否继续跑。默认 1=继续：把拒绝当作工具结果回给模型，由它优雅收尾。
-# 0=立即终止整轮（旧行为：一次没人点的审批 = 几十轮工作清零）。
-# 子智能体不受此项影响，恒为快失败（无人给它审批）。
-# HARNESS_CONTINUE_ON_DENY=1
-
-# 注：Assemble 历史上把 approvalTimeoutMs 错接成 CliDefaults.DEF_RUN_TIMEOUT_MS(120s)，
-# 导致只改 EngineDefaults.DEF_APPROVAL_TIMEOUT_MS 根本不生效——现已改为读上面两个 KEY。
-
-# 单次 LLM 流超时等其余运行参数在 EngineConfig 里，可按需在此追加 KEY=VALUE 扩展
+# 单次 LLM 流超时/审批等待等在 EngineConfig 里，可按需在此追加 KEY=VALUE 扩展
 
 # ---------- Anthropic 提示缓存 ----------
 # 在 tools 末项与各 system 静态段（内核 / AGENTS.md / 动态尾）打 cache_control:ephemeral。
@@ -86,9 +46,13 @@ JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
 HARNESS_PROMPT_CACHE=1
 
 # ---------- 语音输入（ASR）：本地 whisper.cpp，离线且不经云端 ----------
+# 二进制默认从 PATH 找（whisper-cli / whisper-cpp / main），模型按 ~/.cache/whisper、
+# ~/.local/share/harness/models、<whisper 安装目录>/models 等通用位置探测。
+# 装法常规（brew install whisper-cpp）就什么都不用写；私有布局再用下面两项指定。
+# 路径可写 ~/ 或 $HOME/，shell source 与 Java 侧（Assemble.loadConf）都会展开。
 HARNESS_ASR=whisper
-HARNESS_WHISPER_BIN=/Users/apple/soft/whisper.cpp/build/bin/whisper-cli
-HARNESS_WHISPER_MODEL=/Users/apple/soft/models/ggml-small-q5_1.bin
-HARNESS_WHISPER_THREADS=2      # 双核机器实测 t>2 无收益
-HARNESS_WHISPER_GPU=0          # 1=允许 GPU；老 Intel 核显走 Metal 反而慢 6 倍，故默认禁
+# HARNESS_WHISPER_BIN=~/soft/whisper.cpp/build/bin/whisper-cli
+# HARNESS_WHISPER_MODEL=~/soft/models/ggml-small-q5_1.bin
+# HARNESS_WHISPER_THREADS=2   # 留空由 Java 侧按 CPU 核数定；显式给值时别超过物理核数（实测超了无收益）
+HARNESS_WHISPER_GPU=0         # 1=允许 GPU；核显走 Metal 可能反而慢，遇到再开
 # HARNESS_WHISPER_PROMPT=以下是简体中文的普通话录音转写。   # 影响简体输出与错字率

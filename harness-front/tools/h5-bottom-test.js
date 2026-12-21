@@ -22,8 +22,11 @@
  *   · 「↓ 最新」按钮在未贴底时必须可见（它是用户的自救入口）。
  *
  * 跑法（与 h5-done-test 同一套前置）：
- *   "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome" \
- *       --headless=new --remote-debugging-port=9333 --user-data-dir=/tmp/h5-bottom-prof &
+ *   "$(node -e "console.log(require('./tools/h5-env').chromeBin())")" \
+ *       --headless=new --remote-debugging-port=9333 \
+ *       --user-data-dir="$(node -e "console.log(require('./tools/h5-env').profileDir('h5-bottom-prof'))")" &
+ *   # Chrome/Chromium 位置由 h5-env.chromeBin() 跨平台探测（也可 CHROME_BIN 指定）；
+ *   # profile 别写死 /tmp——那在 Windows 上不存在。
  *   node tools/h5-bottom-test.js [devtoolsPort=9333] [stubPort=8799] */
 const http = require('http');
 const fs = require('fs');

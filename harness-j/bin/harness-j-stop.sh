@@ -21,6 +21,19 @@
 #      照旧逻辑 kill_tree 会把自己的宿主 JVM 连坐带走，表现为该轮静默暴死。必须自检祖先。
 #   3) 可能同时存在多个 serve（不同 HARNESS_PORT 起过测试实例），旧代码 head -1 只杀一个。
 
+# HOME 兜底：pid/日志/runtime 副本/临时目录全落在 $HOME 下，而 cron、CI runner、
+# 部分 su/sudo 会话里 HOME 是未设置的——那时不是"起不来"，而是静默把日志、
+# runtime jar 副本写到 "/.harness/..."（文件系统根部），换环境后才炸且归因极难。
+# 这里先补齐（主脚本 set -u 之前、其余脚本取值之前），保证任何调用环境下都有一个可写的家目录。
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+  # 退到临时目录下的专属家（而不是 $(pwd)）：起进程的位置十有八九就是工程目录，
+  # 拿它当 HOME 会把 pid/日志写进 git 仓库，污染 git status 还被误当成工程产物。
+  _HT="${TMPDIR:-/tmp}"; _HT="${_HT%/}"      # TMPDIR 末自带 '/'，不去掉会拼出 //harness-home
+  HOME="$_HT/harness-home"
+  mkdir -p "$HOME" 2>/dev/null || HOME="$_HT"
+  export HOME; unset _HT
+fi
+
 PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
 RUN_DIR="${HARNESS_RUN_DIR:-$HOME/.harness/runtime}"
 PORT="${HARNESS_PORT:-48080}"
@@ -91,9 +104,11 @@ is_probe_cmd() {
     # 形态 1：显式探针 agent
     *harness-probe-agent*mode=probe*) return 0 ;;
   esac
-  # 形态 2/3 都必须先摸到 harness 产物或临时探针目录
+  # 形态 2/3 都必须先摸到 harness 产物或临时探针目录。
+  # 临时目录两种写法都认：macOS 的 /tmp 是 /private/tmp 的软链，进程命令行里出现的是
+  # 哪一份取决于调用者怎么写的（java 不做软链归一），只匹配 /tmp/rv 会漏掉 /private/tmp/rv。
   case "$c" in
-    *harness-cli-*.jar*|*tools-verify*|*/tmp/rv*) ;;
+    *harness-cli-*.jar*|*tools-verify*|*/tmp/rv*|*/private/tmp/rv*) ;;
     *) return 1 ;;
   esac
   case "$c" in
@@ -139,8 +154,22 @@ show_pids() {  # 打印 pid + 命令行摘要，便于人核对
 
 # pid 文件只是线索之一：它丢失/过时（手工 nohup、kill -9、上次 stop 中途失败）时，旧逻辑会
 # 误判"未在运行"，留下一个占着端口、用着错误工作区的 serve —— 用户以为重启成功了，其实没有。
+# 谁在监听 $PORT。首选 lsof；没装 lsof 的极简 Linux（容器镜像常见）回落 ss/netstat，
+# 否则本脚本会"看不见"活着的 serve，表现为"以为停了、其实旧进程还占着端口和工作区"。
+port_listeners() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null
+    return 0
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp 2>/dev/null | grep -E "[:.]$PORT[[:space:]]" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+    return 0
+  fi
+  netstat -ltnp 2>/dev/null | awk -v p="[:.]$PORT\$" '$4 ~ p {split($7,a,"/"); print a[1]}' | sort -u
+}
+
 listens_port() {   # 该 pid 是否真的在监听 $PORT
-  lsof -nP -a -p "$1" -iTCP -sTCP:LISTEN 2>/dev/null | grep -q ":$PORT "
+  case " $(port_listeners | tr '\n' ' ') " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
 serve_pids() {
@@ -150,7 +179,7 @@ serve_pids() {
     [ -n "$p" ] && echo "$p"
   fi
   # 端口占用者（命令名校验留给调用方，避免把别的 java 当成 serve）
-  for p in $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null); do echo "$p"; done
+  for p in $(port_listeners); do echo "$p"; done
   # 全量扫命令行：兼容 `serve 48080` 与 `serve 48080 --dir …`，以及两种启动形态
   # （-jar 与挂了飞书实现 jar 后的 -cp …dev.harnessj.cli.Main，见 bin/harness-j.sh 的 harness_launch）。
   # 默认只接受监听 $PORT 的实例——否则用 HARNESS_PORT=5000 起的测试服务会被顺手杀掉；
@@ -164,7 +193,12 @@ serve_pids() {
   return 0
 }
 
-proc_cwd() { lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1; }
+proc_cwd() {
+  local c=""
+  command -v lsof >/dev/null 2>&1 && c=$(lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+  [ -z "$c" ] && [ -r "/proc/$1/cwd" ] && c=$(readlink "/proc/$1/cwd" 2>/dev/null)
+  printf '%s' "$c"
+}
 
 PROTECT=$(self_ancestors)
 
@@ -214,8 +248,8 @@ if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_ALL" ]; then
     done
     echo "harness-j 已停止 (pid $(echo $SERVE_ALL | tr ' ' ',' | sed 's/^,//'))"
     # 端口没释放说明还有别的进程占着，先讲明白，别让下一次启动去撞"端口被占用"的谜团
-    if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
-      echo "  注意：端口 $PORT 仍被 $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t | tr '\n' ' ')占用（非本次停掉的 serve）" >&2
+    if [ -n "$(port_listeners)" ]; then
+      echo "  注意：端口 $PORT 仍被 $(port_listeners | tr '\n' ' ')占用（非本次停掉的 serve）" >&2
     fi
   fi
   [ "$DRY" = 1 ] || rm -f "$PID_FILE"
