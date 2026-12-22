@@ -237,6 +237,13 @@ if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_ALL" ]; then
       kill_tree "$p"
     done
     # 等真退出（G1 + 虚拟线程优雅停机可能 >1s），5s 后强制；旧的单次 sleep 循环只等一个 pid
+    #
+    # 这 20×0.25=5s 与 JVM 侧 FlushDefaults.DEF_EXIT_BUDGET_MS(3s) 是一对<b>耦合常量</b>：
+    # 收尾（在途 run 落库 → 封计时现场 → 写退出记录 → 刷/关日志 → WAL 回放进主库）必须在
+    # 本窗口内跑完，否则这里的 kill -9 会把 checkpoint 掐在写一半的位置。
+    # 约束由 ConstantGuards 的 C-CONST-G 在启动期断言（预算 < 窗口），改这里必须同步改那边。
+    # 想确认上次停得干净不干净：看 serve 日志尾部的 "flush scope=process-exit ... steps=" 一行，
+    # 出现 skipped-budget/failed 就是被这个窗口卡住了。
     for _ in $(seq 1 20); do
       LEFT=""
       for p in $SERVE_ALL; do kill -0 "$p" 2>/dev/null && LEFT="$LEFT $p"; done

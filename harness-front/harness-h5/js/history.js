@@ -91,22 +91,37 @@ function renderHistoryTool(p, idx, seq, host) {
     { host, seq, callId: p.callId, cut: !!p.cut, stateCut: !!(p.state && p.state.cut) });
 }
 
+/* 一条 USER 非 observation 消息是否是「引擎注入」（doom 提醒 / 压缩续跑提示）。
+ * 判据只看 part.origin，不匹配文案前缀（前缀改名即静默失效，见 renderMessage 注释）。 */
+function isEngineInject(m) {
+  if (!m || m.role !== 'USER' || m.toolCallId) return false;
+  const tp = (m.parts || []).filter((p) => p.k === 'text');
+  return tp.length > 0 && tp.every((p) => p.origin === 'ENGINE' || p.synthetic);
+}
+
 /* ---- 一轮 = 一个 .wrap.turn ---- */
 function buildTurns(items) {
   const frag = document.createDocumentFragment();
   let host = null, turns = 0, cont = false;
   for (const m of (items || [])) {
     const start = m.role === 'USER' && !m.toolCallId;   // 与后端 Seq.turnStart() 同判据
-    if (start || !host) {
+    // 引擎注入虽满足后端的轮边界判据（Seq.turnStart 含注入伪轮），但它不是"新一轮的提问"，
+    // 而是本轮 ReAct 过程里引擎塞给模型的一句话——必须就地留在**当前轮**，与 SSE 实时布局一致。
+    // 若在此开新 .wrap.turn，refreshTail(turns=1) 就会从最后一条注入起切走整页，把提问甩到上一页、
+    // 并把当轮的注入/提问卡片挤到最终答案之后（正是"总结下面又把所有 doom_loop 输出一遍"的成因）。
+    const breakTurn = start && !isEngineInject(m);
+    if (breakTurn || !host) {
       if (host) markFinalCopy(host);   // 上一轮的节点齐了 → 按"最后一条真回答"挂复制入口
       host = turnNode();
       // data-seq = 本轮（或续块）首条消息的游标：速览栏靠它与 /api/rail 的索引行对齐，
       // 从而知道"这一轮已经渲染了"，不必把摘要再从 DOM 算一遍（见 rail.js §双轨合并）。
       if (m.seq) host.dataset.seq = String(m.seq);
-      if (!start) { host.classList.add('cont'); host.appendChild(el('cont-hd', '⤒ 上文续（这一轮更早的内容在上一页）')); }
+      // 只有"真人提问"才算开了一轮；页首那个宿主（上一轮被裁掉的尾巴：observation /
+      // assistant / 起页的引擎注入）一律标「⤒ 上文续」，本轮的提问在更早处。
+      if (!breakTurn) { host.classList.add('cont'); host.appendChild(el('cont-hd', '⤒ 上文续（这一轮更早的内容在上一页）')); }
       else turns++;
       frag.appendChild(host);
-      if (!start) cont = true;
+      if (!breakTurn) cont = true;
     }
     renderMessage(m, host);
   }
@@ -287,4 +302,4 @@ function observeTop() {
 }
 
 
-export { addDivider, buildTurns, emptyGuide, firstTurnEl, legacyRenderAll, loadHistory, loadPage, observeTop, renderHistoryTool, renderMessage, withAnimOff };
+export { addDivider, buildTurns, emptyGuide, firstTurnEl, isEngineInject, legacyRenderAll, loadHistory, loadPage, observeTop, renderHistoryTool, renderMessage, withAnimOff };

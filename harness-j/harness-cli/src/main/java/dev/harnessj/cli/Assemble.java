@@ -13,6 +13,8 @@ import dev.harnessj.llm.RetryingLlmClient;
 import dev.harnessj.llm.provider.AnthropicClient;
 import dev.harnessj.llm.provider.OpenAICompatClient;
 import dev.harnessj.observability.CostTracker;
+import dev.harnessj.observability.FlushCoordinator;
+import dev.harnessj.observability.RunLedger;
 import dev.harnessj.observability.TimingCollector;
 import dev.harnessj.permission.*;
 import dev.harnessj.schema.ModelLimit;
@@ -161,6 +163,57 @@ public final class Assemble {
 
         new TerminalReporter(bus).attach();
 
+        // 落库统一出口（需求："进程 stop 时把业务数据 / 观测数据 / 日志全部落库"）。
+        // 编排机制在 observability（可被任意入口复用），这里只负责「落什么、按什么序落」——
+        // 只有装配层同时看得见 store / timings / bus / RunLog，故注册点必须在此。
+        // timings 可为 null（eval/bench 只跑引擎不开观测）：那时封存步骤自然跳过，见下面 register。
+        RunLedger ledger = new RunLedger(bus).attach();
+        FlushCoordinator flusher = new FlushCoordinator(
+                (scope, rep) -> FlushSinks.reportExit(store, scope, rep), 0, 0);
+        registerFlushSteps(flusher, store, timings, ledger);
+
+        // 每轮 run 结束也收一次尾（RUN_END 档：只封该会话残留的计时现场 + 刷日志流，
+        // 不 checkpoint、不关流）。价值两处：① 长驻 serve 里 tail -f 立刻看得到尾行；
+        // ② 上一轮若有"没发 RunDone 就死掉"的残留，下一轮结束就顺手封掉，不会攒到退出时
+        //    一次性补（那时预算最紧）。
+        //
+        // 必须 subscribeAll 且注册在 timings.attach() <b>之后</b>，两个条件缺一就少数据：
+        // EventBus.publish 先跑类型订阅、再跑通配订阅（见 EventBus 源码），而 TimingCollector
+        // 是通配订阅者 —— 它靠 RunDone 自己算分解并发 RunTiming 事件。若这里写成
+        // subscribe(RunDone.class)，就会抢在采集器之前把这条 run 封存摘除，finish() 拿到 null
+        // 直接 return：页面本轮耗时、/api/timing 的 runDetail 全部静默消失
+        // （实测症状就是"一次 run 收尾给出 0 条分解"）。顺序契约由 TimingWiringTest 钉住。
+        bus.subscribeAll(e -> {
+            if (e instanceof dev.harnessj.event.Events.RunDone d) {
+                flusher.flush(dev.harnessj.common.FlushScope.RUN_END, d.sessionId());
+            }
+        });
+
+        // 日志后端的关闭权交给核心（键名契约见 d-interface/harness-probe 的 PROP_LOG_OWNER）。
+        // 探针的 ExitReport 原本在自己的 shutdown hook 里反射调 Logs.shutdown()，而 hook 之间
+        // 并发启动、先后不可控 —— 它抢先关掉 LoggerContext，flush 后半程（尤其 wal_checkpoint
+        // 那条"回放了 280KB"的留痕）会整段消失。置了这个键，探针看到就让路。
+        // 只有核心装配路径设它：探针单独跑（HARNESS_PROBE=on 的一次性命令）时没人设，仍自己关。
+        // 字面量而不是引用契约常量：harness-cli 不依赖 harness-probe（探针是 -javaagent 外挂，
+        // CR-11.2 不让核心链路 compile 它），一致性由 FlushOwnershipTest 在构建期钉住。
+        System.setProperty("harness.log.owner", "core");
+
+        // 把退出收尾挂到进程<b>唯一</b>的 shutdown hook 上（见 RunLog.onExit）：让"页面点停止"、
+        // "Ctrl-C"、"kill / harness-j-stop.sh" 三条路收口到同一份收尾代码。
+        AutoCloseable storeClose = store instanceof AutoCloseable ac ? ac : null;
+        RunLog.onExit(() -> {
+            flusher.flush(dev.harnessj.common.FlushScope.PROCESS_EXIT);
+            if (storeClose != null) {
+                try {
+                    storeClose.close();   // SqliteSessionStore.close() 内部还会自己 checkpoint 一次
+                } catch (Exception closeFailed) {
+                    // 不上抛：checkpoint 已在 flush 的 store-checkpoint 步骤里做过并记进报告，
+                    // 这里只是释放连接。此刻日志流可能已关，所以走 stdout 留痕（CR-7）。
+                    System.out.println("[flush] 关库连接失败（数据已 checkpoint，不影响落库）: " + closeFailed);
+                }
+            }
+        });
+
         String sid = o.session != null ? o.session : deriveId(workDir);
         var existing = store.session(sid);
         if (existing.isEmpty()) {
@@ -168,15 +221,106 @@ public final class Assemble {
         }
         dev.harnessj.context.PromptComposer.reloadSkills(sid, workDir);
         return new App(engine, store, bus, approvals, permission, registry, questions, snapshots,
-                dataDir, timings, () -> {
+                dataDir, timings, flusher, ledger, () -> {
+            // 先跑统一收尾（幂等：serve 的 /api/shutdown 或 shutdown hook 已跑过时这里直接返回 false）
+            boolean ran = flusher.flush(dev.harnessj.common.FlushScope.PROCESS_EXIT);
+            if (!ran) log.debug("onClose: flush 已由别处完成或本轮无适用步骤 dataDir={}", dataDir);
             timings.close();   // 定时器线程是 daemon，不关也不会挂住 JVM；显式关是为了退出时不再空转
             if (store instanceof AutoCloseable ac) {
                 try {
                     ac.close();
-                } catch (Exception ignore) {
+                } catch (Exception closeFailed) {
+                    // 不上抛：checkpoint 已由 flush 的 store-checkpoint 步骤做过并记进报告，
+                    // 这里只是释放连接。但完全静默违反 CR-7（吞之前必须留痕），而此刻日志流
+                    // 可能已被 runlog-close 关掉，所以走 stdout —— 停服时运维只看得到控制台。
+                    System.out.println("[flush] 关库连接失败（数据已 checkpoint，不影响落库）: " + closeFailed);
                 }
             }
         });
+    }
+
+    /**
+     * 注册收尾步骤（执行序见各步 phase，同档按注册序）。
+     *
+     * <p>为什么不写进 observability 的一个 {@code installAll(store, runlog)} 里：RunLog 在 cli 模块，
+     * 反向依赖会破层。装配层是唯一同时看得见三者的地方，这也是既有先例
+     * （{@code CostTracker}/{@code TimingCollector} 都在此接线）。
+     *
+     * <p>每步都<b>自带 scope 判断</b>而不是让 coordinator 分档跑：RUN_END 与 PROCESS_EXIT 共享
+     * 大半步骤（都要封计时、都要刷日志），差异只在"关流/关库/checkpoint"这三下。
+     * 用两个步骤清单会把这段公共逻辑抄两遍——两份清单必然漂移，正是本次要修的"stop 时没人落库"。
+     */
+    private static void registerFlushSteps(FlushCoordinator f, SessionStore store,
+                                           TimingCollector timings, RunLedger ledger) {
+        // 1) 让在途 run 停下来（仅退出）：取消 → 等它自己走完 finally 的安全落库路径
+        //    （引擎在 RunDone 前已 prune + 落 observation）。等不到就交给下一步封存，
+        //    绝不硬 interrupt 别人正在写库的线程。run-end 时"在途"就是它自己，故不参与。
+        f.register(FlushCoordinator.exitOnly("quiesce-runs", FlushCoordinator.Step.PHASE_QUIESCE,
+                (deadlineMs, session) -> {
+                    long left = (long) ((deadlineMs - System.currentTimeMillis())
+                            * dev.harnessj.common.FlushDefaults.DEF_EXIT_INFLIGHT_RATIO);
+                    ledger.settle(System.currentTimeMillis() + Math.max(0, left));
+                }));
+
+        // 2) 观测数据（两档都做）：没发 RunDone 的 run 补一条 run_timing（带 sealedBy/inFlight），
+        //    否则库里那次运行一条记录都没有 —— 恰是最该留证据的一次。
+        //    session 非空时只封那个会话（serve 多会话并发，别的会话现场还在涨，封了就是假数据）。
+        f.register(new FlushCoordinator.Step() {
+            @Override
+            public String name() {
+                return "timing-seal";
+            }
+
+            @Override
+            public int phase() {
+                return FlushCoordinator.Step.PHASE_OBSERVE;
+            }
+
+            @Override
+            public void run(dev.harnessj.common.FlushScope scope, long deadlineMs, String session) {
+                if (timings == null) return;   // 未装配观测件（eval/bench）：无数据可封
+                timings.sealUnfinished(session, scope.tag, 0);
+            }
+        });
+
+        // 3) 日志刷盘（两档都做）：把没换行的尾行落进文件。run-end 也刷，"实时 tail -f"才真实时；
+        //    这一步同时把 FlushCoordinator 刚打的汇总行推下去，报告链路的留痕才不会只在控制台里。
+        f.register(new FlushCoordinator.Step() {
+            @Override
+            public String name() {
+                return "runlog-flush";
+            }
+
+            @Override
+            public int phase() {
+                return FlushCoordinator.Step.PHASE_LOG_FLUSH;
+            }
+
+            @Override
+            public void run(dev.harnessj.common.FlushScope scope, long deadlineMs, String session) {
+                int n = RunLog.flushStreams();
+                log.debug("runlog flush streams={} scope={}", n, scope.tag);
+            }
+        });
+
+        // 4) 关 RunLog 的 tee/stderr 流（仅退出）。log4j2 <b>后端</b>不在这关：统一由
+        //    RunLog 的 shutdown hook 在整条序列之后兜一次 Logs.shutdown()，理由是
+        //    "探针现在把日志关闭权让给了核心"（harness.log.owner=core）—— 若只靠这一步，
+        //    flush 中途抛异常就再没人关后端，bufferedIO 里的尾部日志会整段丢掉，
+        //    而那正是最需要看日志的时刻（FlushOwnershipTest 钉住这条）。
+        // 5) SQLite WAL 回放进主库（仅退出）。排在所有会写 event 的步骤之后 ——
+        //    顺序错了就等于把最新几行留在 -wal 里等下一次开库才搬（拷主库取证会少数据）。
+        //    内存 store 无"介质"可落（--mem 的语义就是随进程消失），走默认 no-op 返回 null。
+        //    它跑在 runlog-close <b>之前</b>：checkpoint 自己要打一条"回放了 N 字节"的 INFO，
+        //    日志流先关掉这条就只进控制台、进不了文件。
+        f.register(FlushCoordinator.exitOnly("store-checkpoint", FlushCoordinator.Step.PHASE_STORE,
+                (deadlineMs, session) -> store.checkpoint(deadlineMs)));
+
+        // 6) 关 RunLog 的 tee/stderr 流（仅退出），收尾序列的最后一环：写"process exit"尾行 + close。
+        //    必须在报告（PHASE_REPORT）之后 —— 报告要读到的"最后一行"是会话真实停机时那一行，
+        //    不该被我们的尾注盖掉。日志后端由 hook 在其后统一关（见 RunLog.closeSafely）。
+        f.register(FlushCoordinator.exitOnly("runlog-close", FlushCoordinator.Step.PHASE_LOG_CLOSE,
+                (deadlineMs, session) -> RunLog.closeByFlusher()));
     }
 
     /**
@@ -507,9 +651,18 @@ public final class Assemble {
      * 但<b>不要在 App 上开一个不传 timings 的便捷构造</b>——实测那样会让装配点漏传参数时
      * 静默编译通过、页面一直拿不到计时（正是这次踩的坑）。要空就显式传 null。
      */
+    /**
+     * 装配产物。
+     *
+     * <p>{@code flusher} 是落库统一出口（进程 stop / 一轮结束的收尾编排），{@code ledger} 是它的
+     * "还有谁在跑"数据源。两者都<b>必须</b>出现在 App 上：入口层（serve 的 /api/shutdown、IM 收尾）
+     * 拿不到它们就只能各自再实现一遍 flush，那正是本需求要消掉的分叉。
+     * 二者永不 null（装配里就地 new），但 {@code timings} 仍可空——观测件缺席不该让引擎起不来。
+     */
     public record App(AgentEngine engine, SessionStore store, EventBus bus, ApprovalManager approvals,
                       PermissionEngine permission, ToolRegistry registry, QuestionManager questions,
-                      SnapshotHook snapshots, Path dataDir, TimingCollector timings, Runnable onClose) {
+                      SnapshotHook snapshots, Path dataDir, TimingCollector timings,
+                      FlushCoordinator flusher, RunLedger ledger, Runnable onClose) {
     }
 
     public static class Options {

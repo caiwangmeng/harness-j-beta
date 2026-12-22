@@ -51,6 +51,9 @@ import java.util.concurrent.TimeUnit;
  * POST /run {session,prompt,thinking?} 空闲→开跑 started:true；运行中→落库注入 injected:true（引擎下一轮转向）
  * GET  /status?session=      {busy, thinking} —— 页面刷新后恢复按钮状态
  * POST /stop {session}      取消当前 run（状态安全落库）
+ * POST /api/shutdown        优雅停服：摘 IM → 取消并等在途 run → 封计时现场 → 刷/关日志 → WAL 回放进主库 → System.exit(0)。
+ *                           同步返回收尾报告 {ok,shutdownMs,totalMs,steps:{name:{status,ms}}}，ok=false 表示有步骤降级。
+ *                           GET 亦收（手测方便），但带副作用，正式调用请用 POST。见 shutdownNow/shutdownAll。
  * GET  /api/workdir?session=     当前会话工作目录 {session,workdir,exists}
   * POST /api/workdir {session,workdir}  指定/切换会话工作目录（可反复；运行中拒绝）
   * POST /api/revert {session,steps?,all?}  影子 git 回滚最近 steps 轮（默认1）；运行中拒绝
@@ -98,6 +101,18 @@ public final class ServeCommand {
      * 是为了 CLI / IM（飞书卡片）起的 run 也能记上。
      */
     private final Map<String, String> runPrompt = new ConcurrentHashMap<>();
+
+    /**
+     * 进程正在收尾。置位后<b>不再自动续跑</b>注入的消息（见 {@code startRun} 的 finally），
+     * 也不再接新 run —— 否则退出收尾刚把在途 run 等干净，一个残留注入又把下一轮点起来，
+     * 收尾变成无限延后，最后被 harness-j-stop.sh 的 kill -9 掐死（正是要避免的那种死法）。
+     */
+    private volatile boolean shuttingDown;
+    /** HTTP 服务器句柄：{@code /api/shutdown} 与退出收尾要用它停接受新连接。 */
+    private volatile com.sun.net.httpserver.HttpServer server;
+    /** SSE 连接登记表（start 内部建，提到字段好让收尾时能主动断开它们）。 */
+    private final java.util.Map<java.util.concurrent.LinkedBlockingQueue<String>, String> clients =
+            new ConcurrentHashMap<>();
 
     private volatile AsrEngine asr;   // 懒建：首个语音请求到达时才决定后端
     /** IM 通道挂载结果（未启用时为"空挂载"，字段非 null 但 mounted()=false）。 */
@@ -778,6 +793,7 @@ public final class ServeCommand {
 
     public void start() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        this.server = server;
         // 每请求一条虚拟线程；名字带序号，日志 [%t] 与 jstack 才能区分「哪条连接」（SSE 会长期占住一条）。
         server.setExecutor(Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("h-http-", 0).factory()));
 
@@ -1308,6 +1324,30 @@ public final class ServeCommand {
             json(ex, 200, "{\"stopped\":" + (c != null) + "}");
         });
 
+        // 优雅停机：把所有数据落库后再退进程。给 harness-j-stop.sh / 运维页 / 脚本用。
+        //
+        // 为什么要有 HTTP 端点而不是只靠 SIGTERM：① bin/harness-j-stop.sh 的 kill 走的是
+        // JVM shutdown hook 那条路，而 hook 里能做的事受"日志流还在不在"影响，见 RunLog.onExit；
+        // ② 更关键的是**同步反馈** —— 页面/脚本需要知道"到底落全了没有"，SIGTERM 给不了这个答案，
+        // 只能靠翻日志。本端点直接返回 flush 报告（每步 status + 耗时），一次调用就能判停得干净不干净。
+        //
+        // 允许 POST 也允许 GET：curl 手测时 GET 更快，而带副作用的接口规范上该 POST，故都收。
+        server.createContext("/api/shutdown", ex -> {
+            if (!"POST".equals(ex.getRequestMethod()) && !"GET".equals(ex.getRequestMethod())) {
+                json(ex, 405, "{\"ok\":false,\"error\":\"method not allowed\"}");
+                return;
+            }
+            // json() 声明 throws IOException，而 reply 是 Consumer（不允许受检异常）：
+            // 浏览器在停机瞬间断开是常态，写不回不影响落库，故在回调里就地吞掉并留痕。
+            shutdownNow(text -> {
+                try {
+                    json(ex, 200, text);
+                } catch (IOException clientGone) {
+                    log.debug("停机响应写回失败（收尾已完成）: {}", clientGone.toString());
+                }
+            });
+        });
+
         server.createContext("/api/status", ex -> {
             String sid = query(ex, "session");
             boolean t = sid != null && thinking.getOrDefault(sid, false);
@@ -1412,7 +1452,8 @@ public final class ServeCommand {
                     + ",\"remaining\":" + remaining + "}");
         });
 
-        Map<LinkedBlockingQueue<String>, String> clients = new ConcurrentHashMap<>();
+        // clients 已提为字段：/api/shutdown 要把挂着的 SSE 长连接一并摘掉，
+        // 否则 server.stop(0) 之后它们还堵在 queue.poll 里，进程靠非守护线程挂着不退。
         // 收尾登记：RunDone 一到就记账，比页面任何渲染都早 —— 停在别的会话/别的标签页上的人
         // 靠它在下一次 8s 轮询里看到"那个会话答完了"，不必逐个点开查。
         // 订阅在 bus 层而不是塞进 startRun 的 finally：IM 入口（飞书卡片）与 CLI 起的 run
@@ -1464,6 +1505,18 @@ public final class ServeCommand {
             } finally {
                 clients.remove(queue);
             }
+        });
+
+        // 给收尾出口接上"怎么取消一个 run"。
+        // 为什么由 serve 注入而不是写在 Assemble 里：取消动作要动 active/stopped 这两张
+        // 本类私有表（还有 approvals/questions 的解挂），装配层看不见它们 —— 与 Runner 用 lambda
+        // 交给 IM 是同一个理由：能力交出去、状态留在原地。
+        app.ledger().bindCancel(sid -> {
+            stopped.add(sid);
+            Ctx c = active.remove(sid);
+            if (c != null) c.cancel("process-stop");
+            app.approvals().cancelSession(sid, "进程停机");
+            app.questions().cancelSession(sid, "进程停机");
         });
 
         server.start();
@@ -1547,6 +1600,20 @@ public final class ServeCommand {
         };
         im = dev.harnessj.cli.im.ImMount.mount(runner, app.store(), app.bus(), app.approvals(),
                 app.questions(), defaultWorkDir, app.dataDir());
+        // 停机时先摘 IM —— 它是唯一会在收尾期间<b>新起 run</b> 的外部源，所以排 GATE 档
+        // （早于"等在途 run 收尾"）。只在 enabled() 时注册：禁用态必须与没接飞书时逐字节一致
+        // （CR-11.3 的可摘除试金石），不能让报告里凭空多出一个 im 步骤。
+        if (im.enabled()) {
+            // exitOnly 工厂兜住作用域判断（见 FlushCoordinator.exitOnly 的注释）：
+            // unmount() 不可逆，若每轮 run-end 都跑，服务答完第一句话起飞书就永久收不到消息了。
+            app.flusher().register(dev.harnessj.observability.FlushCoordinator.exitOnly(
+                    "im-unmount",
+                    dev.harnessj.observability.FlushCoordinator.Step.PHASE_GATE,
+                    (deadlineMs, session) -> {
+                        dev.harnessj.cli.im.ImMount m = im;
+                        if (m != null) m.unmount();
+                    }));
+        }
         // 把真实监听地址交给 IM：会话列表卡片上的「打开会话管理台」按钮要用它拼链接。
         // 只能在 server 起来之后拿得到端口（port=0 时由系统分配），故放这里而不是构造期。
         im.setWebBase("http://127.0.0.1:" + boundPort);
@@ -1558,6 +1625,126 @@ public final class ServeCommand {
                     + " · 会话管理台 http://localhost:" + boundPort + "/im.html"
                     + (im.mounted() ? "" : "（未连上长连接，管理台仍可搜索/重命名）"));
         }
+    }
+
+    /**
+     * 优雅停机：把在途 run 收敛、观测数据/日志/业务数据全部落库，再退进程。
+     *
+     * <h2>为什么顺序是这样</h2>
+     * <ol>
+     *   <li><b>先摘 IM</b>：飞书长连接是唯一会在收尾期间<b>新起 run</b> 的外部源。不先关掉，
+     *       第 2 步刚等在途 run 结束，一条新消息又把 run 点起来 —— 收尾变成追不上的移动靶。</li>
+     *   <li><b>置 {@link #shuttingDown} 抑制自动续跑</b>：serve 的"注入消息未消费就续跑下一轮"
+     *       是正常语义，但停机时它会让 flush 的等待永远等不到 live 表变空。</li>
+     *   <li><b>再 flush(PROCESS_EXIT)</b>：coordinator 内部按阶段跑
+     *       等在途 run 收尾 → 封计时现场 → 刷日志 → 落退出记录 → 关日志流 → WAL 回放进主库。
+     *       同步执行，所以返回时报告是<b>终态</b>，可以直接回给调用方。</li>
+     *   <li><b>最后停 HTTP</b>：{@code stop(0)} 立刻断开发起的连接与在途 SSE，
+     *       这样 JVM 里没有非守护线程挡着退出（executor 是虚拟线程，不 stop 会拖到 SSE 空闲超时）。</li>
+     * </ol>
+     *
+     * <p>{@code System.exit} 会触发 shutdown hook，而 hook 里挂的是同一次 flush
+     * （{@code Assemble} 用 {@code RunLog.onExit} 登记的）—— coordinator 对 PROCESS_EXIT 幂等，
+     * 第二次直接跳过，不会写出两条退出记录。
+     *
+     * @param reply 把报告 JSON 回给调用方的回调（测试/内部调用可传只吞不发的实现）
+     */
+    void shutdownNow(java.util.function.Consumer<String> reply) {
+        String json;
+        try {
+            json = shutdownAll();
+        } catch (Throwable bad) {
+            // 收尾本身炸了（理论上不该发生：每步都吞 Throwable）。如实回，但仍然要退出 ——
+            // 停在一个"页面能开、但没人知道它是不是在收尾"的半死状态更糟。
+            log.error(bad, "停机收尾异常，仍继续退出");
+            json = "{\"ok\":false,\"error\":\"" + esc(String.valueOf(bad)) + "\"}";
+        }
+        // 停机结果当面回给触发者（页面/脚本）。走 stdout 而不是 log：此刻日志流已按收尾序关掉，
+        // 而"停得干净不干净"是操作者必须立刻看到的东西 —— 属产品输出，不是诊断日志（CR-1.4）。
+        System.out.println("[serve] stop flushed " + json);
+        try {
+            reply.accept(json);
+        } catch (Throwable bad) {
+            log.warn("停机响应写回失败（收尾已完成，不影响数据）: {}", bad.toString());
+        }
+        // 停 HTTP。0 = 不等在途请求：数据已经落完，剩下的只是连接。
+        // 不 stop 的话在途 SSE 会堵到空闲超时（默认 5 分钟），远超 stop 脚本的 5s 强杀窗口。
+        HttpServer sv = server;
+        if (sv != null) {
+            try {
+                sv.stop(0);
+            } catch (Throwable bad) {
+                log.warn("HTTP server 停止异常: {}", bad.toString());
+            }
+        }
+        // exit 0：停服是正常操作，不该把非零码留给外层脚本去判"启动失败"。
+        System.exit(0);
+    }
+
+    /**
+     * 只做收尾、<b>不退进程</b>的那一半。{@link #shutdownNow} 是它加上"停 HTTP + exit"。
+     *
+     * <p>拆开的理由是职责而不是测试：{@code System.exit} 属于端点处理器的决定（"页面点了停止按钮
+     * 就把服务关掉"），而"把所有数据落库"是任何入口都该复用的能力 —— 将来 CLI 退出、
+     * REPL 的 {@code /exit}、以及 shutdown hook 要的都只是这一半。
+     *
+     * @return 收尾报告 JSON（{@code ok/totalMs/steps}），可直接回给调用方
+     */
+    String shutdownAll() {
+        long t0 = System.currentTimeMillis();
+        if (shuttingDown) {
+            // 幂等：重复请求不再跑第二遍收尾（coordinator 自己也会挡），但要把已有报告回出去，
+            // 否则调用方拿到空响应会以为"没落库"。
+            dev.harnessj.observability.FlushCoordinator.Report old = app.flusher().lastReport();
+            log.warn("停机已在进行中，返回上次收尾结果");
+            return old == null ? "{\"ok\":true,\"deduped\":true}"
+                    : "{\"ok\":" + !old.degraded() + ",\"deduped\":true,\"totalMs\":" + old.totalMs()
+                            + ",\"steps\":" + stepsJson(old) + "}";
+        }
+        shuttingDown = true;
+        log.info("shutdown start busy={} sse={}", busy.size(), clients.size());
+        // 统一收尾出口。IM 摘除、在途 run 的取消与等待、观测封存、日志刷/关、WAL 回放
+        // 全在 coordinator 的步骤序里（见 Assemble.registerFlushSteps）。
+        // 这里<b>不</b>再自己等一遍 active 清空：quiesce 步骤已经按预算等过（RunLedger.settle），
+        // 等不到也会兜底封存 —— 再等一次只会把同一个预算花两遍，而对面 kill -9 的钟一直在走。
+        app.flusher().flush(dev.harnessj.common.FlushScope.PROCESS_EXIT);
+        long cost = System.currentTimeMillis() - t0;
+        dev.harnessj.observability.FlushCoordinator.Report rep = app.flusher().lastReport();
+        // shutdownMs（入口总耗时）与 totalMs（flush 自身耗时）都给：两者不等说明有步骤之外的开销，
+        // 而"停机慢"绝大多数正是慢在这里（HTTP 线程排队、库被写锁占住）。
+        String json = rep == null
+                ? "{\"ok\":false,\"shutdownMs\":" + cost
+                        + ",\"error\":\"flush 未产生报告（收尾步骤没注册上？）\"}"
+                : "{\"ok\":" + !rep.degraded() + ",\"shutdownMs\":" + cost
+                        + ",\"totalMs\":" + rep.totalMs() + ",\"steps\":" + stepsJson(rep) + "}";
+        // 这里<b>不打</b> log：flush 序列末尾已把日志后端与文件流关掉，此刻 log.info 只会进控制台，
+        // 形成"屏幕上有一条、会话日志里查不到"的错位 —— 比不打更容易骗到事后翻日志的人。
+        // 进文件的权威记录已由 coordinator 在 PHASE_REPORT 打过（含 pending，且当时流还开着）。
+        return json;
+    }
+
+    /** 报告步骤的结构化片段（手工拼而不引 Jackson：与 recordDone 等处同口径，避免序列化器改动字段名）。 */
+    private static String stepsJson(dev.harnessj.observability.FlushCoordinator.Report rep) {
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (dev.harnessj.observability.FlushCoordinator.Result r : rep.results()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append(jsonStr(r.name())).append(":{\"status\":").append(jsonStr(r.status()))
+                    .append(",\"ms\":").append(r.ms());
+            if (r.error() != null) sb.append(",\"error\":").append(jsonStr(r.error()));
+            sb.append('}');
+        }
+        if (!rep.pending().isEmpty()) {
+            if (sb.length() > 1) sb.append(',');   // 已有 steps 条目才补逗号（sb 起始是 "{"）
+            sb.append("\"pending\":[");
+            for (int i = 0; i < rep.pending().size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(jsonStr(rep.pending().get(i)));
+            }
+            sb.append(']');
+        }
+        return sb.append('}').toString();
     }
 
     private static boolean isHomeDir(Path p) {
@@ -1590,6 +1777,19 @@ public final class ServeCommand {
         // 并发跑两个同名线程 h-run-<sid>，active.put 互相覆盖 —— 前一个 run 的 Ctx
         // 再也拿不到，/api/stop 停不掉它（实测 11:13:12 与 11:16:31 存在重叠窗口）。
         // 用 compute 原子占位；已占用时把消息落库注入，交给正在跑的 run 下一轮转向。
+        // 停机闸门：收尾期间<b>不再起新 run</b>，但 prompt 必须照常落库（这正是本次需求的落点之一：
+        // "进程 stop 时把所有数据落库"包含了"停机瞬间收到的那条指令"）。
+        // 返回 false 与"会话正忙走注入"同口径 —— 调用方（IM/Web）据此说"已排入队列"而不是谎报"开工了"，
+        // 而消息本身已在库里，下次启动接得上（引擎每轮从 store 重载历史）。
+        // 不拦住的话：flush 刚把在途 run 等干净，这条新 run 又把 live 表填上，
+        // 收尾变成追不上的移动靶，最后被 harness-j-stop.sh 的 kill -9 掐死。
+        if (shuttingDown) {
+            if (prompt != null && !prompt.isBlank()) {
+                app.store().appendMessage(sid, Message.user(dev.harnessj.schema.Ids.next(), prompt));
+            }
+            log.warn("停机中拒绝新 run（消息已落库待下次启动消费）sid={}", sid);
+            return false;
+        }
         boolean[] started = {false};
         busy.compute(sid, (k, running) -> {
             if (Boolean.TRUE.equals(running)) return running;
@@ -1619,7 +1819,11 @@ public final class ServeCommand {
                     active.remove(sid);
                     busy.put(sid, false);
                     // 用户主动停止 → 不自动续跑；否则若注入消息未被消费 → 续跑
-                    if (!stopped.remove(sid) && hasUnanswered(sid)) startRun(sid, null, think);
+                    // shuttingDown 也必须在此拦住：停机收尾正等着 live 表变空，
+                    // 续跑一个"没人会看的下一轮"会把 flush 的等待预算整段烧掉，最后被 kill -9。
+                    if (!shuttingDown && !stopped.remove(sid) && hasUnanswered(sid)) {
+                        startRun(sid, null, think);
+                    }
                 } catch (Throwable fatal) {
                     // finally 里再抛会让上面的 busy=false 失去意义（run 永久占位）；兜底释放。
                     busy.put(sid, false);

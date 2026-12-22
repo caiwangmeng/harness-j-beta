@@ -69,7 +69,14 @@ class TimingWiringTest {
             assertTrue(bash.ms() >= 0, "耗时非负，实得=" + bash.ms());
 
             // 4) 本轮分解：三项不得互相重复计入（相加超过总时长 = 账目自相矛盾）
-            assertEquals(1, runTimings.size(), "一次 run 收尾应给出且仅给出一条分解");
+            //    「恰好一条」同时是一条<b>顺序契约</b>的回归点：run-end 收尾若改用
+            //    subscribe(RunDone.class)（类型订阅先于通配订阅派发），就会抢在采集器
+            //    （通配侧）之前封存并摘除现场，finish() 拿到 null 直接 return，
+            //    这里变成 0 —— 事件与 run_timing 行双双消失。装配处注释同款说明。
+            //    断言留在"事件"通道上是有意的：现场落库由 seal 兜底照样会有，
+            //    只有事件能证明"是采集器自己正常收尾的，而不是被收尾出口抢先封的"。
+            assertEquals(1, runTimings.size(),
+                    "一次 run 收尾应给出且仅给出一条分解（为 0 = run-end 抢在 TimingCollector 之前封了现场）");
             Events.RunTiming rt = runTimings.get(0);
             assertTrue(rt.totalMs() > 0, "本轮总耗时应为正，实得=" + rt.totalMs());
             assertTrue(rt.modelMs() + rt.toolMs() + rt.waitMs() <= rt.totalMs() + 5,

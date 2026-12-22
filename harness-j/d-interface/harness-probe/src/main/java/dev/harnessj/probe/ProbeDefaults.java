@@ -66,6 +66,39 @@ public final class ProbeDefaults {
     // ---- 收尾 ----
     /** 退出钩子的总预算：超时直接放弃，绝不能让 harness-j-stop.sh 从 kill 升级到 kill -9。 */
     public static final long DEF_EXIT_GRACE_MS = 200;
+
+    /**
+     * 「核心落库收尾正在进行」的系统属性开关（跨层<b>约定</b>，不是依赖）。
+     *
+     * <p>要解决的问题（实测）：shutdown hook 之间是<b>并发启动</b>的、先后不可控。
+     * 探针的 {@code ExitReport} 在自己的 hook 里会反射调 {@code Logs.shutdown()} 收尾
+     * log4j2 的 bufferedIO；而核心的 flush 序列要到最后一步 {@code log-backend} 才关后端，
+     * 中间的 {@code store-checkpoint} 还要打卡checkpoint 的日志。两者撞上 →
+     * 日志被探针提前关掉，"回放了多少字节"这条留痕整段消失（表现：库里有 process_exit 事件，
+     * 结构化日志里却查不到任何 flush 记录，像没做收尾）。
+     *
+    /** 上述属性的取值：日志后端的关闭由核心负责。 */
+    public static final String LOG_OWNER_CORE = "core";
+
+    /**
+     * 「日志后端归谁关」的系统属性键（跨层<b>约定</b>，不是依赖）。
+     *
+     * <p>要解决的问题（实测）：shutdown hook 之间是<b>并发启动</b>的、先后不可控。
+     * 探针的 {@code ExitReport} 会在自己的 hook 里反射调 {@code Logs.shutdown()} 收尾
+     * log4j2 的 bufferedIO；而核心的 flush 序列要走到 {@code log-backend} 那一步才关后端，
+     * 中间的 {@code store-checkpoint} 还要打卡checkpoint 的留痕。两者撞上 →
+     * 日志被探针提前关掉，"回放了 280KB 进主库"这类证据整段消失
+     * （现象：库里有 process_exit 事件行，结构化日志里却查不到任何 flush 记录，像没做收尾）。
+     *
+     * <p>解法是<b>交权</b>而不是加等待：核心在装配时把本键置为 {@link #LOG_OWNER_CORE}，
+     * 探针看到就让路（自己不再调 {@code Logs.shutdown()}）。不引入时序依赖，
+     * 因此探针那条 200ms 的收尾预算也无需调整。
+     *
+     * <p>为什么用系统属性而不是让探针调核心的 flush：CR-11.2 禁止核心 import d-impl，
+     * 探针 jar 也绝不能反向 compile 核心模块（它是 -javaagent 挂载的可摘除件）。
+     * 键名登记在契约层，核心侧的同名字面量由 harness-cli 的 {@code FlushOwnershipTest} 钉住一致。
+     */
+    public static final String PROP_LOG_OWNER = "harness.log.owner";
     /** 崩溃现场认领的回看窗口：比本进程启动时间更早的不算「上次崩的」。 */
     public static final String CRASH_GLOB_HSERR = "hs_err";
     public static final String CRASH_GLOB_HPROF = ".hprof";

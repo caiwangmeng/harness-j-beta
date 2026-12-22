@@ -223,4 +223,26 @@ public interface SessionStore {
     void saveTodos(String sessionId, String todosJson);
 
     String loadTodos(String sessionId);
+
+    /**
+     * 把内存态真正落到持久介质 —— 进程退出前的最后一道闸（{@code FlushScope.PROCESS_EXIT} 用）。
+     *
+     * <p><b>为什么需要显式一步</b>：本接口所有写方法在返回时都已"写完"，但 SQLite 的 WAL 模式
+     * 只保证数据进了 {@code -wal} 边文件，主库 {@code harness.db} 里可能还没有。进程被 {@code kill -9}
+     * 或机器掉电时，未 checkpoint 的帧要等到<b>下一个</b>连接打开才回放；那之前用只读工具
+     * （或把 db 单文件拷走取证）看到的就是旧快照 —— "数据没落库" most likely 是这个而不是真丢了。
+     * 退出时主动回放一次，让 db 文件在任何时刻都是自洽可拷贝的。
+     *
+     * <p><b>默认实现是 no-op 而不是 abstract</b>：{@code InMemorySessionStore} 没有"介质"可言
+     * （进程死了数据本就该消失，那是 {@code --mem} 的语义），内存实现继承空体即可，
+     * 不必为一个假的"成功"报告多写一遍代码。两个实现都覆盖它时以覆盖为准。
+     *
+     * @param deadlineMs 绝对截止时刻（{@code System.currentTimeMillis()} 口径）。
+     *                   重活（如 {@code VACUUM}）应在超点时放弃，不要拖住 JVM 退出。
+     * @return 一句人话描述做了什么（进 flush 报告与日志）；无操作返回 {@code null}
+     */
+    default String checkpoint(long deadlineMs) {
+        return null;
+    }
+
 }

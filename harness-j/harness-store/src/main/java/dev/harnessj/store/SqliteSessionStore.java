@@ -26,8 +26,17 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     private static final dev.harnessj.log.Log log = dev.harnessj.log.Logs.get(SqliteSessionStore.class);
 
     private final Connection db;
+    /**
+     * 是否已关库。两条收尾路径（{@code FlushCoordinator} 的 checkpoint 步骤与 {@code onClose}）
+     * 都会走 {@link #close()}，SQLite 对已关连接再 close 虽不报错，但 {@link #checkpoint} 会抛
+     * —— 不置这个位，正常退出稳定刷一条误导性的 WARN。
+     */
+    private volatile boolean closed;
+    /** 库文件路径（构造时给）：只为算 {@code -wal} 边文件多大，checkpoint 的日志要靠它。 */
+    private final Path dbFile;
 
     public SqliteSessionStore(Path file) {
+        this.dbFile = file;
         try {
             Files.createDirectories(file.getParent());
             try {
@@ -747,8 +756,90 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
         }
     }
 
+    /**
+     * 把 WAL 边文件回放进主库（{@code TRUNCATE} 模式），让 {@code harness.db} 在任何时刻都自洽可拷。
+     *
+     * <p>为什么用 TRUNCATE 而不是 PASSIVE：PASSIVE 允许"别的连接还在读 WAL"时一帧都不搬，
+     * 返回值无法区分"搬完了"和"根本没人让我搬"；TRUNCATE 会在回放后把 -wal 截到 0 字节，
+     * 这才是"主库已经吃进全部数据"的<b>可验证</b>证据。单连接 + 写者串行（本类所有写方法都
+     * {@code synchronized}）下不存在并发读者，TRUNCATE 不会卡在锁上。
+     *
+     * <h2>为什么日志里报的是字节数，而不是 PRAGMA 的帧数</h2>
+     * TRUNCATE 成功后 SQLite 返回的 {@code (busy, log, checkpointed)} 是 {@code (0, 0, 0)}
+     * —— 帧计数在截零时被一并清掉（实测：搬了 4MB 仍然回 {@code log=0 moved=0}）。
+     * 若按帧数判"有没有东西可搬"，每次真做了回放的 checkpoint 都会被降级成 debug，
+     * 于是"停服时到底回放了多少"这条最该留下的证据永远看不见。
+     * 所以改成<b>前后各测一次 -wal 的字节数</b>：差值就是本次回放进主库的量，
+     * 与 PRAGMA 的返回口径无关，也更好对外解释。
+     *
+     * <p>刻意<b>不</b>做 {@code VACUUM}：它会重建整库，几百 MB 的历史会话足以吃光
+     * {@code FlushDefaults.DEF_EXIT_BUDGET_MS}，而它省下的磁盘与"数据是否落库"无关。
+     *
+     * @return 一句话描述（{@code moved=Nbytes busy=…}）；{@code busy=1} 说明没搬干净（会打 WARN）
+     */
+    @Override
+    public synchronized String checkpoint(long deadlineMs) {
+        if (closed) return "already-closed";
+        long before = walBytes();
+        try (java.sql.Statement st = db.createStatement()) {
+            // 连接已关（close 之后又被人调一次）时 createStatement 会抛，交给下面的 catch；
+            // 不用 db.isClosed() 判空是为了少一个 checked 异常分支。
+            try (ResultSet rs = st.executeQuery("PRAGMA wal_checkpoint(TRUNCATE)")) {
+                if (!rs.next()) return "no-op";
+                int busy = rs.getInt(1);
+                long after = walBytes();
+                // moved 允许为负或 0：0 = 本来就没待回放的数据（一次性命令的常态）。
+                long moved = Math.max(0, before - after);
+                boolean overBudget = deadlineMs != dev.harnessj.common.FlushDefaults.NO_DEADLINE
+                        && deadlineMs - System.currentTimeMillis() <= 0;
+                String r = "busy=" + busy + " walBefore=" + before + " walAfter=" + after
+                        + " moved=" + moved + "bytes" + (overBudget ? " 已超预算" : "");
+                // busy=1 是真问题（WAL 还留着，进程被硬杀就看不到最新数据），必须出声。
+                // 无数据可搬时降 debug：sessions/revert 这类一次性命令每次都关库，
+                // 无脑 INFO 会把"真正的回放"淹在噪音里（CR-1.3 每类节点有界条数）。
+                if (busy == 1) log.warn("wal_checkpoint 未完成 {}", r);
+                else if (moved > 0) log.info("wal_checkpoint {}", r);
+                else log.debug("wal_checkpoint {}", r);
+                return r;
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("wal_checkpoint failed: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 当前 {@code <db>-wal} 的字节数；取不到返回 -1（不影响 checkpoint 本身）。
+     *
+     * <p>走文件系统而不是 {@code PRAGMA page_count}：目的就是给"回放发生了多少"一个
+     * 外部也能复核的数字——运维 {@code ls -la} 看到的与日志里写的必须是同一个口径。
+     */
+    private long walBytes() {
+        try {
+            return dbFile != null && Files.isRegularFile(walFile()) ? Files.size(walFile()) : -1L;
+        } catch (Exception unreadable) {
+            return -1L;
+        }
+    }
+
+    private java.nio.file.Path walFile() {
+        return dbFile.resolveSibling(dbFile.getFileName() + "-wal");
+    }
+
     @Override
     public synchronized void close() {
+        if (closed) return;
+        // 先 checkpoint 再置位：顺序反过来下面那次 checkpoint 会被自己的 closed 短路成
+        // "already-closed"，等于关库永远不回放进主库（WAL 边文件留在原地等下一次开库才搬）。
+        try {
+            // 关连接前自己先回一次放：close() 有多条调用路径（onClose 编排、直接关库的测试、
+            // eval/bench 的收尾），只靠 FlushCoordinator 注册那一步会漏掉它们。
+            // 预算给满（此刻已在收尾路径上），失败只留痕不拦关闭 —— 关闭本身必须成功，
+            // 否则 SQLite 文件描述符会一直挂着。
+            checkpoint(dev.harnessj.common.FlushDefaults.NO_DEADLINE);
+        } catch (Exception bad) {
+            log.warn("关闭前 wal_checkpoint 失败（不影响关库）: {}", bad.getMessage());
+        }
+        closed = true;
         try {
             db.close();
         } catch (Exception ignore) {

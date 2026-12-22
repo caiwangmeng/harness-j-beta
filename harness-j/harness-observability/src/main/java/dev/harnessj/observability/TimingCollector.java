@@ -104,6 +104,14 @@ public final class TimingCollector implements ToolMiddleware, AutoCloseable {
      */
     static final int DEF_DETAIL_MAX = 300;
     static final int DEF_RUN_DETAIL_MAX = 40;
+    /**
+     * 收尾封存（{@link #sealUnfinished}）的单次条数上限。
+     *
+     * <p>正常进程只有个位数 run 现场（serve 并发会话数），取 64 是给"跑了很久且大量 run 都没发
+     * RunDone"的异常残留留余量，同时保证这段序列化不会吃光
+     * {@code FlushDefaults.DEF_EXIT_BUDGET_MS}。真超了就打一条 WARN 说明还剩多少。
+     */
+    static final int DEF_SEAL_MAX = 64;
 
     private final EventBus bus;
     private final SessionStore store;
@@ -301,6 +309,95 @@ public final class TimingCollector implements ToolMiddleware, AutoCloseable {
     @Override
     public void close() {
         ticker.shutdownNow();
+    }
+
+    /**
+     * 封存所有<b>未走完</b>的计时现场并落库 —— 进程 stop / 一轮结束时调用。
+     *
+     * <p><b>为什么需要它</b>：{@code run_timing} 只在 {@link Events.RunDone} 时写。被 SIGTERM 打断、
+     * 或 {@code Error} 逃逸到 {@code run()} 之外而没发 RunDone 的那些 run，其耗时分解就<b>永远
+     * 不存在</b> —— 事后看库里那次 30 分钟的运行是一条记录都没有的，恰是最该留证据的一次。
+     * 本方法把这些 run 以 {@code sealedBy} 标记补一条 {@code run_timing}（口径与 finish 完全一致，
+     * 只是多两个字段说明"这是收尾补的、不是自然结束"）。
+     *
+     * <p>在飞的工具不补 {@code tool_timing}：它们没有 {@code execMs}（真实执行区间只有
+     * {@code after} 切面给得出），编出来的数字会被页面当成实测值消费，比没数更坏。
+     * 但会把它们的 {@code sessionId|callId + 已跑时长} 打进本条 payload 的 {@code inFlight} 字段，
+     * 排障时"停在哪条命令上"这个信息不能丢。
+     *
+     * <p>注意与只读的 {@link #inFlightJson(String)} 区分：那个是给 {@code /api/timing} 看的现场视图
+     * （不改状态），封存用的 {@link #drainInFlightJson(String)} 会顺带摘除条目。
+     *
+     * <p>幂等：{@link #runs} 里的条目摘掉后才落库，重复调用第二次就是 0 条。
+     *
+     * @param onlySession 非空时只封存该会话（一轮 run 结束用）；null = 全部（进程退出用）
+     * @param why         封存原因（{@code process-exit} / {@code run-end}），进 payload 的 {@code sealedBy}
+     * @param limit       最多封存几条（防异常残留把退出预算全吃在序列化上）；{@code <=0} 取
+     *                    {@link #DEF_SEAL_MAX}
+     * @return 实际落库的条数
+     */
+    public int sealUnfinished(String onlySession, String why, int limit) {
+        int max = limit > 0 ? limit : DEF_SEAL_MAX;
+        int sealed = 0;
+        for (Iterator<Map.Entry<String, RunAgg>> it = runs.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, RunAgg> en = it.next();
+            if (onlySession != null && !onlySession.equals(en.getKey())) continue;
+            if (sealed >= max) {
+                // 不刷屏：一次退出只出声一条，剩余条数一并给出（同源噪声一次性化，CR-7）。
+                log.warn("计时封存触顶 max={}，剩余 {} 个 run 现场未落库 why={}",
+                        max, runs.size(), why);
+                break;
+            }
+            String sid = en.getKey();
+            RunAgg a = en.getValue();
+            it.remove();   // 先摘再写：写失败也不留下"下次还能封"的错觉，预算比一条数值钱
+            long now = System.currentTimeMillis();
+            long total = Math.max(0, now - a.startedAt);
+            long wait = a.waitMs(now);
+            long tool = a.toolMs(now);
+            try {
+                String json = "{\"totalMs\":" + total + ",\"modelMs\":" + Math.max(0, total - tool - wait)
+                        + ",\"toolMs\":" + tool + ",\"waitMs\":" + wait + ",\"turns\":" + a.turns
+                        + ",\"tools\":" + a.tools + ",\"interrupted\":" + a.interrupted
+                        + ",\"slowest\":" + q(a.slowestName) + ",\"slowestMs\":" + a.slowestMs
+                        + ",\"startedAt\":" + a.startedAt + ",\"endedAt\":" + now
+                        + ",\"sealedBy\":" + q(why) + ",\"inFlight\":" + drainInFlightJson(sid) + "}";
+                store.appendEvent(sid, EV_RUN, json);
+                sealed++;
+            } catch (Throwable bad) {
+                log.debug("计时封存落库失败 sid=" + sid + " why=" + why + "：" + bad);
+            }
+        }
+        // 现场封完后子会话映射也该清掉：留着会让"下一个 run"把无关会话归到已结束的桶上。
+        // 这里只清"父已不在 runs 表里"的条目，正常 run 期间的映射不动。
+        subParent.values().removeIf(parent -> !runs.containsKey(parent));
+        if (sealed > 0) log.info("计时现场封存 why={} 条数={} 预算内剩余现场={}", why, sealed, runs.size());
+        return sealed;
+    }
+
+    /**
+     * 封存前把在途工具名单带进 payload，且<b>清空</b>该会话的在飞登记。
+     *
+     * <p>清空是有意的：run 已经收尾，这些工具不会再有 {@code after} 回调，留在表里只会让
+     * {@link #tick()} 每秒给一个不存在的会话推心跳（页面表现为"停服后又冒出一条 in-flight"）。
+     * TTL 兜底要 30 分钟才生效，等不起。
+     */
+    private String drainInFlightJson(String sid) {
+        String prefix = sid + "|";
+        StringBuilder sb = new StringBuilder("[");
+        boolean[] first = {true};
+        inFlight.entrySet().removeIf(en -> {
+            if (!en.getKey().startsWith(prefix)) return false;
+            if (!first[0]) sb.append(',');
+            first[0] = false;
+            Flight f = en.getValue();
+            sb.append("{\"tool\":").append(q(f.name))
+                    .append(",\"callId\":").append(q(f.callId))
+                    .append(",\"elapsedMs\":").append(Math.max(0, System.currentTimeMillis() - f.startedAt))
+                    .append('}');
+            return true;
+        });
+        return sb.append(']').toString();
     }
 
     /**

@@ -18,6 +18,10 @@ import java.time.format.DateTimeFormatter;
  *       hook 可能压根不执行——正因如此 {@link BootReport} 用「有没有 exit 记录」反推上次死法，
  *       而不是指望这里；</li>
  *   <li><b>不改变退出码</b>：hook 里只写文件，任何异常就地吞掉。</li>
+ *   <li><b>不与核心的落库收尾抢日志</b>：核心装配时置 {@code harness.log.owner=core}
+ *       （键名见 {@link ProbeDefaults#PROP_LOG_OWNER}），探针看到就让路不再关后端。
+ *       不这么做的话 hook 并发会把 flush 的留痕整段带走 —— 实测症状是"库里有退出记录、
+ *       日志里查不到任何收尾行"，像没做收尾。</li>
  * </ul>
  */
 final class ExitReport {
@@ -53,9 +57,27 @@ final class ExitReport {
                 + " sources=" + ProbeRegistry.size()
                 + " reason=shutdown-hook");
         ProbeLog.appendState(cfg.dir(), "exit pid=" + ProbeLog.pid() + " at=" + LocalDateTime.now().format(WALL)
-                + " up=" + upSec + "s reason=shutdown-hook");
-        shutdownLogBackend();
+                + " up=" + upSec + "s reason=shutdown-hook" + logHandoffSuffix());
+        // 交权时不再关日志后端（见 ProbeDefaults.PROP_LOG_OWNER 的说明）：核心会把 flush 序列
+        // 跑完（含 wal_checkpoint 的留痕），最后一步自己调 Logs.shutdown()。
+        if (!logsHandedOff()) shutdownLogBackend();
         log.close();
+    }
+
+    /** 日志后端是否已交给核心收尾（探针据此让路）。读不到属性/值为空都按"没交"处理。 */
+    private static boolean logsHandedOff() {
+        try {
+            return ProbeDefaults.LOG_OWNER_CORE.equalsIgnoreCase(
+                    System.getProperty(ProbeDefaults.PROP_LOG_OWNER, "").trim());
+        } catch (Throwable forbidden) {
+            // SecurityManager 之类读不到属性：按原行为自己关，宁可重复关也不能不关（bufferedIO 会丢尾部）。
+            return false;
+        }
+    }
+
+    /** state 行里带上让路事实，事后能从 probe-&lt;pid&gt;.log 直接看出"是谁关的日志"。 */
+    private static String logHandoffSuffix() {
+        return logsHandedOff() ? " logOwner=core" : "";
     }
 
     /**

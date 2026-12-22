@@ -86,7 +86,11 @@
 | **进程心跳读数** | 同上 `Heartbeat` | INFO | `up heap=used/committed/max(%) meta code direct buf fd threads gc cpu load`（变化不足则静默，最长 10 拍必打） |
 | **进程越水位** | 同上 `Alarm` | WARN/ERROR | heap 70/85%、committed 未回落、Metaspace/CodeCache/direct/fd 逼近、两拍 GC 占比、死锁线程名；同源 600s 冷却 |
 | **未捕获异常兜底** | 同上 `Ueh` | ERROR | 线程名（虚拟未命名显式标注）、异常类、顶部帧、有界栈；原有处理器仍被调用 |
-| **进程退出遗言** | 同上 `ExitReport` | INFO | `up ticks alarms sources reason`；同时反射 `Logs.shutdown()` 收尾 bufferedIO |
+| **进程退出遗言** | 同上 `ExitReport` | INFO | `up ticks alarms sources reason logOwner`；`harness.log.owner=core` 时**不再**反射 `Logs.shutdown()`（让路给核心收尾，见 CR-1.8） |
+| **落库收尾汇总** | `observability/FlushCoordinator` | INFO(全成功)/WARN(有降级) | `scope totalMs budgetMs steps=<name=status(ms)>`，退出档另带 `pending=[...]`（声明哪些步骤在报告之后才跑） |
+| **WAL 回放进主库** | `store/SqliteSessionStore.checkpoint` | INFO(搬了东西)/WARN(busy=1)/DEBUG(无数据) | `busy walBefore walAfter moved` **字节**（TRUNCATE 后 PRAGMA 帧数被清零，报帧数会把每次真回放误判成"无事可做"，实测踩过） |
+| **被打断运行的计时封存** | `observability/TimingCollector.sealUnfinished` | INFO | `why 条数 剩余现场`；payload 带 `sealedBy` + `inFlight[{tool,callId,elapsedMs}]`（在飞工具**不**补 tool_timing，编造的 ms 会被页面当实测值消费） |
+| **停机收尾结果** | `cli/ServeCommand./api/shutdown` | INFO(stdout，非门面) | `ok shutdownMs totalMs steps`。走 stdout 是因为此刻日志流已按收尾序关掉，门面日志只会进控制台不进文件 |
 
 > 进程级四条走探针自己的 `probe-<pid>.log`，**不经门面**（理由见 CR-11.2 与 README「进程自述探针」：
 > 门面的 Console appender 在首次写入时绑定 `System.err`，预主阶段调用会把全进程日志从会话 tee 里摘走）。
@@ -96,6 +100,37 @@
 **三通道同时断言**（照抄 `harness-engine/.../CompactionObservabilityTest` 的写法）：
 事件流有对应 `Events.*`；`event` 表有对应 type 行；trace 树上挂了 Span。
 只补了一条通道的观测，按"未完成"处理——回归中最常见的正是"日志加了、事件忘了"。
+
+### 1.8 进程 stop 的落库收尾（唯一出口 = `FlushCoordinator`）
+
+> 一句话：**"把所有数据落库"只有一个出口，且它的执行序是契约而不是实现细节。**
+
+需求是进程 stop 时把三类数据全部落库：业务数据（消息/事件/投影）、观测数据（计时/用量）、日志（tee 流 + 日志后端）。三条硬约束：幂等、不阻塞退出、步骤互不影响。
+
+**阶段序不可颠倒**（`FlushCoordinator.Step.PHASE_*`，实测每个颠倒都对应一个已修的缺陷）：
+
+| 阶段 | 动作 | 颠倒的后果 |
+|---|---|---|
+| GATE | 摘断外部任务源（IM 长连接） | 它在收尾期间继续新起 run，"等在途 run 结束"变成追不上的移动靶 |
+| QUIESCE | 取消并等在途 run 走完引擎自己的落库路径 | 库里留下永不终态的 tool part（有 tool_use 无 tool_result） |
+| OBSERVE | 封存没发 RunDone 的计时现场 | 被打断的那次运行在库里**零记录**，恰是最该留证据的一次 |
+| LOG_FLUSH | 刷 tee 流（不关） | 报告要读的"最后一行"还堵在缓冲里 |
+| REPORT | 写 `process_exit` 事件 + 打汇总日志 | 报告晚于 checkpoint → 这条证据本身不在主库，重启读不到 |
+| STORE | WAL 回放进主库 | 先 checkpoint 就把后面写的 event 行留在 `-wal` 里等死 |
+| LOG_CLOSE | 关 tee 流；日志后端由 hook 兜底关 | 顺序反了会让后端往已关闭的流里写，那几行彻底消失 |
+
+**四条设计决定（都有踩坑记录，别改回原样）**：
+
+1. **作用域收口用 `applies()` + `exitOnly()` 工厂，不靠注册点写 `if (scope != ...)`**。漏判的后果是**不可逆动作被反复执行**：实测 `im-unmount` 漏判，每轮 run-end 都摘一次飞书连接（`ImMount.stopped` 置位后不再重挂），服务答完第一句话 IM 侧就永久静默。更隐蔽的是**报告会撒谎**——自判空的步骤照样记成 `done(0ms)`，读报告的人以为真做了。现在不适用的步骤**不进报告**。
+2. **`Logs.shutdown()` 必须在 flush 步骤之外再兜一次**（`RunLog.closeSafely`）。只挂在步骤里，flush 中途抛异常就没人关 bufferedIO，尾部日志整段丢——而那正是最需要看日志的时刻。
+3. **日志后端关闭权靠系统属性交接**（`harness.log.owner=core`，键名登记在 `d-interface/harness-probe`）。探针与核心之间没有编译期通道（CR-11.2 禁止互相 import），用字符串约定的代价是改一侧字面量会**静默失效**，故由 `FlushOwnershipTest` 在构建期解析源码钉住两侧一致。
+4. **收尾预算与 `bin/harness-j-stop.sh` 的 SIGTERM 窗口是一对耦合常量**（3000ms < 20×0.25s）。违约的表现不是报错而是 flush 被 `kill -9` 掐在 checkpoint 中途，故由 `ConstantGuards` 的 C-CONST-G 在启动期断言，改任一侧都得同步改另一侧。
+
+**RUN_END 档的边界**：只做 OBSERVE + LOG_FLUSH（封该会话残留现场、刷流），**不取消任何东西**——serve 多会话并发，A 会话答完话若顺手中断 B 正在跑的 run，表现为 B 那一轮莫名其妙提前结束。停某个会话走入口层 `/api/stop`。
+
+**接线顺序契约**（`Assemble`）：run-end 收尾必须用 `subscribeAll` 且注册在 `timings.attach()` **之后**。`EventBus.publish` 先跑类型订阅再跑通配订阅，而 `TimingCollector` 在通配侧；写成 `subscribe(RunDone.class)` 会抢在采集器之前封存摘除现场，它的 `finish()` 拿到 null 直接 return——本轮耗时与 `RunTiming` 事件双双消失（实测症状"一次 run 收尾给出 0 条分解"）。由 `TimingWiringTest` 钉住。
+
+**验收口径**：停服后**只拿 `harness.db` 单文件**（不带 `-wal`）必须能读到 `process_exit` 事件行与最后一轮 `run_timing`；`-wal` 应已消失。结构化日志里应能看到 `flush scope=process-exit` 与 `wal_checkpoint ... moved=Nbytes` 两条。
 
 ---
 

@@ -88,6 +88,35 @@ public final class ConstantGuards {
                     return thr > CLIPPED_FLOOR ? null
                             : "掩码阈值=" + thr + " ≤ 裁剪地板 " + CLIPPED_FLOOR
                                     + "：远期会把总量还不如保护区保留值的输出抹成 34 字符存根";
+                }),
+
+                // G 跨语言约束：JVM 侧的退出收尾预算必须严格小于 stop 脚本等 SIGTERM 的窗口。
+                //    相等也不行 —— 脚本是"轮询到进程消失"，收尾刚好跑满窗口时最后一轮 sleep 之后
+                //    立刻 kill -9，checkpoint 与退出快照会被掐在写入中途（SQLite 主库可能留下半截 WAL）。
+                //    违约的表现不是报错而是"偶尔少数据"，所以只能在启动期拦，不能靠注释自觉。
+                InvariantRule.fatal("C-CONST-G", "退出收尾预算须 < stop 脚本的 SIGTERM 窗口", () -> {
+                    long budget = FlushDefaults.DEF_EXIT_BUDGET_MS;
+                    long window = FlushDefaults.DEF_STOP_SIGTERM_WINDOW_MS;
+                    return budget < window ? null
+                            : "DEF_EXIT_BUDGET_MS=" + budget + " 未小于 DEF_STOP_SIGTERM_WINDOW_MS=" + window
+                                    + "（差值须 > 0，否则 harness-j-stop.sh 会在 flush 中途 kill -9）";
+                }),
+
+                // H 退出预算的切分必须两半都能用：在途 run 那半为 0 = 取消形同虚设（flush 直接
+                //    兜底封存，正在写半截的 tool part 会以"运行中"状态永久留在库里）；
+                //    自留那半为 0 = 观测现场与 WAL checkpoint 抢不到时间。
+                InvariantRule.warn("C-CONST-H", "退出预算的在途占比须落在开区间 (0,1)", () -> {
+                    double ratio = FlushDefaults.DEF_EXIT_INFLIGHT_RATIO;
+                    return (ratio > 0 && ratio < 1) ? null
+                            : "DEF_EXIT_INFLIGHT_RATIO=" + ratio + " 不在 (0,1)，退出收尾会偏废一侧";
+                }),
+
+                // I 单轮收尾预算不得吃掉退出预算：run-end 同步跑在 run 线程的 finally 里，
+                //    若它比整个进程退出窗口还长，"每轮都收一次"就会把 stop 的强杀点提前触发。
+                InvariantRule.warn("C-CONST-I", "单轮收尾预算须 < 退出收尾预算", () -> {
+                    long run = FlushDefaults.DEF_RUN_BUDGET_MS;
+                    long exit = FlushDefaults.DEF_EXIT_BUDGET_MS;
+                    return run < exit ? null : "DEF_RUN_BUDGET_MS=" + run + " ≥ DEF_EXIT_BUDGET_MS=" + exit;
                 })
         );
     }

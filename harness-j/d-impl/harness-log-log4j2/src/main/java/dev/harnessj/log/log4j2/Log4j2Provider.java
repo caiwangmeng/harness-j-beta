@@ -71,6 +71,14 @@ public final class Log4j2Provider implements LogProvider {
     public void initialize() {
         // 这些开关必须在 log4j-core 首次读取配置之前落定，故顺序敏感。
         setIfAbsent("log4j2.disable.jmx", "true");        // 不起 MBean（省端口与类加载噪声）
+        // 关掉 log4j2 自带的 shutdownHook，日志后端的关闭时机交给工程的收尾序列（Logs.shutdown()）。
+        // 实测原因：core 自己那个 hook 与我们的收尾 hook 是<b>并发启动</b>的、先后不可控；
+        // 它抢先 stop 掉 LoggerContext 之后，"wal_checkpoint 搬了几帧""flush 每步 status"
+        // 这些退出留痕会整段消失 —— 而那恰恰是停服之后唯一要看的东西（现象：库里有 process_exit
+        // 事件行，但日志文件里查不到任何 flush 记录，像没做收尾）。
+        // 关掉后顺序变成确定的：RunLog 的 hook → flush 各步（此时日志仍在写）→ log-backend 落盘。
+        // 用户显式 -Dlog4j2.shutdownHookEnabled=true 的意图优先（setIfAbsent 不覆盖）。
+        setIfAbsent("log4j2.shutdownHookEnabled", "false");
         setIfAbsent("log4j2.formatMsgNoLookups", "true"); // 日志文本里的 ${...} 不做插值（含 jndi）
         setIfAbsent("log4j2.is.webapp", "false");
 

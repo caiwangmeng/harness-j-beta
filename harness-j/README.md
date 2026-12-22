@@ -186,7 +186,7 @@ Java 进程对自己的运行状态原本无话可说：GC 日志是 JVM 吐的�
 | 周期心跳 | 默认 60s 一条：`heap=used/committed/max(%) meta code direct buf fd threads gc cpu load`；数值没明显变化就静默，最长 10 拍仍打一条证明活着 |
 | 越水位 | `heap≥70%/85%`、committed 数倍于 used（uncommit 失效）、Metaspace/CodeCache/direct/fd 逼近上限、两拍间 GC 占墙钟 ≥10%、**死锁**（`findDeadlockedThreads`）、线程/fd 突增；同源 600s 冷却，不刷屏 |
 | 未捕获异常 | 装了 `Thread.setDefaultUncaughtExceptionHandler`：带线程名（虚拟线程未命名会显式标注）、异常类、顶部帧、有界栈；原处理器仍被调用 |
-| 退出遗言 | `exit up=… ticks=… alarms=… sources=… reason=shutdown-hook`，并反射收尾 `Logs.shutdown()`（log4j2 的 `bufferedIO` 否则会吞尾部日志）。收尾预算 200ms——绝不能让 `harness-j-stop.sh` 升级到 `kill -9` |
+| 退出遗言 | `exit up=… ticks=… alarms=… sources=… reason=shutdown-hook logOwner=…`。收尾预算 200ms——绝不能让 `harness-j-stop.sh` 升级到 `kill -9`。**日志后端的关闭已改为让路**：核心装配时会置 `harness.log.owner=core`，探针看到就不再反射调 `Logs.shutdown()`，改由核心的收尾序列统一关（否则 hook 并发会抢先把日志关掉，把"回放了 325KB 进主库"这类落库留痕整段吞掉）。探针单独运行（`HARNESS_PROBE=on` 跑一次性命令）时无人设该键，仍自己关，行为不变 |
 
 ```bash
 HARNESS_PROBE=off          # 全关（默认 serve：只挂常驻进程；on=连一次性命令一起挂）
@@ -255,7 +255,17 @@ HARNESS_WEB_DIR=~/work/harness-j-beta/harness-front/harness-h5 \
 能力：多会话侧栏 / SSE 流式打字机 / 思考块 / 工具卡片(状态+输出展开) / 审批卡片(once/always/reject) /
 提问卡片(选项+自答) / 运行中输入=注入转向 / 停止按钮 / 花费统计 / **上下文窗口占用仪表（顶部 `~63% 189k/1M`）** /
 **跨会话完成提醒（会话跑完 → 侧栏该条目标一个 ✓/⚠/✕ 角标并推一条系统通知，点进去自动清）**。
-API：/api/{sessions,history,run,stop,approve,answer,event,stats,waiting,done}。
+API：/api/{sessions,history,run,stop,approve,answer,event,stats,waiting,done,shutdown}。
+
+> **停服即落库**：`POST /api/shutdown`（或 `harness-j-stop.sh` 发 SIGTERM、Ctrl-C）都走同一个收尾出口
+> `observability/FlushCoordinator`，顺序固定为 摘 IM → 取消并**等**在途 run 自己落库 → 封存没发
+> `RunDone` 的计时现场 → 刷日志流 → 写 `process_exit` 事件 → WAL 回放进主库 → 关日志流。
+> `/api/shutdown` 同步返回 `{ok,shutdownMs,totalMs,steps:{每步:status,ms}}`，`ok:false` 就是有步骤
+> 降级（异常或被预算跳掉）。预算 3s，刻意小于 `harness-j-stop.sh` 等 SIGTERM 的 5s 窗口——
+> 超了就是被 `kill -9` 掐在 checkpoint 中途，比少做几步更糟；这条约束由 `ConstantGuards` 的
+> C-CONST-G 在启动期断言。幂等：`onClose`、shutdown hook、HTTP 端点三方都调它，只跑成一次。
+> 验收方式：停服后**只拿 `harness.db` 单文件**（不带 `-wal`）应能读到 `process_exit` 与最后一轮
+> `run_timing`。细则见 `Harness编码要求-v1.md` 的 CR-1.8。
 
 > 上下文占用口径全在后台（`harness-context/ContextMeter`，与 `Overflow` 判定同算式）：引擎每步发两帧
 > `context_window`（`pre_request` 预测 / `measured` 实测），同时进事件流（SSE 实时）与 `event` 表

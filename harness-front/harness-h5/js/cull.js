@@ -1,6 +1,6 @@
 /* harness-j H5 · 由 app.js 拆分而来（单文件 → ES Module）；行为与 12cac2f 等价 */
 
-import { buildTurns, loadHistory } from './history.js';
+import { buildTurns, isEngineInject, loadHistory } from './history.js';
 import { MAX_TURNS_DOM } from './pager.js';
 import { queueRail } from './rail.js';
 import { el, settleBottom } from './scroll.js';
@@ -65,13 +65,39 @@ function scheduleCull() {
  * SSE 的 outputPreview 只有 EngineDefaults.DEF_PREVIEW_CHARS=150 字符，原先靠
  * RunDone → 全量 loadHistory() 补齐完整 output/usage/diff。改成分页后必须只重建尾部那一轮，
  * 否则工具卡永远只有 150 字符、.meta 的 token 行缺失。整棵树的 innerHTML='' 重建（§1-5）
- * 恰恰是每轮跑完都卡一下的元凶，这里换成"单个节点替换"。 */
+ * 恰恰是每轮跑完都卡一下的元凶，这里换成"单个节点替换"。
+ *
+ * <p><b>turns 取 1 不够</b>：后端轮边界（{@code Seq.turnStart}）把引擎注入（doom 提醒 /
+ * 压缩续跑提示）也算作一轮的起点。一轮里只要出现过这种注入，{@code turns=1} 那一页就从
+ * <b>最后一条注入</b> 起切 —— 提问、更早的注入、模型中途过程全被甩到上一页，返回的
+ * {@code frag} 里只剩「注入…最终答案」这一小截。拿它整体替换旧尾轮，画面就变成
+ * 「最终答案在上、当轮注入沉到它下面」，且中途卡片错位（正是用户报的"总结下面又把这期间
+ * 所有 doom_loop 都输出了一遍"）。多取几轮，再把起点回正到**真正的提问**那条，
+ * 才能让重建后的尾轮与 SSE 实时那一轮逐块对齐。 */
+const REFILL_TURNS = 8;   // 取回轮数上限：注入再多也罕见超过这个，够覆盖一整轮的工具往返
+/** 从页尾往前找到最后一条「真人提问」，返回它及之后的消息；找不到就原样返回。 */
+function trimToHumanTurn(items) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const m = items[i];
+    if (m.role === 'USER' && !m.toolCallId && !isEngineInject(m)) return items.slice(i);
+  }
+  return items;
+}
+/** 本轮「最终答案」节点（.wrap.turn 里最后一条 assistant 正文气泡）。搬回的活卡片要插在它之前。 */
+function finalAnswerEl(turnEl) {
+  const asst = turnEl.querySelectorAll('.msg.assistant .bubble.md');
+  return asst.length ? asst[asst.length - 1].closest('.msg') : null;
+}
 async function refreshTail() {
   const sid = state.session;
   let r = null;
-  try { r = await api(`/api/history?session=${encodeURIComponent(sid)}&turns=1`); } catch (e) { return; }
+  try { r = await api(`/api/history?session=${encodeURIComponent(sid)}&turns=${REFILL_TURNS}`); } catch (e) { return; }
   if (sid !== state.session || !r || Array.isArray(r) || !Array.isArray(r.items) || !r.items.length) return;
-  const { frag } = buildTurns(r.items);
+  // 起点回正：从页尾往前找到最后一条「真人提问」，只留它及之后的消息。多取的更早轮次
+  // 是为了兜住"后端从注入伪轮起切页"导致的页首缺提问；回正后 buildTurns 产出的**第一个**
+  // .wrap.turn 才是本轮本身（refreshTail 只认 querySelector 命中的首个 wrapper）。
+  const items = trimToHumanTurn(r.items);
+  const { frag } = buildTurns(items);
   const fresh = frag.querySelector('.wrap.turn');
   if (!fresh) return;
   const all = streamEl.querySelectorAll('.wrap.turn');
@@ -80,7 +106,11 @@ async function refreshTail() {
   // 落库历史里没有它们 —— 替换尾轮前必须先搬走，否则卡片会凭空消失（§7-4 回归项）。
   const live = last ? Array.from(last.querySelectorAll('.msg.live')).filter((n) => n.isConnected) : [];
   if (last) last.replaceWith(fresh); else streamEl.appendChild(fresh);
-  live.forEach((n) => fresh.appendChild(n));
+  // 搬回来的卡片必须插到「最终答案之前」，而不是无脑 append 到末尾：它在实时流里本来就出在
+  // 模型说完那句总结**之前**（提问/审批就是那一轮 ReAct 中途发生的）。append 到末尾等于把它
+  // 排到最终答案下面 —— 正是用户反馈"总结下面又把这些提问/提醒输出一遍"的位置错乱。
+  const anchor = finalAnswerEl(fresh);
+  live.forEach((n) => (anchor ? fresh.insertBefore(n, anchor) : fresh.appendChild(n)));
   // 正在流式写入的那一轮被换掉了：宿主指针必须跟到新节点，否则下一条 SSE
   // 会因为 isConnected=false 而另起一轮，把同一轮劈成两半。
   if (state.turnEl === last || !state.turnEl) state.turnEl = fresh;
