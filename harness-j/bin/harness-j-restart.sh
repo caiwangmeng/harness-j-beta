@@ -3,7 +3,7 @@
 #
 # 原名 restart-serve.sh，2026-12-22 起与同目录其余脚本统一 harness-j- 前缀
 # （harness-j.sh / harness-j-stop.sh / harness-j-log.sh），PATH 里靠前缀才好补全。
-# 旧名无别名/软链兜底，改动处已全仓同步（见 可移植性改造-20261221.md 等文档）。
+# 旧名无别名/软链兜底，改动处已全仓同步（见 20261221_可移植性改造.md 等文档）。
 #
 # 为什么需要这个入口：承载 Agent 会话的那个 serve 进程，正是本脚本要停的目标。
 # 从页面里让 Agent 执行它 = 自杀（bin/harness-j-stop.sh 的祖先自检会拦下来，

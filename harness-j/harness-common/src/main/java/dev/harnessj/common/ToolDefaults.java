@@ -161,8 +161,8 @@ public final class ToolDefaults {
     public static final int DEF_QUESTION_HEADER_MAX = 30;
 
     // ---- read_skill ----
-    /** 技能扫描目录。 */
-    public static final String[] DEF_SKILL_DIRS = {".harness/skills", ".claude/skills"};
+    /** 技能扫描目录。 这里和一阶段披露skill元数据保持一致。 */
+    public static final String[] DEF_SKILL_DIRS = ContextDefaults.DEF_SYSTEM_SKILL_DIRS;
     /** 技能扫描目录深度。 */
     public static final int DEF_SKILL_WALK_DEPTH = 2;
     /** frontmatter 定界符。 */
