@@ -3,3 +3,14 @@
 .harness/
 *.log
 /self/
+
+# ---- 构建产物兜底（Java / Maven）----
+target/
+dependency-reduced-pom.xml
+*.class
+*.jar
+
+# ---- 构建产物兜底（前端）----
+node_modules/
+dist/
+*.local
