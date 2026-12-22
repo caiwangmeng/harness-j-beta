@@ -5,10 +5,13 @@
 /self/
 
 # ---- 构建产物兜底（Java / Maven）----
-target/
 dependency-reduced-pom.xml
 *.class
 *.jar
+# 例外：随仓库分发的本地依赖 jar（vendor 目录；任意层级的 lib/）
+!**/lib/*.jar
+# target/ 必须排在例外之后：否则 target/lib/*.jar（copy-dependencies 产物）会被上面重新放行
+target/
 
 # ---- 构建产物兜底（前端）----
 node_modules/
