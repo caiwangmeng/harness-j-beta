@@ -102,7 +102,7 @@ public final class ContextDefaults {
     /** 全局指令文件相对 home 的路径。 */
     public static final String[] DEF_GLOBAL_INSTRUCTION_FILES = {".harness/config/AGENTS.md", ".claude/CLAUDE.md"};
     /** 技能扫描目录（system 侧清单，相对会话工作目录；与 read_skill 加载目录保持一致）。 */
-    public static final String[] DEF_SYSTEM_SKILL_DIRS = {".harness/skills", ".claude/skills"};
+    public static final String[] DEF_SYSTEM_SKILL_DIRS = {".harness/skills", ".claude/skills", ".opencode/skills"};
     /** 全局技能目录（相对 home，会话级与进程级共用，任何工作目录都加载）。 */
     public static final String DEF_GLOBAL_SKILLS_DIR = ".harness/skills";
     /** 技能正文文件名。 */
