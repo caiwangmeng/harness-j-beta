@@ -1,13 +1,19 @@
 #!/bin/bash
-# restart-serve.sh —— 重启后台 serve（改完启动脚本/Java 侧后的收尾动作）
+# harness-j-restart.sh —— 重启后台 serve（改完启动脚本/Java 侧后的收尾动作）
+#
+# 原名 restart-serve.sh，2026-12-22 起与同目录其余脚本统一 harness-j- 前缀
+# （harness-j.sh / harness-j-stop.sh / harness-j-log.sh），PATH 里靠前缀才好补全。
+# 旧名无别名/软链兜底，改动处已全仓同步（见 可移植性改造-20261221.md 等文档）。
 #
 # 为什么需要这个入口：承载 Agent 会话的那个 serve 进程，正是本脚本要停的目标。
 # 从页面里让 Agent 执行它 = 自杀（bin/harness-j-stop.sh 的祖先自检会拦下来，
 # 这层保护是对的，别绕过）。所以重启这一步必须在**系统终端**里跑。
 #
-# 用法（路径由脚本自身位置决定，装在哪都能跑；下面两种等价）：
-#   <工程目录>/harness-j/bin/restart-serve.sh
-#   harness-j/bin/restart-serve.sh        # 把 bin/ 放进 PATH 后（harness-j.sh 会自注册）
+# 用法（路径由脚本自身位置决定，装在哪都能跑；下面三种等价。示例一律用 $HOME
+# 拼，别把 /Users/xxx 写进脚本或文档——换机器/换用户名即失效）：
+#   "$HOME/soft/ai/harness-j-beta/harness-j/bin/harness-j-restart.sh"
+#   harness-j/bin/harness-j-restart.sh          # 从仓库根相对敲
+#   harness-j-restart.sh                        # $HARNESS_J_HOME/bin 已进 PATH（harness-j.sh 会自注册）
 #   工作区取 config/harness.conf 的 HARNESS_WORK_DIR，不依赖你在哪个目录敲。
 set -uo pipefail
 # HOME 兜底（与 bin/harness-j.sh 同口径）：本脚本用 $HOME 指 pid 文件，
