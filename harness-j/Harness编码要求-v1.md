@@ -125,6 +125,15 @@
 2. **`Logs.shutdown()` 必须在 flush 步骤之外再兜一次**（`RunLog.closeSafely`）。只挂在步骤里，flush 中途抛异常就没人关 bufferedIO，尾部日志整段丢——而那正是最需要看日志的时刻。
 3. **日志后端关闭权靠系统属性交接**（`harness.log.owner=core`，键名登记在 `d-interface/harness-probe`）。探针与核心之间没有编译期通道（CR-11.2 禁止互相 import），用字符串约定的代价是改一侧字面量会**静默失效**，故由 `FlushOwnershipTest` 在构建期解析源码钉住两侧一致。
 4. **收尾预算与 `bin/harness-j-stop.sh` 的 SIGTERM 窗口是一对耦合常量**（3000ms < 20×0.25s）。违约的表现不是报错而是 flush 被 `kill -9` 掐在 checkpoint 中途，故由 `ConstantGuards` 的 C-CONST-G 在启动期断言，改任一侧都得同步改另一侧。
+5. **`process_exit` 有两条写入路径，读库时必须能分辨**：
+   - **进程自述**（`FlushSinks.reportExit`）：字段齐（含 `steps` 明细与 `logTails`），`degraded` 反映"哪些步骤没做成"；
+   - **脚本代笔**（`harness-j-stop.sh` 的 `record_exit`）：只在真的动用 SIGKILL 时写，形状对齐但**刻意不带** `logTails`，靠 `source="stop-script"` 标记身份；`totalMs` 是脚本实测的"TERM→KILL 等待毫秒"。
+
+   为什么非脚本不可：`kill -9` 之后没有任何进程能替死者说话，而 serve 日志里那句 `flush scope=process-exit ... steps=` 本身也可能被强杀吞掉——**库才是唯一可靠的现场**。不补这条，事后翻到"没有退出记录"就分不清是"优雅停但报告留在 `-wal`"还是"强杀掐在写一半"，而后者还要额外去查 `-wal` 残留与未终态的 tool part。
+
+   三条口径别改回去（都有实弹/测试依据）：**① 自述记录落在窗口内也照样代笔**（自述很可能写 `degraded=false`：flush 步骤都成功、只是线程卡住没让进程退出；跳过不写等于在库里留下"一次干净的优雅停机"，那是主动撒谎），但会用 `overrideOfSelfReport` 记下被覆盖的那条；**② 归属判定按 `ts ≥ 发 SIGTERM 时刻`**，窗口之前的自述行属于上一次退出，不能免除本次代笔；**③ 工作区按 `--dir` 参数 → 进程 cwd → `$HARNESS_WORK_DIR` 三级找**，只按 cwd 会把记录写进别的库（装配层 `Assemble.build` 认的是 `--dir`，且同机常有好几个 `harness.db`）。
+
+   跨语言部分（`EV_TYPE/EV_SCOPE` 字面量、窗口乘积、留痕必须早于下手、落库 JSON 合法性）由 `StopExitRecordTest` 在构建期解析脚本源码 + 用真 sqlite3 跑一遍函数来钉住；脚本用 `HARNESS_STOP_LIB=1` 提供"只装函数、不动任何进程"的可测试缝（**绝不能**让测试整跑脚本——那会执行全量探针扫描，把并发会话正在跑的工具子进程带走）。
 
 **RUN_END 档的边界**：只做 OBSERVE + LOG_FLUSH（封该会话残留现场、刷流），**不取消任何东西**——serve 多会话并发，A 会话答完话若顺手中断 B 正在跑的 run，表现为 B 那一轮莫名其妙提前结束。停某个会话走入口层 `/api/stop`。
 

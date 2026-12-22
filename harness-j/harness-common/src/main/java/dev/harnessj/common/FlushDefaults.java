@@ -23,6 +23,11 @@ public final class FlushDefaults {
      * 「收尾预算 &lt; 强杀窗口」这条跨语言约束。它原先只存在于注释里，改脚本或改预算都不会有人发现
      * —— 而违约的后果不是报错，是"flush 静默被 kill -9 掐掉"，最难归因的一类数据丢失。
      * 脚本侧同步留了一行注释指向本常量。
+     *
+     * <p>脚本侧现在把它落实成可校验的变量（{@code STOP_TICKS × STOP_TICK_S}），乘积同时写进
+     * 强杀代笔记录的 {@code totalMs}；两侧吻合由 {@code StopExitRecordTest} 断言
+     * —— 光靠 C-CONST-G 不够：那只比 Java 侧两个常量，有人把脚本步长改成 0.5s（窗口实际翻倍）
+     * 而忘了改这里，启动期断言照旧通过。
      */
     public static final long DEF_STOP_SIGTERM_WINDOW_MS = 5_000L;
 
@@ -43,7 +48,14 @@ public final class FlushDefaults {
      */
     public static final double DEF_EXIT_INFLIGHT_RATIO = 0.5;
 
-    /** 进程级事件（退出快照）写入 {@code event} 表时使用的类型名。 */
+    /**
+     * 进程级事件（退出快照）写入 {@code event} 表时使用的类型名。
+     *
+     * <p>⚠ 这个字面量有<b>第二个写入方</b>：{@code bin/harness-j-stop.sh} 在动用 SIGKILL 之前会
+     * 代笔补一条同 type 的记录（带 {@code source="stop-script"}），否则"没有退出记录"就分不清是
+     * 优雅停还是强杀丢数据。改这个值必须同步改脚本里的 {@code EV_TYPE}，两侧一致性由
+     * {@code StopExitRecordTest} 在构建期解析源码钉住。
+     */
     public static final String EV_PROCESS_EXIT = "process_exit";
 
     /**

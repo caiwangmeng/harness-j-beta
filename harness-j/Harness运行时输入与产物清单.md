@@ -314,6 +314,7 @@ harness-j-log follow        # 实时跟
 harness-j-log raw|render    # stderr 副本 / stdout 渲染流
 harness-j-log sessions|sess # 会话运行日志列表 / tail 某会话
 harness-j-log db [n]        # 事件表（sqlite3 读 <ws>/.harness/harness.db 的 event）
+harness-j-log exit [n]      # 停服体检：历次 process_exit 是「jvm自述」还是「stop脚本代笔(=被强杀)」
 harness-j-log trace         # 最近 3 个 trace 文件
 harness-j-log gc [n]|probe [n]|crash|jfr    # JVM 日志 / JVM 观测
 ```

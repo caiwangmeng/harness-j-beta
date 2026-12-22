@@ -20,6 +20,12 @@
 #   2) 从页面里让 Agent 执行 harness-j-stop.sh，脚本的父进程链就挂在这个 serve 上——
 #      照旧逻辑 kill_tree 会把自己的宿主 JVM 连坐带走，表现为该轮静默暴死。必须自检祖先。
 #   3) 可能同时存在多个 serve（不同 HARNESS_PORT 起过测试实例），旧代码 head -1 只杀一个。
+#
+# 关于"事后查不出上次是怎么停的"：process_exit 事件原本只有被停的 JVM 自己写
+# （cli/FlushSinks）。走到 kill -9 时那个进程已死透、不会写任何东西，于是翻库看到
+# "没有退出记录"时分不清是①优雅停但报告留在 -wal 里，还是②强杀把收尾掐在写一半——
+# ②还得去查 -wal 残留与"有 tool_use 无 tool_result"的未终态 part，处置完全不同。
+# 所以下手 SIGKILL 之前，脚本先替它补一条 degraded=true 的记录（见 record_exit）。
 
 # HOME 兜底：pid/日志/runtime 副本/临时目录全落在 $HOME 下，而 cron、CI runner、
 # 部分 su/sudo 会话里 HOME 是未设置的——那时不是"起不来"，而是静默把日志、
@@ -37,6 +43,10 @@ fi
 PID_FILE="${HARNESS_PID_FILE:-$HOME/.harness-j.pid}"
 RUN_DIR="${HARNESS_RUN_DIR:-$HOME/.harness/runtime}"
 PORT="${HARNESS_PORT:-48080}"
+# 工作区的显式声明（bin/harness-j.sh 与 config/harness.conf 都导出了它）。强杀补记 process_exit
+# 时要靠它兜第一跳：lsof 偶发失败/权限不足，而工作区算错一个目录的代价是"退出记录写进另一个库"——
+# 本机光 harness.db 就有 5 份（见 Harness运行时输入与产物清单.md §4.5）。
+WORK_DIR_HINT="${HARNESS_WORK_DIR:-${HARNESS_WORKSPACE:-}}"
 
 PROBE_ONLY=0 CLEAN_JAR=0 DRY=0 FORCE=0 ALL=0
 for a in "$@"; do
@@ -46,7 +56,9 @@ for a in "$@"; do
     --jar|-j)        CLEAN_JAR=1 ;;
     --dry-run|-n)    DRY=1 ;;
     --all|-a)        ALL=1 ;;
-    -h|--help)       sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    # 帮助文本=文件头注释区间。新增注释段落必须把上界一起推过去，否则写了一大段用法说明却 -h 看不见
+    # （原上界 21 就正好把"三个已踩事实"的第 3 条截掉过）。
+    -h|--help)       sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $a（-h 看用法）" >&2; exit 2 ;;
   esac
 done
@@ -200,7 +212,193 @@ proc_cwd() {
   printf '%s' "$c"
 }
 
-PROTECT=$(self_ancestors)
+# ---------- 退出记录（process_exit）的脚本侧兜底 ----------
+# 为什么要这一节：event 表里那条 process_exit 是**被停的 JVM 自己**写的（cli/FlushSinks.reportExit，
+# 由 FlushCoordinator 的 PHASE_REPORT 触发）。走到 kill -9 时那个进程已被掐死，
+# 要么它压根没来得及写，要么写了但后续 pending 步骤（checkpoint / 关流）没跑完。
+# 于是事后翻库会出现两种现象相同、成因完全不同的情况：
+#   ① 优雅停机但报告落在 checkpoint 之前 → 记录在 -wal 里，重启读库看不到；
+#   ② 强杀 → 收尾被掐在写一半的位置，在途 run / 观测现场 / WAL 都可能丢。
+# 二者处置方式不同（② 还得去查 -wal 残留与"有 tool_use 无 tool_result"的未终态 part），
+# 只靠 serve 日志尾部那句 "flush scope=process-exit ... steps=" 不够——那一行本身就可能被 kill -9 吞掉。
+# 所以下手强杀<b>之前</b>，脚本替它补一条 degraded=true 的记录，把"是谁、在什么时候、
+# 等了多久之后动用 SIGKILL"钉进库本体的时间线里（库是唯一的长期现场，日志会被轮转）。
+#
+# 字段形状与 FlushSinks 对齐（scope/at/totalMs/degraded/steps/pending/pid），
+# 但<b>刻意不带</b> logTails：那是 JVM 自己日志缓冲的读数，脚本读不到也不该编。
+# 用 source=stop-script 显式标记"外人代笔"——否则事后按 degraded 统计强杀率时，
+# 会把"脚本断言被强杀"和"JVM 自述收尾有失败"混成一类，而这两者对数据完整性的含义并不相同。
+#
+# ⚠ 跨语言耦合（CR 1.8 第 4 条同一口径）：下面 SQL 里的 `__process__` / `process_exit`
+#   两个字面量 = harness-common 的 FlushDefaults.PROCESS_SCOPE / EV_PROCESS_EXIT。
+#   改 Java 侧常量而没同步这里，脚本会静默查不到行（退化成"每次都报 无自述记录"），
+#   而"没有记录"恰好就是本功能要排查的那个症状 —— 同形误判最难归因，故由
+#   StopExitRecordTest 在构建期解析源码钉住两侧一致。
+EV_SCOPE="__process__"          # ← FlushDefaults.PROCESS_SCOPE
+EV_TYPE="process_exit"          # ← FlushDefaults.EV_PROCESS_EXIT
+EV_SOURCE="stop-script"         # 本脚本代笔的记录标记（JVM 自述的记录没有这个字段）
+STOP_WAIT_MS=0                  # SIGTERM 到"确认还没退出"的实测耗时，写进记录的 totalMs
+
+now_ms() {   # epoch 毫秒。BSD date（macOS）没有 %N，而 GNU 的 %3N 在 BSD 上会漏出字面量（实测得到
+             # "17979238893N"）；那种脏值参与 $(( )) 运算会直接炸，所以每级回落都要自检是纯数字，
+             # 宁可退化到秒精度×1000，也不能吐出非数字。
+  local g
+  g=$(date +%s%3N 2>/dev/null)
+  case "$g" in (*[!0-9]*|"") : ;; (*) printf '%s' "$g"; return ;; esac
+  if [ -n "${EPOCHREALTIME:-}" ]; then            # bash 5+：形如 1797923889.978000
+    printf '%s000' "${EPOCHREALTIME%.*}"; return
+  fi
+  command -v python3 >/dev/null 2>&1 \
+    && { g=$(python3 -c 'import time;print(int(time.time()*1000))' 2>/dev/null); case "$g" in (*[!0-9]*|"") : ;; (*) printf '%s' "$g"; return ;; esac; }
+  printf '%s000' "$(date +%s)"
+}
+
+# 从命令行里抠 --dir/-d 的取值。装配层 Assemble.build 里 o.dir 的优先级<b>高于</b>进程 cwd
+# （`cd /elsewhere && java -jar … serve --dir /ws` 时库在 /ws），所以这一跳必须排在 cwd 前面。
+# 已知极限：路径含空格时 ps 输出无法可靠分词，此时会拿错值 —— 但后续有 `[ -f …/harness.db ]`
+# 验真兜底，最坏退化到下一跳，不会把记录写进莫名其妙的库。
+proc_dir_arg() {
+  local c tok prev=""
+  c=$(ps -ww -o command= -p "$1" 2>/dev/null | tr '\n\t' '  ')
+  [ -n "$c" ] || return 1
+  tok=$(printf '%s' "$c" | tr ' ' '\n' | sed -n 's/^--dir=//p' | head -1)
+  [ -n "$tok" ] && { printf '%s' "$tok"; return 0; }
+  for tok in $c; do
+    case "$prev" in --dir|-d|--workdir|--work-dir) printf '%s' "$tok"; return 0 ;; esac
+    prev="$tok"
+  done
+  return 1
+}
+
+# 定位某个 pid 的会话库 = <工作区>/.harness/harness.db。工作区按三级找，取第一个<b>真有库</b>的：
+#   1) 命令行 --dir/-d（装配层认的就是它，优先级最高）；
+#   2) 进程真实 cwd（bin/harness-j.sh 用"cd 工作区 + --dir 同值"启动，两者通常一致），
+#      取法与 bin/harness-j-log.sh 的 serve_pid→lsof cwd 同源；
+#   3) $HARNESS_WORK_DIR 环境变量（lsof 缺失/权限不足时的兜底）。
+# 顺序不能反：环境变量说的是"启动本实例时声明的工作区"，同机并存多个 serve 时对被杀的那个 pid
+# 未必成立 —— 而写错库比不写更糟（本机光 harness.db 就有 5 份，见产物清单 §4.5）。
+db_for_pid() {
+  local p="$1" cand
+  for cand in "$(proc_dir_arg "$p")" "$(proc_cwd "$p")" "$WORK_DIR_HINT"; do
+    case "$cand" in ""|"/") continue ;; esac
+    case "$cand" in "~"|"~/"*) cand="${HOME}${cand:1}" ;; esac
+    cand="${cand%/}"
+    [ -f "$cand/.harness/harness.db" ] && { printf '%s' "$cand/.harness/harness.db"; return 0; }
+  done
+  return 1
+}
+
+# 跑一条只读 SQL。等锁用 sqlite3 的<b>点命令</b> `.timeout`，不是 `PRAGMA busy_timeout=`：
+# 实测后者会把设定值原样回显一行（stdout 变成 "1200\n<查询结果>"），把按位置取的 awk 全部错位 ——
+# 于是"已经代笔过"会被读成别的值，幂等判定与自述判定同时失效，且失效方式是静默多写记录。
+# 也不用 sqlite3 -cmd（较新 CLI 才稳），点命令是 sqlite3 最古老的一档写法，各版本都认。
+ev_query() {   # ev_query <库> <SQL>；sqlite3 缺失/库异常一律返回非 0 + 空输出
+  command -v sqlite3 >/dev/null 2>&1 || return 1
+  sqlite3 "$1" ".timeout 1200" "$2" 2>/dev/null
+}
+
+need_num() {   # need_num <值> <兜底>：脏值参与 $(( )) 会让脚本炸在半路，取不到就退回标称值
+  case "$1" in (*[!0-9]*|"") printf '%s' "$2" ;; (*) printf '%s' "$1" ;; esac
+}
+
+# 秒（可以带小数）换算成毫秒，不依赖 awk/perl/python —— 本脚本被 cron/CI/极简容器调用时
+# 这些外部工具未必在。取不到数字就原样回显第三个参数兜底。
+_ms_from_s() {
+  local s="${1:-$3}" whole frac
+  case "$s" in (*.*) whole="${s%%.*}"; frac="${s#*.}" ;; (*) whole="$s"; frac="" ;; esac
+  whole=$(printf '%s' "$whole" | tr -dc '0-9')
+  frac=$(printf '%s' "$frac" | tr -dc '0-9')
+  [ -n "$whole" ] || { printf '%s' "${3:-250}"; return; }
+  case "$frac" in
+    "") printf '%s000' "$whole" ;;
+    ?)  printf '%s00' "$whole$frac" ;;
+    ??) printf '%s0' "$whole$frac" ;;
+    *)  printf '%s' "$whole${frac:0:3}" ;;
+  esac
+}
+
+# 写之前先查清三件事（合成一条 SQL，一次 sqlite 冷启动搞定）。两个必须绕开的 SQL 陷阱：
+#   1) event 表里的 payload 不保证合法 JSON（历史上手写过、也挨着别的 type 的行），而 SQLite 对
+#      畸形 JSON 调 json_extract 是<b>报错</b>而非返回 NULL —— 一条坏行就让整条查询空手而归，
+#      静默退化成"查不到自述记录"，恰好冒充本功能要报的症状。故取值一律包在
+#      `case when json_valid(...)` 里（CASE 只求命中分支，比依赖 WHERE 的 AND 短路可靠）。
+#   2) 三值逻辑：JVM 自述的记录<b>没有</b> source 键，`src<>'stop-script'` 会得到 NULL 而不是 true，
+#      于是所有自述行被过滤掉、反而把脚本自己写的行当成"自述"—— 判重与自述判定双双反向。
+#      必须 ifnull 成显式哨兵再比。（此坑由实弹测试抓到，别改回裸 <>）
+probe_exit_rows() {   # probe_exit_rows <库> <pid> <窗口起点ms> → "<已代笔0/1> <最近自述ts> <自述degraded>"
+  local db="$1" p="$2" t0="$3" out
+  out=$(ev_query "$db" "with e as (
+      select seq,ts,
+        case when json_valid(payload) then json_extract(payload,'\$.source') else '<坏json>' end src,
+        case when json_valid(payload) then json_extract(payload,'\$.pid') end jpid,
+        -- SQLite 的 json_extract 把 JSON 布尔取成 0/1 整数（不是 true/false 字面量），
+        -- 这里显式还原成文本：否则脚本会把\"自述 degraded=false\"读成\"0\"再原样写进代笔记录，
+        -- 同一个 degraded 字段在两类记录里就变成 布尔 / 字符串 两种类型（构建期测试抓到的正是这个）。
+        case when not json_valid(payload) then '<坏json>'
+             else case json_extract(payload,'\$.degraded')
+                    when 1 then 'true' when 0 then 'false'
+                    else ifnull('' || json_extract(payload,'\$.degraded'),'<无字段>') end
+        end deg
+      from event where session_id='$EV_SCOPE' and type='$EV_TYPE'),
+    self_ as (select * from e where ifnull(src,'<无键>')<>'$EV_SOURCE')
+    select (select count(*)>0 from e where src='$EV_SOURCE' and jpid=$p and ts>=$t0),
+           (select ifnull(max(ts),0) from self_),
+           (select deg from self_ order by seq desc limit 1);") || return 1
+  [ -n "$out" ] || return 1
+  printf '%s' "$out" | tr '|' ' '
+}
+
+# record_exit <pid> <发SIGTERM的时刻ms>：代笔一条 degraded=true 的退出记录。
+# 返回 0 = 已落库（或本轮已落过），非 0 = 没能落库；无论哪种都不阻断停服，强杀照做。
+record_exit() {
+  local p="$1" t0="$2" db flags dup self_ts self_deg payload
+  db=$(db_for_pid "$p") || {
+    echo "  ⚠ pid $p 未定位到会话库（进程 cwd 读不到或库不存在），强杀记录未落库" >&2; return 1; }
+  flags=$(probe_exit_rows "$db" "$p" "$t0") || flags="0 0 unknown"
+  dup=$(printf '%s' "$flags" | awk '{print $1}')
+  self_ts=$(printf '%s' "$flags" | awk '{print $2}')
+  self_deg=$(printf '%s' "$flags" | awk '{print $3}')
+  [ "$dup" = 1 ] && { echo "  pid $p 本轮已补记过 process_exit，跳过重复写入"; return 0; }
+  # 窗口内已有自述记录（JVM 跑到了 REPORT，只是后面 pending 几步没做完/进程没退出）。
+  # 这里<b>仍然代笔</b>，理由是本功能的契约是"动用 SIGKILL 就在库里留一条痕迹"：
+  # 自述记录很可能写着 degraded=false（flush 步骤确实都成功了，只是线程卡住没让进程退出），
+  # 若跳过不写，事后翻库看到的就是"一次干净的优雅停机"—— 那是<b>主动撒谎</b>，
+  # 比多出一行记录糟糕得多（漏报正是本需求要消灭的那类无法归因）。
+  # 两行不会混淆：代笔行带 source=stop-script，统计优雅停机时按 ifnull(source,'jvm')<>'stop-script' 排除即可。
+  local override=""
+  if [ "${self_ts:-0}" -ge "$t0" ] 2>/dev/null; then
+    # degraded 的类型要跟自述记录里那个字段<b>保持一致</b>（布尔就写布尔，别统一成字符串）：
+    # 读库的人按 json_extract(payload,'$.degraded')=1 过滤强杀记录，字符串 "true" 是匹配不上的。
+    local dv; dv=$(printf '%s' "$self_deg" | tr -d '"')
+    case "$dv" in true|false) dv="$dv" ;; (*) dv="\"$dv\"" ;; esac
+    override=",\"overrideOfSelfReport\":{\"ts\":$(need_num "$self_ts" 0),\"degraded\":$dv}"
+    echo "  pid $p 在窗口内已自述 process_exit(degraded=$self_deg) 却仍未退出，代笔记录会标注为强杀" >&2
+  fi
+  # payload 全是本脚本自己拼的（pid / 毫秒 / 固定串），不含单引号，无需转义
+  payload='{"scope":"'$EV_SCOPE'|process-exit","at":'$t0',"totalMs":'$STOP_WAIT_MS',"degraded":true'
+  payload="$payload,\"steps\":{\"stop-sigterm\":{\"status\":\"failed\",\"ms\":$STOP_WAIT_MS,\"error\":\"sigterm-ignored\"}}"
+  # pending 抄 FlushCoordinator 在 REPORT 之后还剩哪几步。这里连"自述记录到底写没写进主库"都不确定
+  # （库可能留半截 -wal），所以保守把 report 也列进去：宁可高估丢失面，也别让人以为数据齐了。
+  payload="$payload,\"pending\":[\"report\",\"wal-checkpoint\",\"log-close\"]"
+  payload="$payload,\"pid\":$p,\"signal\":\"SIGKILL\",\"source\":\"$EV_SOURCE\"$override"
+  payload="$payload,\"note\":\"bin/harness-j-stop.sh 代笔：该进程未响应 SIGTERM，数据可能不完整\"}"
+  if sqlite3 "$db" ".timeout 3000" \
+      "insert into event(session_id,type,payload,ts) values('$EV_SCOPE','$EV_TYPE','$payload',$(now_ms));" 2>/dev/null; then
+    echo "  已补写 process_exit(degraded=true,source=$EV_SOURCE) → $db" >&2
+    return 0
+  fi
+  echo "  ⚠ process_exit 补写失败（sqlite3 不可用或库被写占）" >&2
+  return 1
+}
+
+# ---------- 可测试缝 ----------
+# HARNESS_STOP_LIB=1 时只装函数、不动任何进程，让构建期测试能直接 source 本文件调用
+# record_exit 校验落库形状（合法 JSON、degraded、幂等）。没有这道闸，测试就只能整跑一遍脚本 ——
+# 而整跑会执行 probe_candidates 的全量 java 扫描，把并发会话正在跑的工具子进程一起带走，
+# 等于在 mvn test 里埋一个"随机打断别人会话"的炸弹。函数定义本身无副作用，可以安全提前返回。
+if [ "${HARNESS_STOP_LIB:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
+
+# ---------- 主服务 ----------
 
 SERVE_ALL=""      # 可安全停掉的 serve
 ANC_SERVE=""      # 命中自身/祖先的 serve：只报告不动手
@@ -232,6 +430,10 @@ if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_ALL" ]; then
   if [ "$DRY" = 1 ]; then
     echo "[dry-run] 将停止 harness-j serve:$SERVE_ALL"
   else
+    # 窗口起点必须打在发 SIGTERM <之前>：下面那条强杀记录里的 totalMs 语义是
+    # "该进程从收到 TERM 到被 KILL 一共扛了多久"，从 sleep 循环起算会少掉 kill_tree 那段
+    # （多实例时它是逐个 fork 杀的，量级不小）。
+    STOP_T0=$(need_num "$(now_ms)" 0)
     for p in $SERVE_ALL; do
       echo "  停止 pid $p  cwd=$(proc_cwd "$p" 2>/dev/null || echo '?')"
       kill_tree "$p"
@@ -244,14 +446,41 @@ if [ "$PROBE_ONLY" = 0 ] && [ -n "$SERVE_ALL" ]; then
     # 约束由 ConstantGuards 的 C-CONST-G 在启动期断言（预算 < 窗口），改这里必须同步改那边。
     # 想确认上次停得干净不干净：看 serve 日志尾部的 "flush scope=process-exit ... steps=" 一行，
     # 出现 skipped-budget/failed 就是被这个窗口卡住了。
-    for _ in $(seq 1 20); do
+    #
+    # 轮数与步长同时决定下面那条强杀记录里的 totalMs：窗口是"推算"还是"实测"差别很大——
+    # kill_tree 本身的 fork、以及每轮 ps/kill 的耗时都算在被停进程的头上。所以记时间戳做差，
+    # 别写死 5000：哪天窗口改成 8s 而记录还说 5s，读库的人会按 5s 推断"JVM 明明有余量却没写完"，
+    # 把脚本侧的窗口调小误判成服务侧的 bug。
+    STOP_T0=$(need_num "$(now_ms)" 0)
+    # 步长只写一处秒数，毫秒值由它算出来：两个常量并排放着，迟早有人改一个忘一个，
+    # 而"窗口标称 5000ms、实测只等 20×0.5=10s"这种漂移会直接让强杀记录的 totalMs 说谎。
+    STOP_TICK_S=0.25
+    STOP_TICKS=20
+    STOP_TICK_MS=$(_ms_from_s "$STOP_TICK_S")
+    for _ in $(seq 1 $STOP_TICKS); do
       LEFT=""
       for p in $SERVE_ALL; do kill -0 "$p" 2>/dev/null && LEFT="$LEFT $p"; done
       [ -z "$LEFT" ] && break
-      sleep 0.25
+      sleep "$STOP_TICK_S"
     done
     for p in $SERVE_ALL; do
-      kill -0 "$p" 2>/dev/null && { pkill_tree "$p"; echo "  pid $p 未响应 SIGTERM，已 SIGKILL"; }
+      kill -0 "$p" 2>/dev/null || continue
+      STOP_WAIT_MS=0            # 每个 pid 单独算：别把上一个实例的等待时长带进本条记录
+      if [ "$STOP_T0" = 0 ]; then
+        # 毫秒取值器全挂（连 date 都不给）：此时窗口起点未知，判重条件 ts>=t0 会恒真而让
+        # 本功能把"历史上任一条代笔记录"当成本轮已写过 → 永久静默失明。宁可明说写不了，
+        # 也不要留一条 at=0 / totalMs=1.7万亿 的假记录去误导事后归因。
+        echo "  ⚠ 取不到毫秒时间戳，pid $p 的强杀记录未落库（避免写入失真的窗口起点）" >&2
+      else
+        STOP_WAIT_MS=$(need_num "$(( $(need_num "$(now_ms)" 0) - STOP_T0 ))" $((STOP_TICKS * STOP_TICK_MS)))
+        [ "$STOP_WAIT_MS" -ge 0 ] 2>/dev/null || STOP_WAIT_MS=$((STOP_TICKS * STOP_TICK_MS))
+        # 先留痕再下手：顺序反过来有个填不平的洞 —— pkill_tree 之后进程已不存在，
+        # db_for_pid 取不到 cwd/--dir，这条记录根本写不进去。写记录只是几次 sqlite 调用（毫秒级），
+        # 不会把强杀推迟到危及数据的程度；真写失败也只降级成一句告警，不拦 kill -9。
+        record_exit "$p" "$STOP_T0" || true
+      fi
+      pkill_tree "$p"
+      echo "  pid $p 未响应 SIGTERM（等待 ${STOP_WAIT_MS}ms 后升级），已 SIGKILL"
     done
     echo "harness-j 已停止 (pid $(echo $SERVE_ALL | tr ' ' ',' | sed 's/^,//'))"
     # 端口没释放说明还有别的进程占着，先讲明白，别让下一次启动去撞"端口被占用"的谜团

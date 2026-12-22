@@ -264,6 +264,9 @@ API：/api/{sessions,history,run,stop,approve,answer,event,stats,waiting,done,sh
 > 降级（异常或被预算跳掉）。预算 3s，刻意小于 `harness-j-stop.sh` 等 SIGTERM 的 5s 窗口——
 > 超了就是被 `kill -9` 掐在 checkpoint 中途，比少做几步更糟；这条约束由 `ConstantGuards` 的
 > C-CONST-G 在启动期断言。幂等：`onClose`、shutdown hook、HTTP 端点三方都调它，只跑成一次。
+> **但 `kill -9` 之后没人能替这个进程说话** —— 故 `harness-j-stop.sh` 在动用 SIGKILL **之前**
+> 会代笔补一条 `process_exit`（`degraded=true, source=stop-script`，带实测等待毫秒），
+> 让"优雅停"与"强杀丢数据"在库里可分。判读口径见 `Harness编码要求-v1.md` 的 CR-1.8。
 > 验收方式：停服后**只拿 `harness.db` 单文件**（不带 `-wal`）应能读到 `process_exit` 与最后一轮
 > `run_timing`。细则见 `Harness编码要求-v1.md` 的 CR-1.8。
 
@@ -296,6 +299,9 @@ API：/api/{sessions,history,run,stop,approve,answer,event,stats,waiting,done,sh
 - **进程自述**（探针，见上节）：`~/.harness/logs/probe-<pid>.log`、`probe.json`（体征快照）、
   `probe-state`（上次是否硬退出）——`harness-j-log.sh probe` / `harness-j-log.sh crash`
 - 事件溯源表: `<工作区>/.harness/harness.db`（`harness-j-log.sh db`）
+- **上次是怎么停的**：`harness-j-log.sh exit` —— 列出历次 `process_exit`，按
+  `jvm自述 / stop脚本代笔 / 坏json` 分列，并带 `degraded`、实测等待毫秒、未跑完的 `pending` 步骤。
+  看到 `stop脚本代笔` 就说明那次被 `kill -9` 掐了（该进程没响应 SIGTERM），需另查 `-wal` 残留与未终态 tool part
 - Span trace: `<工作区>/.harness/traces/*.json`（`harness-j-log.sh trace`）
 - 工具输出全文: `<工作区>/.harness/tool-output/`
 - 运行日志（门面 `dev.harnessj.log`，实现 log4j2 可换）：stderr + 自己的滚动文件两写；stderr 那份
