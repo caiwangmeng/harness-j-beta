@@ -105,6 +105,65 @@ class RailTurnsTest {
         assertEquals("查一下工作目录怎么定", r.get(0).q());
     }
 
+    /* ---------------- 引擎注入伪轮（对齐前端 buildTurns 分组，本次修复的主契约） ---------------- */
+
+    /** 一条引擎注入（doom-loop 提醒 / 压缩续跑提示）：role=USER 且无 toolCallId。 */
+    private static Message inject(long i, String text, Part.Origin origin) {
+        return Message.engineUser("e" + i, text, origin);
+    }
+
+    @Test
+    void 引擎注入不占速览一行() {
+        // 病症（实测 web-1797933187331 seq=412）：/api/rail 按 UI 轨 turnStart 切轮，把一条
+        // 防死循环提醒切成独立索引行 → ① 侧栏把引擎机制列成"你：[harness-j 防死循环提醒]…"；
+        // ② 点它时前端 DOM 里没有 data-seq=412 的 .wrap.turn（buildTurns 让注入就地留在上一轮），
+        //    reveal() 一路空翻到库底，报"离当前画面太远，已翻了 24 页仍未到" —— 死条目。
+        List<ServeCommand.RailTurn> r = ServeCommand.railTurns(rows(
+                user(1, "真实提问"), asst(2, "第一段答"),
+                inject(3, "[harness-j 防死循环提醒] 别再重试同一调用", Part.Origin.ENGINE),
+                asst(4, "最终答案")), 100);
+        assertEquals(1, r.size(), "注入不得另起一行");
+        assertEquals(1L, r.get(0).seq(), "该轮轮首仍是那句真人提问");
+        assertEquals("真实提问", r.get(0).q());
+        assertFalse(r.stream().anyMatch(x -> x.q().contains("防死循环")), "侧栏不得出现引擎文案");
+    }
+
+    @Test
+    void 子任务报告与压缩marker同样不算轮() {
+        // SUBAGENT 与 marker(synthetic=true) 走的是同一判据 Message.isEngineAuthored；
+        // 前端 isEngineInject 也已一并覆盖，两侧口径必须一致，否则又是"索引有、DOM 无"。
+        Message marker = new Message("m1", Message.Role.USER, null,
+                List.of(new Part.Text("What did we do so far?", true, Part.Origin.ENGINE)),
+                null, null, false, 0L);
+        List<ServeCommand.RailTurn> r = ServeCommand.railTurns(rows(
+                user(1, "问"), asst(2, "答"),
+                inject(3, "子智能体报告：explore 结论…", Part.Origin.SUBAGENT),
+                marker, asst(6, "收尾回答")), 100);
+        assertEquals(1, r.size());
+        assertEquals("问", r.get(0).q());
+        assertEquals("收尾回答", r.get(0).a(), "注入不切断该轮，最终答案仍取最后一条 assistant");
+    }
+
+    @Test
+    void 整段只有注入时会话不产出空行() {
+        // 极端形态：会话开头就是压缩 marker（重启续跑）。没有真人轮就没有可跳转的条目，
+        // 回空列表即可 —— 造一条 q/a 皆空的行会让速览出现点不动的空条目。
+        List<ServeCommand.RailTurn> r = ServeCommand.railTurns(
+                rows(inject(1, "[harness-j 压缩续跑提示]", Part.Origin.ENGINE)), 100);
+        assertTrue(r.isEmpty(), "注入既不算提问也不算轮首，不该凭空一行");
+    }
+
+    @Test
+    void 索引轮判据与turnCount口径差是有意保留的() {
+        // 钉住"两套口径"这件事本身：railTurns 用真人轮，turnStart（UI 轨/分页游标）仍含注入。
+        // 谁把两者统一成一个判据，这条会红 —— 因为 /api/history 的切页与 totalTurns 会跟着变。
+        dev.harnessj.schema.Seq inj = new Seq(2L, inject(2, "提醒", Part.Origin.ENGINE));
+        assertTrue(inj.turnStart(), "UI 轨：注入仍算轮首（分页游标依赖它，勿动）");
+        assertFalse(ServeCommand.isRailTurnStart(inj, inj.message()), "渲染轨：速览索引不算轮");
+        dev.harnessj.schema.Seq ask = new Seq(1L, user(1, "问"));
+        assertTrue(ServeCommand.isRailTurnStart(ask, ask.message()));
+    }
+
     /* ---------------- 回答选取（对齐 DOM 判据） ---------------- */
 
     @Test
@@ -154,6 +213,25 @@ class RailTurnsTest {
         assertEquals("接着答", r.get(0).a());
         assertFalse(r.get(1).cont());
         assertEquals("新问题", r.get(1).q());
+    }
+
+    @Test
+    void 老库无origin的压缩marker同样不算轮() {
+        // origin 是后加的分量：老库里压缩 marker 只有 synthetic=true、origin 缺省。
+        // Message.isEngineAuthored() 刻意不看 synthetic（它服务压缩轨），所以 isHumanTurn
+        // 会把这种行判成真人轮；速览必须以渲染侧为准（前端 isEngineInject 认 synthetic），
+        // 否则又是一条"索引有行、DOM 无宿主"的死条目。
+        Message legacy = new Message("m0", Message.Role.USER, null,
+                List.of(new Part.Text("What did we do so far?", true)), null, null, false, 0L);
+        assertTrue(legacy.isHumanTurn(), "压缩轨口径：origin 缺省算非代笔（勿动，影响模型输入保护）");
+        dev.harnessj.schema.Seq s = new Seq(1L, legacy);
+        assertTrue(s.turnStart(), "UI 轨仍算轮首");
+        assertFalse(ServeCommand.isRailTurnStart(s, legacy), "渲染轨：整段 synthetic 不是真人提问");
+        // 掺了真人那一句就必须回到"算一轮"（every 语义，与前端同判据）
+        Message mixed = new Message("m1", Message.Role.USER, null,
+                List.of(new Part.Text("我补一句", false, Part.Origin.HUMAN),
+                        new Part.Text("引擎尾注", true, Part.Origin.ENGINE)), null, null, false, 0L);
+        assertTrue(ServeCommand.isRailTurnStart(new Seq(2L, mixed), mixed), "含真人文本段仍算一轮");
     }
 
     /* ---------------- 摘要截断 ---------------- */

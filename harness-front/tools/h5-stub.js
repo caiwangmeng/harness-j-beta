@@ -57,6 +57,18 @@ const MSGS = (() => {
       ], usage: { input: 900 + k, output: 120 } });
       out.push({ seq: seq++, role: 'USER', toolCallId: `t${t}_${k}`, parts: [{ k: 'text', text: `observation ${t}-${k}：BUILD SUCCESS，耗时 ${300 + k}ms，这是工具回传所以不算一次提问` }] });
     }
+    /* STUB_INJECT=1：在第 2 轮的收尾回答**之前**塞一条引擎注入（doom 防死循环提醒），
+     * 形态照真实落库：role=USER + 无 toolCallId + 唯一 text part 且 origin=ENGINE。
+     * 它同时踩中两处判据：
+     *  · 后端的 UI 轨 Seq.turnStart() 会把它算成轮首（真人轮判据 isHumanTurn 不会）；
+     *  · 前端 buildTurns 靠 isEngineInject 让它就地留在本轮、绝不开新 .wrap.turn。
+     * 于是"索引按 UI 轨切"就造出一条 DOM 里结构性不存在的行 —— 正是本次修的病症，
+     * 也是 /api/rail 必须改用真人轮判据的原因。 */
+    if (process.env.STUB_INJECT && t === 2) {
+      out.push({ seq: seq++, role: 'USER', parts: [
+        { k: 'text', text: '[harness-j 防死循环提醒] 你已连续 3 次针对同一目标调用同一工具且都失败，请立即改变策略。', origin: 'ENGINE' },
+      ] });
+    }
     out.push({ seq: seq++, role: 'ASSISTANT', parts: [
       { k: 'text', text: `模块 ${t} 的超时已改为读 config/timeouts.json，并补了回归用例。` },
     ], usage: { input: 2400, output: 380 } });
@@ -64,6 +76,14 @@ const MSGS = (() => {
   return out;
 })();
 const isTurnStart = (m) => m.role === 'USER' && !m.toolCallId;
+/** 引擎注入（后端 Message.isEngineAuthored 的桩版）：整段文本都由 ENGINE/SUBAGENT 代笔。 */
+const isInject = (m) => {
+  if (!m || m.role !== 'USER' || m.toolCallId) return false;
+  const ts = (m.parts || []).filter((p) => p.k === 'text');
+  return ts.length > 0 && ts.every((p) => p.origin === 'ENGINE' || p.origin === 'SUBAGENT' || p.synthetic);
+};
+/** 真人轮：速览索引的轮边界（与修后的 ServeCommand.isRailTurnStart 同口径）。 */
+const isHumanTurn = (m) => isTurnStart(m) && !isInject(m);
 
 /** 照后端 pageOf/cutTurns/trimToBytes 的口径切一页：轮边界切、游标严格小于、保尾部。 */
 function pageHistory(q) {
@@ -112,10 +132,12 @@ function railIndex(q, src) {
   const before = Number(q.get('before') || 0);
   const win = before > 0 ? list.filter((m) => m.seq < before) : list.slice();
   const rows = [];
-  let cur = null, started = win.length > 0 && isTurnStart(win[0]);
+  let cur = null, started = win.length > 0 && isHumanTurn(win[0]);
   // 线上字段名是 t（后端 railTurnJson），这里也用它，避免测试只验形状不验契约
   for (const m of win) {
-    if (isTurnStart(m)) {
+    // 轮边界用「真人轮」（与修后的 ServeCommand.railTurns 一致）：引擎注入不得另起一行，
+    // 前端 buildTurns 也不会为它开 .wrap.turn —— 两侧同一口径，索引行才点点得动。
+    if (isHumanTurn(m)) {
       if (cur && (cur.q || cur.a || cur.t)) rows.push(cur);
       cur = { seq: m.seq, q: '', a: '', t: 0 };
       started = true;
@@ -127,7 +149,8 @@ function railIndex(q, src) {
       if (p.k !== 'text' || p.synthetic) continue;
       const v = railLead(p.text, 260);
       if (!v) continue;
-      if (isTurnStart(m) && !cur.q) cur.q = v;
+      // 提问行只认真人说的话：注入渲染成 .msg.note（无气泡），后端 rowsOf 取不到它
+      if (isHumanTurn(m) && !cur.q) cur.q = v;
       if (m.role === 'ASSISTANT') cur.a = v;
     }
     cur.t += (m.parts || []).filter((p) => p.k === 'tool').length;

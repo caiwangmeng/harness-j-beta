@@ -452,12 +452,16 @@ async function reveal(s) {
   // 不动 loadPage 就会把 hasMore 置 false 让循环收口，所以不必再被那个熔断挡住 ——
   // 否则速览会出现"点一条历史里靠前的提问，永远到不了"，正是要修的那类问题。
   if (p.capped && p.hasMore) { p.capped = false; p.pages = 0; }
+  const from = p.pages;
   for (let i = 0; i < JUMP_PAGES && p.hasMore; i++) {
     if (p.loading) break;
     await loadPage('older');
-    if (turnBySeq(s, true)) return true;
+    if (turnBySeq(s, true)) return { ok: true };
   }
-  return !!turnBySeq(s, true);
+  // 失败要把"翻了几页"和"是不是已经翻到库底"带出去给调用方说明：
+  // 原先就地写死 JUMP_PAGES 的文案，实测只翻了 5 页就到底了还说"翻了 24 页"（用户据此
+  // 去点「加载更早」，而按钮本就不该出现 —— 报数不实会让人按错的线索排障）。
+  return { ok: false, pages: p.pages - from, floor: !p.hasMore || p.oldest <= 1 };
 }
 
 /** 滚到目标节点并短暂描边（原 jump 的主体，抽出以便"翻完页再定位"复用）。 */
@@ -501,14 +505,22 @@ async function jump(i) {
   if (!s) return queueRail();
   const btn = listEl.querySelector(`[data-s="${s}"]`);
   if (btn) btn.classList.add('busy');
-  const ok = await reveal(s);
+  const rv = await reveal(s);
   if (btn) btn.classList.remove('busy');
-  if (!ok) {
-    // 24 页还没够到那一轮（超长会话）。把熔断位与页计数复位，让顶部「加载更早」按钮
+  if (!rv.ok) {
+    // 还没够到那一轮。把熔断位与页计数复位，让顶部「加载更早」按钮
     // 重新出现且可点 —— 提示文案指着它，就不能是个被隐藏的死按钮。
     if (state.pager.capped || state.pager.hasMore) { state.pager.capped = false; state.pager.pages = 0; paintPager(); }
-    addNote(r.ghost ? '这一轮离当前画面太远，已翻了 24 页仍未到 —— 再点顶部「加载更早」继续向上补齐'
-      : '该轮已被重建，请重新展开速览', true);
+    // 三种成因分开说，别都推给「加载更早」：
+    //  · 已翻到库底（floor）却找不到该轮 → 该行来自索引，而 DOM 结构性地没有这个宿主
+    //    （典型就是引擎注入伪轮，见 ServeCommand.railTurns 注释）。此时按钮已经不会出现，
+    //    叫用户去点它等于指一条死路，只如实说"这一轮不在页面轮次里"。
+    //  · 真没翻够（超长会话撞上 JUMP_PAGES）→ 才让用户继续点按钮。
+    //  · 非影子条目（节点游离）→ 该轮已被重建。
+    const how = !r.ghost ? '该轮已被重建，请重新展开速览'
+      : rv.floor ? `这一轮不在页面的轮次结构里（已翻到最早，翻了 ${rv.pages} 页仍无对应轮）—— 多半是引擎注入，不该由速览列出`
+      : `这一轮离当前画面太远，已翻了 ${rv.pages} 页仍未到 —— 再点顶部「加载更早」继续向上补齐`;
+    addNote(how, true);
     return queueRail();
   }
   // 接进文档后按 DOM 现算摘要（而不是用索引摘要）：滚过去看到的就该是屏幕上那句话

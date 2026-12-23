@@ -31,7 +31,10 @@ function renderMessage(m, host) {
       // 引擎注入（doom-loop 提醒 / 压缩续跑提示）按 <b>origin 字段</b>识别，不再匹配文案前缀：
       // 前缀一改名这条隐式契约就静默失效，历史里的提醒会退化成「你」的气泡（用户以为是自己说的）。
       // p.synthetic 一并保留：压缩 marker 是 synthetic 且 origin=ENGINE。
-      if (p.synthetic || p.origin === 'ENGINE') return void addNote(p.text, false, host);
+      // SUBAGENT 同罪（子智能体报告也不是真人说的话，AgentEngine 正是标这个 origin 落库）：
+      // 漏了它那一轮会把"Explore 的结论"显示成用户提问。本行判据必须与 isEngineInject、
+      // 后端 ServeCommand.isRailTurnStart 三处一字不差，否则又是"索引有行、DOM 无宿主"。
+      if (p.synthetic || p.origin === 'ENGINE' || p.origin === 'SUBAGENT') return void addNote(p.text, false, host);
       const mm = msgNode('user', null, host);
       // createdAt 落在 DOM 上：timing.js 靠它把「本轮耗时」对到落库的 run_timing 区间
       // （run 的起点就在 USER 消息落库之后几百毫秒内，见 AgentEngine.run）。
@@ -91,12 +94,17 @@ function renderHistoryTool(p, idx, seq, host) {
     { host, seq, callId: p.callId, cut: !!p.cut, stateCut: !!(p.state && p.state.cut) });
 }
 
-/* 一条 USER 非 observation 消息是否是「引擎注入」（doom 提醒 / 压缩续跑提示）。
- * 判据只看 part.origin，不匹配文案前缀（前缀改名即静默失效，见 renderMessage 注释）。 */
+/* 一条 USER 非 observation 消息是否是「引擎注入」（doom 提醒 / 压缩续跑提示 / 子任务报告 /
+ * 压缩 marker）。判据只看 part.origin，不匹配文案前缀（前缀改名即静默失效，见 renderMessage 注释）。
+ * SUBAGENT 必须与 ENGINE 同等对待（后端 Message.isEngineAuthored 就含两者）：漏了它，子任务报告
+ * 会在页面上开出一个假的「你」气泡，而后端 /api/rail 已按真人轮切索引、不再为它出行 ——
+ * DOM 里那个 data-seq 宿主在索引侧查无此轮，速览的条目与轮数就两侧对不上（同 web-1797933187331
+ * 那条"点不到的防死循环提醒"是一对镜像症状）。 */
 function isEngineInject(m) {
   if (!m || m.role !== 'USER' || m.toolCallId) return false;
   const tp = (m.parts || []).filter((p) => p.k === 'text');
-  return tp.length > 0 && tp.every((p) => p.origin === 'ENGINE' || p.synthetic);
+  return tp.length > 0
+    && tp.every((p) => p.origin === 'ENGINE' || p.origin === 'SUBAGENT' || p.synthetic);
 }
 
 /* ---- 一轮 = 一个 .wrap.turn ---- */

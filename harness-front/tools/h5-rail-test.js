@@ -16,9 +16,9 @@
  *       node tools/h5-rail-test.js 9333 http://127.0.0.1:8795 4000 trim */
 const [, , portArg, BASE, waitArg, modeArg] = process.argv;
 const PORT = portArg || 9333, WAIT = Number(waitArg || 4000);
-const DEGRADED = modeArg === 'degraded', TRIM = modeArg === 'trim';
+const DEGRADED = modeArg === 'degraded', TRIM = modeArg === 'trim', INJECT = modeArg === 'inject';
 const say = (m) => process.stderr.write(m + '\n');
-const R = { url: BASE, mode: DEGRADED ? 'degraded' : (TRIM ? 'trim' : 'paged'), steps: [], exceptions: [], consoleErrors: [], fail: 0 };
+const R = { url: BASE, mode: DEGRADED ? 'degraded' : (TRIM ? 'trim' : (INJECT ? 'inject' : 'paged')), steps: [], exceptions: [], consoleErrors: [], fail: 0 };
 
 /* 一次取回速览栏的完整现场（条目 / 影子条目 / 状态行 / 已渲染轮次） */
 const SNAP = `(() => {
@@ -119,6 +119,25 @@ async function main() {
         Number(await ev(`document.querySelectorAll('#rail .rail-i.u[data-s]').length`)) >= 12,
         { backfilled: await ev(`document.querySelectorAll('#rail .rail-i.u[data-s]').length`) });
       ok('P6t 补齐不产生重复轮次', new Set(s.texts).size === s.n, { n: s.n, uniq: new Set(s.texts).size });
+    }
+    if (INJECT) {
+      /* 病症（实测 web-1797933187331）：/api/rail 若按 UI 轨 turnStart 切轮，一条引擎注入
+       * （doom 提醒 / 压缩 marker / 子任务报告）就会被切成独立索引行 —— 而前端 buildTurns
+       * 靠 isEngineInject 让它就地留在上一轮、绝不开新 .wrap.turn。结果两个症状：
+       *  ① 侧栏把引擎机制列成"你：[harness-j 防死循环提醒]…"（用户原话：那不是我的话语）；
+       *  ② 点它时 reveal() 找不到 data-seq=该注入 的宿主，空翻到库底后报"已翻了 24 页仍未到"。
+       * 修法是索引改用真人轮判据（ServeCommand.isRailTurnStart），此档把契约钉住。 */
+      const leak = await ev(`(() => {
+        const items = [...document.querySelectorAll('#rail .rail-i')];
+        return JSON.stringify({
+          engine: items.filter((b) => /防死循环|What did we do so far/.test(b.textContent || '')).length,
+          n: items.length,
+        });
+      })()`);
+      const gInj = JSON.parse(leak || '{}');
+      ok('I1 引擎注入不进速览（侧栏不得出现非用户话语）', gInj.engine === 0, leak);
+      ok('I2 注入那一轮仍只出两条（提问 + 最终答案，中途注入不切断该轮）',
+        s.n === 24 && s.u === 12, { n: s.n, u: s.u, a: s.a });
     }
     // 未渲染轮次必须都以影子条目出现；已渲染轮数由裁页强度决定，故按差值算而不是硬编码。
     // （trim 档里 DOM 那一轮缺「你」行，提问仍由索引补成影子行 → 数量会多于差值，
@@ -257,8 +276,9 @@ async function main() {
       st.pager.capped = true; st.pager.pages = 99;
       const cap0 = st.pager.capped, n0 = document.querySelectorAll('#stream .wrap.turn').length;
       const r = await import('/js/rail.js');
-      const ok = await r.reveal(b.dataset.s);
-      return JSON.stringify({ ok, seq: b.dataset.s, cap0, cappedAfter: st.pager.capped,
+      // reveal 现返回 {ok, pages, floor}（要把"翻了几页/是否到底"带出去给 jump 说明），取 .ok
+      const rv = await r.reveal(b.dataset.s);
+      return JSON.stringify({ ok: rv.ok === true, seq: b.dataset.s, cap0, cappedAfter: st.pager.capped,
         turns0: n0, turns1: document.querySelectorAll('#stream .wrap.turn').length });
     })()`);
     const g11 = JSON.parse(s11 || '{}');
@@ -329,6 +349,37 @@ async function main() {
     ok('G5 已翻到库底时不得报熔断/让用户刷新',
       !/熔断|请刷新/.test(pagerTxt) || capped.oldest > 1,
       { pagerTxt: pagerTxt.slice(0, 40), capped });
+  /* ---------- I3/I4：注入形态的收尾断言（放在最后，因为它们会把影子行全部翻进 DOM） ----------
+   * 挪到 S/G 系列之后：先前写在首屏那一段里，I4 逐条 reveal 掉了所有影子条目，
+   * 后面 S2「存在可点的影子条目」就必然空过（测的是脚本顺序，不是被测代码）。 */
+  if (INJECT) {
+    const reachable = await ev(`(async () => {
+      const r = await import('/js/rail.js');
+      const ghosts = [...document.querySelectorAll('#rail .rail-i.ghost')].map((b) => b.dataset.s).filter(Boolean);
+      const miss = [];
+      for (const g of ghosts) {
+        // reveal 现返回 {ok,...}；索引里的每个未渲染轮都必须翻得进去，否则就是一条死条目
+        if (!r.turnBySeq(g, true) && !(await r.reveal(g)).ok) miss.push(g);
+      }
+      return JSON.stringify({ ghosts: ghosts.length, miss });
+    })()`);
+    ok('I4 索引里的每个未渲染轮都翻得到（无死条目）',
+      reachable && JSON.parse(reachable).miss.length === 0, reachable);
+    // 全部翻完后注入必已在 DOM 里：它应渲染成提示条、归属第 2 轮（轮首 seq=9），且没冒充「你」气泡
+    const inDom = await ev(`(() => {
+      const note = [...document.querySelectorAll('#stream .msg.note')].filter((n) => /防死循环/.test(n.textContent || ''));
+      const fakeUser = [...document.querySelectorAll('#stream .msg.user .bubble')]
+        .filter((n) => /防死循环/.test(n.textContent || '')).length;
+      const wrap = note.length ? note[0].closest('.wrap.turn') : null;
+      return JSON.stringify({ note: note.length, fakeUser, wrapSeq: wrap && wrap.dataset.seq });
+    })()`);
+    const gDom = JSON.parse(inDom || '{}');
+    ok('I3 注入只渲染成提示条、不开新轮也不冒充「你」气泡',
+      gDom.fakeUser === 0 && gDom.note >= 1 && gDom.wrapSeq === '9', inDom);
+    // I5：注入不得让 DOM 多出一个 .wrap.turn（真人轮 12 个，UI 轨判据会数成 13）
+    const nWrap = Number(await ev(`document.querySelectorAll('#stream .wrap.turn').length`));
+    ok('I5 渲染窗口按真人轮分组（12 轮，注入不占宿主）', nWrap === 12, { nWrap });
+  }
   R.exceptions = [...new Set(R.exceptions)];
   R.consoleErrors = [...new Set(R.consoleErrors)];
   say('\nJS 异常 ' + R.exceptions.length + ' 条；console error ' + R.consoleErrors.length + ' 条');
