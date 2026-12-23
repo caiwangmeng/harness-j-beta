@@ -19,8 +19,10 @@ import java.util.List;
  *       就会出现"复测说没超、发出去却 413"或反之。</li>
  * </ul>
  *
- * <p>刻意<b>不含</b> {@code visibleTools()}：工具可见性是权限过滤，与历史构建是两个变化原因，
- * 现留在 {@code AgentEngine}，// TODO(S6): → ToolVisibility（拆分评估 §D5）。
+ * <p>刻意<b>不含</b> {@code visibleTools()}：工具可见性是权限过滤，与历史构建是两个变化原因。
+ * 现在仍留在 {@code AgentEngine}（本类只经 {@code Hooks.visibleTools()} 被复测间接用到一次）；
+ * 二阶段拆 {@code ToolGate}/{@code ToolDispatcher} 时它大概率独立成 {@code ToolVisibility}
+ * —— 见拆分评估 §D5，<b>不属于</b>本文件既定的收尾动作，别在这里顺手加。
  * 也刻意不含 prune —— 那是 harness-context 的写侧动作，不属投影。
  */
 final class HistoryView {

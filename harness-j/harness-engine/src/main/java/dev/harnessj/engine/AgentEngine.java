@@ -88,6 +88,8 @@ public final class AgentEngine implements AgentRunner {
     /** 动态 Tokenizer 累计态 + per-session 窗口回落：两个缓存都在 Gauge 内（拆分第四步）。
      *  子引擎必须复用同一实例，否则父会话的窗口回落/密度采样对子会话失效——见 {@link WindowGauge} 类注释。 */
     private final WindowGauge gauge;
+    /** 压缩簇（拆分第六步）：入队去重 + 执行前复测 + 摘要轨。持有引擎回调，故在构造末尾建。 */
+    private final CompactionCoordinator compactions;
 
     public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
@@ -125,6 +127,37 @@ public final class AgentEngine implements AgentRunner {
         this.snapshots = snapshots;
         this.compactionService = compactionService;
         this.gauge = sharedGauge != null ? sharedGauge : new WindowGauge(store, bus, config);
+        // 压缩簇（拆分第六步）。Hooks 用 lambda 反向注入而非把 this 传进去：
+        // Coordinator 只该拿到"复测要用的视图 + 可见工具 + 派发子任务 + 注入记账"这四项能力，
+        // 拿到引擎引用就等于允许它回头调用任何东西（§D6 依赖方向约束的实质）。
+        this.compactions = new CompactionCoordinator(store, bus, this.gauge, config, compactionService,
+                new CompactionCoordinator.Hooks() {
+                    @Override
+                    public List<Message> view(String sessionId) {
+                        return buildHistoryView(sessionId, false);   // 纯读：复测不该多发 ViewShaped
+                    }
+
+                    @Override
+                    public List<ToolDefinition> visibleTools() {
+                        return AgentEngine.this.visibleTools();
+                    }
+
+                    @Override
+                    public void runSubtask(Ctx ctx, String sessionId, Task.Subtask st) throws Exception {
+                        Agent sub = Agent.subagent(config.model());
+                        String report = runSubagent(ctx, sub, st.prompt(), workDirOf(sessionId), sessionId);
+                        // 子智能体报告不是真人说的话，标 SUBAGENT（同样不该占"真人轮"名额）
+                        store.appendMessage(sessionId, Message.engineUser(Ids.next(),
+                                String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report),
+                                Part.Origin.SUBAGENT));
+                    }
+
+                    @Override
+                    public void recordInjection(String sessionId, int turn, String kind, String tool,
+                                                String messageId, String text) {
+                        AgentEngine.this.recordInjection(sessionId, turn, kind, tool, messageId, text);
+                    }
+                });
     }
 
 
@@ -894,6 +927,16 @@ public final class AgentEngine implements AgentRunner {
     }
 
     private List<Message> buildHistory(String sessionId) {
+        return buildHistoryView(sessionId, true);
+    }
+
+    /**
+     * 投影视图（整形后的列表）。{@code announce=false} 时纯读：不发 {@code Events.ViewShaped}、
+     * 不打 shaped 日志 —— 供 {@link CompactionCoordinator} 执行前复测用。
+     * 复测每次都<b>重算</b>而不复用本轮快照：同一次 drain 里前一条压缩真跑过后历史已被 prune，
+     * 拿旧快照必然仍判触线 → 复测形同不存在，连挤照旧。
+     */
+    private List<Message> buildHistoryView(String sessionId, boolean announce) {
         List<Message> msgs = new ArrayList<>();
         // system 按静态段分多条：Provider 据此在段尾打 cache_control（拼接结果与单条一致）。
         for (String seg : composer.segments(workDirOf(sessionId), config.planMode())) {
@@ -907,7 +950,7 @@ public final class AgentEngine implements AgentRunner {
         int wm = config.compaction().viewWatermark(gauge.limit(sessionId));
         HistoryView.View v = HistoryView.shape(msgs, compactor, ratio, wm,
                 config.compaction().viewProtectTurns());
-        if (v.changed()) {
+        if (v.changed() && announce) {
             clog.session(sessionId).info("view shaped watermark={} maskedMessages={} history={} ratio={}",
                     wm, v.masked(), v.normalized().size(), ratio);
             try {
@@ -1025,128 +1068,27 @@ public final class AgentEngine implements AgentRunner {
                 anchor == null ? b.total() : PromptSizer.deltaSince(body, anchor), body.size());
     }
 
-    private void enqueueCompaction(String sessionId, boolean auto, boolean overflow) {
-        store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow, "restart"));
-    }
-
-
     // limitFor / watermark / onProviderOverflow / emitContextWindow / lastUsage 已搬至 WindowGauge
     // （拆分第四步）。对外只经 gauge.* 访问，判定/观测/预算三处共用同一份生效窗口，不在别处复算。
+    // enqueueCompaction 随拆分第六步删除：全工程零调用点（重启遗留任务由 store 的持久化队列自己重放）。
 
     /**
-     * 压缩触发点归一（轮前预检 / 流内触线 / 手动）：事件 + 日志 + 任务入队一处收口。
-     * 观测写失败绝不阻断主循环。
+     * 压缩触发点归一 → {@link CompactionCoordinator#request}（拆分第六步）。
+     * 薄壳保留只为不动 5 处调用点（pre_check / stream_finish ×2 / provider_413 / manual）；
+     * 去重与入队留痕的实现都在 Coordinator 里。
      */
     private void triggerCompaction(Ctx ctx, String sessionId, String reason, boolean auto, boolean overflow,
                                    Message.Usage usage, long deltaChars, RunState rs) {
-        TokenRatioEstimator est = gauge.ratio(sessionId);
-        long prompt = usage == null ? 0L : usage.promptTokens();
-        long rawExtra = est.estTokens(deltaChars);
-        long extra = est.estDeltaWithMargin(deltaChars);
-        long wm = gauge.watermark(sessionId);
-        int messages = store.workingMemory(sessionId).size();
-        Log l = clog.session(sessionId).with("turn", rs.turn).with("reason", reason);
-        l.info("trigger prompt={} deltaChars={} extra={} estimated={} watermark={} ratio={} messages={} auto={} overflow={}",
-                prompt, deltaChars, extra, prompt + rawExtra, wm, est.ratio(), messages, auto, overflow);
-        try {
-            bus.publish(new Events.CompactionStarted(sessionId, reason, auto, overflow, rs.turn, prompt, wm,
-                    est.ratio(), messages));
-            store.appendEvent(sessionId, "compaction_start",
-                    EngineSupport.obj("reason", reason, "auto", auto, "overflow", overflow, "turn", rs.turn,
-                            "prompt", prompt, "deltaChars", deltaChars, "extra", extra,
-                            "estimated", prompt + rawExtra, "watermark", wm, "ratio", est.ratio(),
-                            "messages", messages));
-        } catch (Exception ignore) {
-        }
-        store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow, reason));
+        compactions.request(ctx, sessionId, reason, auto, overflow, usage, deltaChars, rs.turn);
     }
 
+    /** 任务队列处理 → {@link CompactionCoordinator#drain}（拆分第六步）：含执行前复测与取消检查。 */
     private void handleTasks(Ctx ctx, String sessionId, List<Task> tasks) throws Exception {
-        for (Task t : tasks) {
-            if (t instanceof Task.Compaction c) {
-                runCompaction(ctx, sessionId, c);
-            } else if (t instanceof Task.Subtask st) {
-                Agent sub = Agent.subagent(config.model());
-                String report = runSubagent(ctx, sub, st.prompt(), workDirOf(sessionId), sessionId);
-                // 子智能体报告不是真人说的话，标 SUBAGENT（同样不该占"真人轮"名额）
-                store.appendMessage(sessionId, Message.engineUser(Ids.next(),
-                        String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report), Part.Origin.SUBAGENT));
-            }
-            store.completeTask(sessionId, EngineSupport.taskIdOf(t));
-        }
+        compactions.drain(ctx, sessionId, tasks);
     }
 
-    /**
-     * 摘要轨执行：挂 Compaction span（Tracer 零改动即进 trace JSON）+ 耗时 + 前后消息量事件。
-     * 细节决策（tailBudget/tailStart/headChars）由 harness-context 的专线日志给出，这里不重复。
-     */
-    private void runCompaction(Ctx ctx, String sessionId, Task.Compaction c) throws Exception {
-        String reason = c.reason() == null ? "restart" : c.reason();
-        int before = store.messages(sessionId).size();
-        long beforePrompt = c.taskId() != null && gauge.lastMeasuredUsage(sessionId) != null ? gauge.lastMeasuredUsage(sessionId).promptTokens() : 0L;
-        Ctx cctx = Span.start(ctx, "Compaction");
-        Span cs = cctx.get(Ctx.SPAN_KEY, Span.class);
-        long t0 = System.nanoTime();
-        boolean ok = false;
-        String err = null;
-        try {
-            if (compactionService != null) {
-                compactionService.compact(cctx, sessionId, c); // LLM 语义摘要轨。[F-24]
-            } else {
-                runCompactionMarker(sessionId, c);
-            }
-            ok = true;
-        } catch (Exception e) {
-            err = String.valueOf(e);
-            throw e;
-        } finally {
-            long ms = (System.nanoTime() - t0) / 1_000_000L;
-            int after = store.messages(sessionId).size();
-            int dropped = Math.max(0, before + 2 - after);   // 新增 marker/summary 两条
-            if (cs != null) {
-                cs.attribute("reason", reason);
-                cs.attribute("auto", c.auto());
-                cs.attribute("overflow", c.overflow());
-                cs.attribute("messages_before", before);
-                cs.attribute("messages_after", after);
-                cs.attribute("ok", ok);
-                cs.end();
-            }
-            Log l = clog.session(sessionId).with("reason", reason);
-            if (ok) {
-                l.info("done ms={} messages={}→{} promptBefore={} mode={}", ms, before, after, beforePrompt,
-                        compactionService != null ? "llm-summary" : "marker-only");
-            } else {
-                l.error("failed ms={} mode={} error={}", ms, compactionService != null ? "llm-summary" : "marker-only",
-                        dev.harnessj.log.Redaction.truncate(err, 200));
-            }
-            try {
-                bus.publish(new Events.CompactionFinished(sessionId, reason, ok, ms, beforePrompt, 0L, dropped,
-                        0, err));
-                store.appendEvent(sessionId, "compaction_done",
-                        EngineSupport.obj("reason", reason, "ok", ok, "ms", ms, "messagesBefore", before,
-                                "messagesAfter", after, "promptBefore", beforePrompt,
-                                "droppedApprox", dropped));
-            } catch (Exception ignore) {
-            }
-        }
-    }
-
-    /**
-     * 无摘要服务时的降级：仅落已完成标记 + 续跑提示（机械视图压缩仍每轮生效）。
-     */
-    private void runCompactionMarker(String sessionId, Task.Compaction c) {
-        Message marker = new Message(Ids.next(), Message.Role.USER, null,
-                List.of(new Part.CompactionTask(c.auto(), c.overflow(), true, null)), null, null, false,
-                System.currentTimeMillis());
-        store.appendMessage(sessionId, marker);
-        if (c.auto()) {
-            String contId = Ids.next();
-            store.appendMessage(sessionId, Message.engineUser(contId, EnginePrompts.COMPACT_CONTINUE));
-            recordInjection(sessionId, InjectionEvent.TURN_UNKNOWN, "compaction:continue", null, contId,
-                    EnginePrompts.COMPACT_CONTINUE);
-        }
-    }
+    // runCompaction / runCompactionMarker 已搬至 CompactionCoordinator（拆分第六步）：
+    // 摘要轨执行、span 挂接、前后消息量对账，以及降级 marker。
 
     /**
      * 引擎注入记账：每条注入文案落一条 {@code injection} 事件，使"引擎在本会话写过什么"成为
