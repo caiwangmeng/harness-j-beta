@@ -151,14 +151,50 @@ public final class AgentEngine implements AgentRunner {
      *   <li>未知取值（如 mock 自定义串）非终态，与旧判据 {@code equals(FINISH_STOP)} 行为一致。</li>
      * </ul>
      */
+    /**
+     * 谓词本体已搬至 {@link TurnDecider}（拆分第五步）。这里保留同名薄委托只为让既有调用点
+     * 与 {@code ProviderSeamE2ETest} 的注释指称继续成立，<b>不复制判据</b>：
+     * 影子期比的是"分支组合"（三重条件的合取、截断/溢出的优先级），不是单个谓词——
+     * 把谓词抄两份迟早分叉，那才是真正的风险（§D2 不留同名残留的原则同样适用）。
+     */
     private static boolean isFinishedText(Message m) {
-        String f = m.finishReason();
-        return Message.FINISH_STOP.equals(f) || Message.FINISH_REFUSAL.equals(f);
+        return TurnDecider.isFinishedText(m);
     }
 
-    /** 该收口是否「外力截断」——需要补发而非收工的那一类。 */
+    /** 该收口是否「外力截断」——需要补发而非收工的那一类。实现见 {@link TurnDecider}。 */
     private static boolean isTruncatedFinish(String f) {
-        return Message.FINISH_LENGTH.equals(f) || Message.FINISH_STREAM_TRUNCATED.equals(f);
+        return TurnDecider.isTruncatedFinish(f);
+    }
+
+    /**
+     * S5a 影子对比留痕（拆分评估 §D4 第 5 步）。只在<b>真不一致</b>时打 WARN，正常轮次一条不发
+     * —— 否则每轮一条会把日志刷没（本会话单 run 就有 67 步）。
+     *
+     * <p>刻意<b>不新增事件类型</b>：影子是脚手架，S5b 删内联链后它就该一起消失，
+     * 为一个临时机制开公开事件契约（前端要长期挂 handler、且进 event 表成为回放数据）不划算。
+     *
+     * <p>观测失败绝不影响判定（含 Error）：这是全工程一致的原则 —— 机制自身把主循环打断，
+     * 比它想防的 bug 更糟。
+     */
+    private static void drift(String sessionId, int turn, String shadowKey, String authority) {
+        try {
+            if (shadowKey.equals(authority)) return;
+            log.session(sessionId).with("turn", turn)
+                    .warn("决策漂移 shadow={} authority={}（影子期以 authority 为准；drift 非 0 不得删内联链）",
+                            shadowKey, authority);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** verdict → 可比较的稳定字符串。 */
+    private static String verdictKey(TurnDecider.Verdict v) {
+        if (v instanceof TurnDecider.Verdict.Break b) return "Break:" + b.stopReason();
+        if (v instanceof TurnDecider.Verdict.DrainTasks) return "DrainTasks";
+        if (v instanceof TurnDecider.Verdict.TruncationGaveUp g) return "TruncationGaveUp:" + g.finish();
+        if (v instanceof TurnDecider.Verdict.ResumeTruncated) return "ResumeTruncated";
+        if (v instanceof TurnDecider.Verdict.CompactFirst) return "CompactFirst";
+        if (v instanceof TurnDecider.Verdict.RunTurnAnyway) return "RunTurnAnyway";
+        return "RunTurn";
     }
 
 
@@ -316,10 +352,34 @@ public final class AgentEngine implements AgentRunner {
                     continue;
                 }
 
-                // 三重退出条件。[OC prompt.ts:1111-1130]
-                if (lastAssistant != null && !lastAssistant.hasUnresolvedTools()
+                // ===== S5a 影子判定（拆分评估 §D4 第 5 步）=====
+                // 放在任务分支<b>之后</b>：此刻 tasks 必为空，可直接复用（少一次 peekTasks 的 DB 读）。
+                // overWatermark 传 false：预检快照要到截断分支之后才算（且带 logOverflowCheck 副作用，
+                // 位置不能挪）。这不影响本步的比较面 —— CompactFirst / RunTurn 都不 break。
+                // 权威仍是内联链。本步按约定<b>只覆盖退出判定这一条路径</b>（§D4），比较维度取
+                // "Decider 是否判 Break" vs "内联三重条件是否命中"，<b>双向</b>都测：
+                // 只在一边比会漏掉"Decider 误判退出"这个更危险的方向（该继续时 break 掉，工具结果永不喂回）。
+                // 不比 TruncationGaveUp：内联链此刻还没算截断分支，比了必假阳性。
+                //
+                // ⚠ S5b 切换时的坑（实测样本里真出现过 1 次 TruncationGaveUp:length）：
+                // TruncationGaveUp 在真实 loop 里<b>是要 break 的</b>（按截断终止），但它不是 Break 的
+                // 实例 —— 届时比较/分派必须按"是否终止本轮"归类，不能简单 instanceof Break，
+                // 否则"截断补发到顶"会被当成继续跑，一路烧到 safety_cap。
+                boolean innerNatural = lastAssistant != null && !lastAssistant.hasUnresolvedTools()
                         && (lastUser == null || lastAssistant.id().compareTo(lastUser.id()) > 0)
-                        && isFinishedText(lastAssistant)) {
+                        && isFinishedText(lastAssistant);
+                TurnDecider.Verdict shadow = TurnDecider.decide(new TurnDecider.RoundFacts(
+                        turn, false, lastAssistant, lastUser,
+                        rs.lastFinish != null ? rs.lastFinish
+                                : (lastAssistant == null ? null : lastAssistant.finishReason()),
+                        rs.truncationResumes, false, config.compaction().auto()));
+                if (innerNatural != (shadow instanceof TurnDecider.Verdict.Break)) {
+                    drift(sessionId, turn, verdictKey(shadow), innerNatural ? "Break:natural" : "不退出");
+                }
+                // ===== 影子判定结束，以下全部是既有内联链（S5b 才删）=====
+
+                // 三重退出条件。[OC prompt.ts:1111-1130]
+                if (innerNatural) {
                     stopReason = EngineDefaults.DEF_STOP_NATURAL;
                     break;
                 }
