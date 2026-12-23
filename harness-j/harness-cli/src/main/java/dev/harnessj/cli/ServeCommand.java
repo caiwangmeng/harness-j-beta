@@ -1079,6 +1079,9 @@ public final class ServeCommand {
             // 所以由这里负责收尾（bindings 在未启用飞书时是空表，调它安全无副作用）。
             int freed = im == null ? 0 : im.forgetSession(sid);
             if (freed > 0) log.info("会话已删除，同步摘掉 {} 条 IM 绑定 sid={}", freed, sid);
+            // 引擎侧的会话级计量缓存同步收尾（拆分评估 §D1③）：tokenRatios/limitOverrides 两个
+            // per-session 缓存的生命周期 == 会话，删除是唯一清理点（limitOverrides 无真源，不钩就攒）。
+            app.engine().onSessionDeleted(sid);
             // imFreed 只在真摘掉东西时才输出：未启用飞书时它恒为 0，多这一个字段就会让
             // /api/delete 的响应与接入飞书之前不再是逐字节一致（那是"可摘除"的验收试金石）。
             json(ex, 200, "{\"deleted\":" + app.store().deleteSession(sid) + ",\"session\":\"" + esc(sid)

@@ -490,8 +490,10 @@ public final class Main {
         }
         Assemble.App app = Assemble.build(o.toAssemble());
         try {
-            System.out.println(app.store().deleteSession(o.session)
-                    ? "已删除会话 " + o.session : "会话不存在 " + o.session);
+            boolean ok = app.store().deleteSession(o.session);
+            // 与 ServeCommand /api/delete 同口径：删除即收尾引擎侧的会话级计量缓存（§D1③）。
+            app.engine().onSessionDeleted(o.session);
+            System.out.println(ok ? "已删除会话 " + o.session : "会话不存在 " + o.session);
         } finally {
             app.onClose().run();
         }

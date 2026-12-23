@@ -58,19 +58,20 @@ final class WindowGauge {
     private static final Log clog = Logs.get("dev.harnessj.compaction");
 
     /**
-     * 复测三态（拍板① 定稿）。
+     * 复测三态（拍板① 定稿；2026-12-23 随 measureNow 口径纠偏修订）。
      *
-     * <p>{@link #UNKNOWN} 的语义<b>不是"没超"</b>，也绝不能映射成"跳过压缩"：
-     * {@code HistoryView.anchorOf} 依赖"带实测 usage 的 assistant"，刚重启、或压缩刚插入
-     * usage=null 的摘要 marker 时都会测不到基线。此时按 {@code UNKNOWN ⇒ 保守放行压缩}
-     * 处理（{@code stale()==false}）—— 宁可多压一次，不可悄悄丢掉一次合法压缩。
+     * <p>{@link #UNKNOWN} 的语义<b>不是"没超"</b>，也绝不能映射成"跳过压缩"。
+     * 触发条件只剩一种：<b>窗口未声明</b>（usableBase=0 → 水位=MAX → known=false）。
+     * "无实测锚点"不再是 UNKNOWN —— 那和主循环预检一样走整段密度估算（见
+     * {@link WindowGauge#measureNow}）。UNKNOWN 一律按 {@code stale()==false} 保守放行
+     * —— 宁可多压一次，不可悄悄丢掉一次合法压缩。
      */
     enum GaugeState {
         /** 触线：仍需压缩。 */
         OVER,
         /** 已回落到水位以下。 */
         UNDER,
-        /** 无可信实测基线，判不了 —— 调用方须按"放行"处理。 */
+        /** 窗口未声明（usableBase=0，水位无从算起），判不了 —— 调用方须按"放行"处理。 */
         UNKNOWN;
 
         /** 压缩复测：只有明确 UNDER 才算 stale。UNKNOWN 一律放行（见 {@link #UNKNOWN}）。 */
@@ -208,20 +209,35 @@ final class WindowGauge {
      * {@code buildHistory → HistoryView.normalize} 那条链的产物 —— 与真正发给 provider 的
      * body 同源。口径一分家，复测结论就失去意义，seq 水位也救不回来。
      *
+     * <p><b>判定规则与主循环预检（{@code loop} 的 pre_check 分支）逐字同规则</b>
+     * （拍板① 第 1 条；2026-12-23 纠偏）：
+     * <ul>
+     *   <li>有锚点 → {@code deltaSince(body, anchor)}；</li>
+     *   <li>无锚点 → <b>不是"判不了"</b>，而是与预检一样整段（含 tools）按密度估：
+     *       估算值由调用方算好经 {@code fallbackDeltaChars} 传入（Gauge 不读 registry，§D3 收口规矩）。
+     *       早期版本在这里直接返回 UNKNOWN，导致"刚重启 + 历史其实很短"时白白执行一次 LLM 摘要，
+     *       且与预检/发送两处口径分家 —— 已修正，别再改回去；</li>
+     *   <li>真正的 UNKNOWN 只剩一种：<b>窗口未声明</b>（limit 无 context/input，usableBase=0 →
+     *       水位=Long.MAX_VALUE，known=false）。此时"没超"不可信，按放行压缩处理
+     *       （{@code staleToCompact()==false}，宁可多压一次）。</li>
+     * </ul>
+     *
      * <p>之所以复测有效：它是<b>从当前工作内存重估</b>（{@code ratio()} × 现有 body 文本量），
      * 不是缓存的"已用值"；前一次压缩的 prune 把历史砍掉后 body 文本量随之下降，
      * 这里立刻测到回落 → 判 UNDER → 后续同类 pending 压缩可被 skip。
      *
-     * @param anchorMsg 由调用方用 {@link HistoryView#anchorOf} 在同一 body 上取得（保证同视图）。
-     *                  传<b>消息</b>而非 usage：增量要按锚点之后的内容算（{@code deltaSince}），
-     *                  只有 Message 才带 id/顺序信息。
+     * @param anchorMsg          由调用方用 {@link HistoryView#anchorOf} 在同一 body 上取得（保证同视图）。
+     *                           传<b>消息</b>而非 usage：增量要按锚点之后的内容算（{@code deltaSince}），
+     *                           只有 Message 才带 id/顺序信息。
+     * @param fallbackDeltaChars anchorMsg==null 时的整段估算（与预检同式：
+     *                           {@code PromptSizer.measure(body, visibleTools()).total()}）
      */
-    GaugeState measureNow(String sessionId, List<Message> body, Message anchorMsg) {
-        if (anchorMsg == null) return GaugeState.UNKNOWN;   // 无可信基线：判不了，交调用方保守放行
-        long deltaChars = PromptSizer.deltaSince(body, anchorMsg);
-        ContextMeter.Snapshot snap = ContextMeter.measure(anchorMsg.usage(), deltaChars, ratio(sessionId),
-                limit(sessionId), config.compaction().reservedTokens(), config.compaction().threshold(),
-                body.size());
+    GaugeState measureNow(String sessionId, List<Message> body, Message anchorMsg, long fallbackDeltaChars) {
+        long deltaChars = anchorMsg == null ? fallbackDeltaChars : PromptSizer.deltaSince(body, anchorMsg);
+        ContextMeter.Snapshot snap = ContextMeter.measure(anchorMsg == null ? null : anchorMsg.usage(),
+                deltaChars, ratio(sessionId), limit(sessionId), config.compaction().reservedTokens(),
+                config.compaction().threshold(), body.size());
+        if (!snap.known()) return GaugeState.UNKNOWN;   // 窗口未声明：判不了，交调用方保守放行
         return snap.overWatermark() ? GaugeState.OVER : GaugeState.UNDER;
     }
 

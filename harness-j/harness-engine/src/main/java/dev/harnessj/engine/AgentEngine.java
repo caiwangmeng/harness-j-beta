@@ -925,6 +925,21 @@ public final class AgentEngine implements AgentRunner {
     }
 
     /**
+     * 会话被删除时的缓存收尾（拆分评估 §D1③）。<b>仅供删除会话的路径调用</b>
+     * （CLI {@code harness delete} / Web {@code /api/delete}），不要在 run 边界调用。
+     *
+     * <p>为什么挂在删除而不是 run 结束：{@code tokenRatios} 的真源在 store、跨 run 复用，
+     * run 结束即清等于废掉"重启不回落冷启动"（拍板②）；而 {@code limitOverrides} 无真源，
+     * 会话删除是它唯一的清理点——不清就是纯泄漏。两者都在本方法里 evict，语义一致、理由相反。
+     *
+     * <p>刻意不提供通用的 {@code evictSession} public API：清理时机是引擎内部不变式
+     * （"evict 时机 == 会话生命周期"），开成通用入口就会有人往 run 边界上挂。
+     */
+    public void onSessionDeleted(String sessionId) {
+        gauge.evict(sessionId);
+    }
+
+    /**
      * 手动压缩（CLI {@code /compact} / {@code harness compact}）：插入一条非 auto 的压缩任务并就地执行摘要轨。
      * 与 auto=false 解耦——配置关掉自动压缩时，手动入口仍可用。
      */
