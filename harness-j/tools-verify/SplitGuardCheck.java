@@ -122,8 +122,88 @@ public class SplitGuardCheck {
         }
         ok(runStateSeparate, "RunState 是独立类型（非 AgentEngine 内联类）");
 
+        // ④ 影子脚手架的"到期日" —— 防两种腐化，缺一种都不算护栏
+        //
+        // (a) 只加"脚手架存在就 FAIL"的话，在 S5a 阶段（就是现在）会立刻变红，
+        //     于是大家习惯它的红，等真该修的时候这条已经被无视了 —— 等于没有检查。
+        //     所以用一个显式标志表达"脚手架此刻是合法的"，把到期时点变成<b>一次代码改动</b>：
+        //     想做 S5b 的人必须先把它翻成 true，翻了之后只要内联链还在就报警。
+        //     "临时"这件事由此获得可执行的定义，而不是靠注释里一句"S5b 才删"。
+        // (b) 反向也要查：TurnDecider 若不再被 AgentEngine 调用，说明影子期结束但代码没收尾，
+        //     或被整体绕过 —— 那 16 条 TurnDeciderTest 就在测一段没有生产调用点的死逻辑。
+        String code = null;
+        try {
+            java.nio.file.Path src = engineSource();
+            if (src != null) code = java.nio.file.Files.readString(src);
+        } catch (Exception e) {
+            System.out.println("  SKIP 影子检测（读源码失败：" + e + "）");
+        }
+        if (code == null) {
+            // 找不到源码时必须 SKIP 而不是判 FAIL：两个标志默认 false 会让下面每条都必然变红，
+            // 一个"因为工作目录不对而报警"的自检，和大家习惯的常红噪音没有区别。
+            System.out.println("  SKIP 影子检测（找不到 AgentEngine.java，请在 harness-j 目录下运行）");
+        } else {
+            boolean inlineGateAlive = code.contains("!lastAssistant.hasUnresolvedTools()")
+                    && code.contains("innerNatural");   // 三重退出的内联写法是否还在
+            boolean shadowAlive = code.contains("TurnDecider.decide(")
+                    && code.contains("drift(sessionId"); // 影子脚手架是否还在
+            if (!S5B_DONE) {
+                ok(shadowAlive && inlineGateAlive,
+                        "S5a 影子期成立：内联链与 TurnDecider <b>并存</b>（内联=权威，Decider=被比较）"
+                                + " [shadow=" + shadowAlive + " inline=" + inlineGateAlive + "]");
+            } else {
+                // 消息按结果分支写：ok() 会同时用于 PASS/FAIL 两种前缀，
+                // 首版把失败语气（"但…仍在"）写死在消息里，通过时读起来自相矛盾，
+                // 排查时会让人误以为已经红了。
+                ok(!inlineGateAlive, inlineGateAlive
+                        ? "内联三重退出链仍在，但 S5B_DONE=true 已声明切换完成（删内联链 + drift/verdictKey + 本标志）"
+                        : "S5b 已切换：内联三重退出链已删除");
+                ok(!shadowAlive, shadowAlive
+                        ? "S5B_DONE=true 但影子脚手架仍在（drift/verdictKey 应随内联链一起删）"
+                        : "S5b 已切换：影子脚手架已删除");
+            }
+        }
+        // 切换完成与否都适用：Decider 必须真在被使用，否则它就是另一个没人调的抽象层。
+        // 首版这里写成"AgentEngine 有 drift/verdictKey 方法 || S5B_DONE"，被负向验证否掉了：
+        // S5B_DONE=true 时它短路成恒 PASS，而那恰恰是最该发现"脚手架被整个删掉、连 Decider 调用
+        // 一起删没"的时点。改成源码里是否还引用 TurnDecider —— S5a（影子）与 S5b（分派）两阶段都成立。
+        if (code != null) {
+            ok(code.contains("TurnDecider."), "AgentEngine 仍在使用 TurnDecider（不是无主的抽象层）");
+        }
+
         System.out.println(fail == 0 ? "\nSPLIT-GUARD OK" : "\nSPLIT-GUARD FAIL=" + fail);
         if (fail > 0) System.exit(1);
+    }
+
+    /**
+     * S5b 是否已完成。<b>这是影子模式的到期开关。</b>
+     *
+     * <p>当前为 {@code false}：主循环里的三重退出判定仍是内联写法（权威），{@code TurnDecider}
+     * 只在影子比较中被调用。做完 S5b（删内联链、改 {@code switch(shadow)} 分派）时把它翻成
+     * {@code true}，本检查随即开始要求脚手架一起删除。
+     *
+     * <p>翻之前必须满足：真机评测会话跑满一轮且 {@code 决策漂移} 日志为 0（不是只有单测的 0，
+     * 见拆分评估 §D4 第 5 步）；且注意 {@code TruncationGaveUp} 在真实 loop 里要 break 但不是
+     * {@code Verdict.Break} 实例 —— 分派必须按"是否终止本轮"归类（该坑已写在 AgentEngine 注释里）。
+     */
+    static final boolean S5B_DONE = false;
+
+    /**
+     * 定位 AgentEngine 源码。支持两种工作目录：monorepo 根（{@code harness-j/} 下）与
+     * 模块根（{@code harness-engine/} 下）—— 与 {@code SplitGuardCheck} 其余检查一样，
+     * 找不到就返回 null 由调用方 SKIP，<b>不能</b>默认成 false 再判 FAIL。
+     */
+    private static java.nio.file.Path engineSource() {
+        String[] cands = {
+                "harness-engine/src/main/java/dev/harnessj/engine/AgentEngine.java",
+                "src/main/java/dev/harnessj/engine/AgentEngine.java",
+                "../harness-engine/src/main/java/dev/harnessj/engine/AgentEngine.java",
+        };
+        for (String c : cands) {
+            java.nio.file.Path p = java.nio.file.Path.of(c);
+            if (java.nio.file.Files.exists(p)) return p;
+        }
+        return null;
     }
 
     private static boolean refsEngine(Class<?> t) {
