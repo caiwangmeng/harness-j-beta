@@ -13,7 +13,6 @@ import dev.harnessj.ctx.Ctx;
 import dev.harnessj.ctx.Span;
 import dev.harnessj.event.EventBus;
 import dev.harnessj.event.Events;
-import dev.harnessj.llm.HistoryFlattener;
 import dev.harnessj.log.Log;
 import dev.harnessj.log.Logs;
 import dev.harnessj.llm.LlmClient;
@@ -34,7 +33,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -87,10 +85,9 @@ public final class AgentEngine implements AgentRunner {
     private final EventBus bus;
     private final SnapshotHook snapshots;
     private final SummaryCompactor.CompactionService compactionService;
-    /** 动态 Tokenizer 累计态：per-session 两个 double，真源在 store，此处只是缓存视图。 */
-    private final Map<String, TokenRatioEstimator> tokenRatios = new ConcurrentHashMap<>();
-    /** per-session 窗口实测回落（CTX-04）：provider 报溢出后下调声明 context， serve 多会话共用引擎须按会话隔离。 */
-    private final Map<String, ModelLimit> limitOverrides = new ConcurrentHashMap<>();
+    /** 动态 Tokenizer 累计态 + per-session 窗口回落：两个缓存都在 Gauge 内（拆分第四步）。
+     *  子引擎必须复用同一实例，否则父会话的窗口回落/密度采样对子会话失效——见 {@link WindowGauge} 类注释。 */
+    private final WindowGauge gauge;
 
     public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
@@ -102,6 +99,20 @@ public final class AgentEngine implements AgentRunner {
                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
                        EngineConfig config, SnapshotHook snapshots,
                        SummaryCompactor.CompactionService compactionService) {
+        this(llm, registry, store, permission, approvals, bus, config, snapshots, compactionService, null);
+    }
+
+    /**
+     * 子引擎装配入口（{@link #runSubagent} 专用）：把父引擎的 {@link WindowGauge} 传下来共享。
+     *
+     * <p>{@code sharedGauge} 为 null 即全新实例（对外构造器的路径，每次装配一个）。
+     * 不共享会静默丢两件事：provider 报溢出后的窗口回落（CTX-04）与动态密度采样，
+     * 二者都靠"同会话跨 run/跨父子会话连续"才有意义。
+     */
+    private AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
+                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
+                        EngineConfig config, SnapshotHook snapshots,
+                        SummaryCompactor.CompactionService compactionService, WindowGauge sharedGauge) {
         this.llm = llm;
         this.registry = registry;
         this.store = store;
@@ -113,25 +124,14 @@ public final class AgentEngine implements AgentRunner {
         this.config = config;
         this.snapshots = snapshots;
         this.compactionService = compactionService;
+        this.gauge = sharedGauge != null ? sharedGauge : new WindowGauge(store, bus, config);
     }
 
-    private static String extractCommand(String argsJson) {
-        try {
-            var node = dev.harnessj.tool.ToolRegistry.mapper()
-                    .readTree(argsJson == null || argsJson.isBlank() ? "{}" : argsJson);
-            return node.path("command").asText(argsJson == null ? "" : argsJson);
-        } catch (Exception e) {
-            return argsJson == null ? "" : argsJson;
-        }
-    }
 
     // ------------------------------------------------------------------
     //  public entry
     // ------------------------------------------------------------------
 
-    private static String taskIdOf(Task t) {
-        return t instanceof Task.Compaction c ? c.taskId() : ((Task.Subtask) t).taskId();
-    }
 
     /**
      * 该 assistant 回合是否算「模型自己把话讲完了」（终态）。
@@ -161,49 +161,21 @@ public final class AgentEngine implements AgentRunner {
         return Message.FINISH_LENGTH.equals(f) || Message.FINISH_STREAM_TRUNCATED.equals(f);
     }
 
-    private static int countToolPrefix(List<Part> ps) {
-        int i = 0;
-        for (Part p : ps) {
-            if (p instanceof Part.Reasoning) i++;
-            else break;
-        }
-        return i;
-    }
 
     // ------------------------------------------------------------------
     //  main loop
     // ------------------------------------------------------------------
 
-    private static String preview(String s) {
-        if (s == null) return "";
-        int max = EngineDefaults.DEF_PREVIEW_CHARS;
-        return s.length() <= max ? s : s.substring(0, max) + "…";
-    }
 
     // ------------------------------------------------------------------
     //  one LLM round: stream → parts → tools
     // ------------------------------------------------------------------
 
-    private static Message last(List<Message> msgs, Message.Role role) {
-        Message found = null;
-        for (Message m : msgs) {
-            if (m.role() == role && (found == null || m.id().compareTo(found.id()) > 0)) found = m;
-        }
-        return found;
-    }
 
     // ------------------------------------------------------------------
     //  tool execution (Fork-Join)
     // ------------------------------------------------------------------
 
-    private static Message lastNonObservation(List<Message> msgs, Message.Role role) {
-        Message found = null;
-        for (Message m : msgs) {
-            if (m.role() == role && !m.isObservation() && (found == null || m.id().compareTo(found.id()) > 0))
-                found = m;
-        }
-        return found;
-    }
 
     public RunResult run(Ctx ctx, String sessionId, String userText) {
         return run(ctx, sessionId, userText, null);
@@ -273,17 +245,11 @@ public final class AgentEngine implements AgentRunner {
     private void autoTitleFromFirstMessage(String sessionId, String userText) {
         store.session(sessionId).ifPresent(s -> {
             if (!StoreDefaults.DEF_SESSION_TITLE.equals(s.title())) return;
-            String derived = derivedTitle(userText);
+            String derived = EngineSupport.derivedTitle(userText);
             if (!derived.isEmpty()) store.setTitle(sessionId, derived);
         });
     }
 
-    static String derivedTitle(String text) {
-        if (text == null) return "";
-        String oneLine = text.strip().replaceAll("\\s+", " ");
-        if (oneLine.length() > 40) oneLine = oneLine.substring(0, 40).stripTrailing() + "…";
-        return oneLine;
-    }
 
     @Override
     public String runSubagent(Ctx ctx, Agent sub, String taskPrompt, Path workDir, String parentSessionId) {
@@ -298,8 +264,18 @@ public final class AgentEngine implements AgentRunner {
                 workDir, sub.enableThinking(), sub.planMode(), sub.maxTurns(), config.approvalTimeoutMs(), false,
                 config.compaction());   // 压缩策略继承父会话
         AgentEngine subEngine = new AgentEngine(llm, subRegistry(), store, derivePermission(),
-                approvals, bus, subCfg);
-        subEngine.run(ctx, sid, taskPrompt);
+                approvals, bus, subCfg, SnapshotHook.noop(), null, gauge);
+        // 父子计量"独立"但缓存"同源"：下面两个分量都是父 config 的同一引用，故 Gauge 内按父 config
+        // 算 limit/watermark 与按子 config 算完全等价（子只在 model/thinking/maxTurns 上不同，Gauge 不读它们）。
+        try {
+            subEngine.run(ctx, sid, taskPrompt);
+        } finally {
+            // 子会话的计量缓存必须回收（拆分评估 §D1③）：sub-* 会话全工程没有删除路径，
+            // 不清就是每次 task 调用永久留下 ratio + limit 两条泄漏。
+            // 这里能用 finally 是因为"子会话生命周期 == 本次子 run"这一等式成立；
+            // 父会话不适用（跨 run 复用），其清理只挂在会话删除上 —— 别照抄。
+            gauge.evict(sid);
+        }
         // 子智能体的模型用量回计父会话（token 是 API 回传的真实消耗，父会话计量保持单调增）。
         store.session(sid).ifPresent(sm -> {
             if (parentSessionId != null && !parentSessionId.equals(sid)) {
@@ -330,8 +306,8 @@ public final class AgentEngine implements AgentRunner {
                     break;
                 }
                 List<Message> history = buildHistory(sessionId);
-                Message lastAssistant = last(history, Message.Role.ASSISTANT);
-                Message lastUser = lastNonObservation(history, Message.Role.USER);
+                Message lastAssistant = HistoryView.last(history, Message.Role.ASSISTANT);
+                Message lastUser = HistoryView.lastNonObservation(history, Message.Role.USER);
 
                 // 任务队列优先（compaction/subtask 是持久化任务消息）。[OC prompt.ts:1144]
                 List<Task> tasks = store.peekTasks(sessionId);
@@ -367,7 +343,7 @@ public final class AgentEngine implements AgentRunner {
                                 .warn("截断收口但补发已达上限，按截断终止 finish={} 已补发={} 次",
                                         effFinish, rs.truncationResumes);
                         store.appendEvent(sessionId, "truncation_giveup",
-                                obj("turn", turn, "finish", effFinish,
+                                EngineSupport.obj("turn", turn, "finish", effFinish,
                                         "resumes", rs.truncationResumes));
                         break;
                     }
@@ -377,7 +353,7 @@ public final class AgentEngine implements AgentRunner {
                                     rs.truncationResumes, EngineDefaults.DEF_TRUNCATION_RESUME_LIMIT,
                                     effFinish);
                     store.appendEvent(sessionId, "truncation_resume",
-                            obj("turn", turn, "finish", effFinish,
+                            EngineSupport.obj("turn", turn, "finish", effFinish,
                                     "attempt", rs.truncationResumes));
                     // 不 break：落到下面的真实轮次，重发请求让模型接着把没写完的写完。
                 }
@@ -385,16 +361,16 @@ public final class AgentEngine implements AgentRunner {
                 // 溢出预检（发送前）：判定与观测同源（CTX-01/18）——锚点走 usageAnchor（与观测侧同规则），
                 // 无实测锚点时整段（含 tools）按密度估并收紧余量，不再"usage 缺失即哑火"。
                 // 增量与真实 body 同源：在规范化视图上计量（已 prune 的旧 observation 按占位符计）。
-                List<Message> preBody = HistoryFlattener.normalize(history);
-                Message anchor = usageAnchor(preBody);
+                List<Message> preBody = HistoryView.normalize(history);
+                Message anchor = HistoryView.anchorOf(preBody);
                 long deltaChars = anchor == null
                         ? PromptSizer.measure(preBody, visibleTools()).total()
                         : PromptSizer.deltaSince(preBody, anchor);
                 ContextMeter.Snapshot snap = ContextMeter.measure(anchor == null ? null : anchor.usage(),
-                        deltaChars, ratioOf(sessionId), limitFor(sessionId), config.compaction().reservedTokens(),
+                        deltaChars, gauge.ratio(sessionId), gauge.limit(sessionId), config.compaction().reservedTokens(),
                         config.compaction().threshold(), preBody.size());
                 if (snap.overWatermark()) {
-                    logOverflowCheck(sessionId, snap, turn);
+                    gauge.logOverflowCheck(sessionId, snap, turn);
                     if (!config.compaction().auto()) {
                         // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
                         if (!rs.autoOffWarned) {
@@ -406,7 +382,7 @@ public final class AgentEngine implements AgentRunner {
                             bus.publish(new Events.ErrorOccurred(sessionId, "compaction",
                                     "上下文已溢出但 compaction.auto=false：可用 /compact 手动压缩"));
                             store.appendEvent(sessionId, "compaction_skip",
-                                    obj("reason", "auto_off", "turn", turn, "watermark", snap.watermark()));
+                                    EngineSupport.obj("reason", "auto_off", "turn", turn, "watermark", snap.watermark()));
                         }
                     } else {
                         triggerCompaction(ctx, sessionId, "pre_check", true, false,
@@ -449,10 +425,10 @@ public final class AgentEngine implements AgentRunner {
                     if (ts != null) ts.end();
                     if (config.compaction().auto() && rs.overflowRecoveries < EngineDefaults.DEF_OVERFLOW_RECOVERY_LIMIT) {
                         rs.overflowRecoveries++;
-                        onProviderOverflow(sessionId);
+                        gauge.onProviderOverflow(sessionId);
                         clog.session(sessionId).with("turn", turn)
                                 .warn("provider 报上下文溢出，转压缩路径 recovery={}", rs.overflowRecoveries);
-                        triggerCompaction(ctx, sessionId, "provider_413", true, true, lastUsage(sessionId), 0L, rs);
+                        triggerCompaction(ctx, sessionId, "provider_413", true, true, gauge.lastMeasuredUsage(sessionId), 0L, rs);
                         continue;
                     }
                     throw coe;
@@ -494,7 +470,7 @@ public final class AgentEngine implements AgentRunner {
         if (compactionService != null && config.compaction().prune()) {
             try {
                 // prune 保护区走 usable 比例（与摘要/视图轨同基数），跳过最近 N 轮与视图轨对齐（P1-3/4）。
-                SummaryCompactor.prune(store, sessionId, config.compaction().pruneProtect(limitFor(sessionId)),
+                SummaryCompactor.prune(store, sessionId, config.compaction().pruneProtect(gauge.limit(sessionId)),
                         config.compaction().viewProtectTurns());
             } catch (Exception e) {
                 clog.session(sessionId).warn(e, "prune 轨失败（不影响主流程）");
@@ -517,13 +493,13 @@ public final class AgentEngine implements AgentRunner {
         // 与 provider body 同源：先规范化（prune 占位/孤儿剔除/中断合成——与两个 Provider 内部
         // 再跑一遍等价，此步幂等），再计量与发送。分母若按未规范化的全文计，prune 过的长会话
         // 会系统性虚大 → ratio 被压向钳制下限 → 增量漏判（危险方向）。
-        List<Message> body = HistoryFlattener.normalize(history);
+        List<Message> body = HistoryView.normalize(history);
         PromptSizer.Budget budget = PromptSizer.measure(body, tools);
-        publishBudget(sessionId, budget, body.size(), ratioOf(sessionId));
+        gauge.publishBudget(sessionId, budget, body.size(), gauge.ratio(sessionId));
         // 上下文快照（发请求前）：锚点=最后一条带实测 usage 的 assistant，其后新增按动态密度补齐；
         // 没有任何实测基线（首轮/恢复未跑过）则整段 body 按密度估，快照标 estimated 供页面打「~」。
-        Message anchor = usageAnchor(body);
-        emitContextWindow(ctx, sessionId, "pre_request", rs.turn, anchor == null ? null : anchor.usage(),
+        Message anchor = HistoryView.anchorOf(body);
+        gauge.emit(ctx, sessionId, "pre_request", rs.turn, anchor == null ? null : anchor.usage(),
                 anchor == null ? budget.total() : PromptSizer.deltaSince(body, anchor), body.size());
         List<Call> calls = new ArrayList<>();
         // provider 报的收口原值（P0-1B）。null=该 provider 没发 Finish 事件（如 mock 脚本缺尾），
@@ -585,7 +561,7 @@ public final class AgentEngine implements AgentRunner {
                                 new Part.ToolState.Running(System.currentTimeMillis())));
                     }
                     calls.add(new Call(tcr.callId(), tcr.name(), args));
-                    bus.publish(new Events.ToolCallStarted(sessionId, tcr.callId(), tcr.name(), preview(args)));
+                    bus.publish(new Events.ToolCallStarted(sessionId, tcr.callId(), tcr.name(), EngineSupport.preview(args)));
                 }
                 case LlmEvent.StepFinish sf -> usageRef.set(sf.usage());
                 case LlmEvent.Finish f -> {
@@ -595,7 +571,7 @@ public final class AgentEngine implements AgentRunner {
                     if (f.usage() != null) usageRef.set(f.usage());
                     // 流内触发点语义：本轮请求的 prompt 实测值自己贴线 → "已溢出"（overflow=true）。
                     // "P 未过线但下一轮会过"的投影归发送前预检负责（下一轮循环顶必在再发请求前执行，无漏判窗口）。
-                    ModelLimit fl = limitFor(sessionId);
+                    ModelLimit fl = gauge.limit(sessionId);
                     needsCompaction.set(config.compaction().auto() && Overflow.isOverflow(f.usage(),
                             fl, fl.maxOutputTokens(), config.compaction().reservedTokens(),
                             0L, config.compaction().threshold()));
@@ -606,12 +582,12 @@ public final class AgentEngine implements AgentRunner {
 
         // 采样（每个 LLM step 一次，粒度=本次请求）：分子=真实 prompt tokens，分母=写进 body 的文本量。
         // 无效样本由估算器内部跳过；有效则落 session meta，重启不回落冷启动。
-        sampleRatio(sessionId, budget.total(), usageRef.get());
+        gauge.sample(sessionId, budget.total(), usageRef.get());
 
         // 组装本 assistant 消息 parts（顺序：推理 → 文本 → 工具 → StepFinish 结算）。
         if (!reasonBuf.isEmpty()) newParts.add(0, new Part.Reasoning(reasonBuf.toString(), 0, 0));
         if (!textBuf.isEmpty())
-            newParts.add(thinking ? 0 : countToolPrefix(newParts), new Part.Text(textBuf.toString(), false));
+            newParts.add(thinking ? 0 : EngineSupport.countToolPrefix(newParts), new Part.Text(textBuf.toString(), false));
         if (!thinking) newParts.add(new Part.StepFinish(usageRef.get(), snapHash));
         // 关键节点补齐（详细设计 §7.2 的 attr 清单）：快照 hash 与中断标记直接进 trace。
         Span stepSpan = ctx.get(Ctx.SPAN_KEY, Span.class);
@@ -644,7 +620,7 @@ public final class AgentEngine implements AgentRunner {
         // provider 没回 usage 时不发帧——pre_request 那帧的整段估算仍是更可信的当前值。
         Message.Usage measured = usageRef.get();
         if (measured != null) {
-            emitContextWindow(ctx, sessionId, "measured", rs.turn, measured,
+            gauge.emit(ctx, sessionId, "measured", rs.turn, measured,
                     PromptSizer.messageChars(done), body.size());
         }
 
@@ -713,7 +689,7 @@ public final class AgentEngine implements AgentRunner {
             } else if (engineHint != null) {
                 recordInjection(sessionId, rs.turn, "recovery", c.name, obsId, engineHint);
             }
-            bus.publish(new Events.ToolCallDone(sessionId, c.callId(), c.name, out.isError(), preview(out.output()), false));
+            bus.publish(new Events.ToolCallDone(sessionId, c.callId(), c.name, out.isError(), EngineSupport.preview(out.output()), false));
             // 死循环探测：先写结果、后注入提醒。[JC F-15]
             // 必须兜 Throwable：这行在 observation 回填循环里，抛出 Error 会让后续
             // 调用只剩「有 tool_use 无 tool_result」的半截历史（实测曾因此把整轮 run 打断）。
@@ -738,7 +714,7 @@ public final class AgentEngine implements AgentRunner {
         Span sp = toolCtx.get(Ctx.SPAN_KEY, Span.class);
         if (sp != null) {
             sp.attribute("tool", c.name);
-            sp.attribute("args", preview(c.args));
+            sp.attribute("args", EngineSupport.preview(c.args));
         }
         try {
             // ① 空转拦停：执行前查历史——若同一调用已被证明「同参数 + 同输出」重复到阈值，
@@ -798,7 +774,7 @@ public final class AgentEngine implements AgentRunner {
             // ② 权限决策：bash 走拆链 + arity；其余按工具键。工具内部可再细粒度 ask。
             BaseTool.AskGateway ask = (tool, resource) -> gateFor(ctx, sessionId, c.callId, tool, resource, rs);
             if ("bash".equals(c.name)) {
-                String cmd = extractCommand(c.args);
+                String cmd = EngineSupport.extractCommand(c.args);
                 Rule.Decision d = permission.decideCommand(cmd);
                 if (d.action() == Rule.Action.DENY) {
                     rs.blocked = !config.continueLoopOnDeny();
@@ -843,62 +819,8 @@ public final class AgentEngine implements AgentRunner {
         }
     }
 
-    /**
-     * prompt 三段体积（字符）+ 当前动态密度（无余量原值）→ 事件 + event 表，供"该砍哪块"排障。
-     */
-    private void publishBudget(String sessionId, PromptSizer.Budget b, int messages, TokenRatioEstimator est) {
-        try {
-            double ratio = est.ratio();
-            Events.PromptBudget e = new Events.PromptBudget(sessionId, b.system(), b.tools(), b.history(),
-                    messages, ratio);
-            bus.publish(e);
-            store.appendEvent(sessionId, "prompt_budget", "{\"system\":" + b.system() + ",\"tools\":" + b.tools()
-                    + ",\"history\":" + b.history() + ",\"messages\":" + messages + ",\"ratio\":" + ratio + "}");
-        } catch (Exception ignore) {
-            // 观测失败绝不阻断主循环
-        }
-    }
-
-    /**
-     * 溢出预检留痕（CTX-01/14）：判定与观测同源的快照落 {@code overflow_check} 事件 + 专线日志，
-     * 含基线/增量/余量/水位与是否触线，便于复盘"为什么判成"。观测写失败绝不阻断主循环。
-     */
-    private void logOverflowCheck(String sessionId, ContextMeter.Snapshot snap, int turn) {
-        try {
-            store.appendEvent(sessionId, "overflow_check",
-                    obj("anchorTokens", snap.anchorTokens(), "deltaChars", snap.deltaChars(),
-                            "ratio", snap.ratio(), "estimated", snap.estimated(),
-                            "used", snap.used(), "guarded", snap.guarded(),
-                            "watermark", snap.watermark(), "over", snap.overWatermark(),
-                            "threshold", config.compaction().threshold(), "turn", turn));
-            clog.session(sessionId).with("turn", turn)
-                    .info("overflow 预检触线 used={} guarded={} watermark={} estimated={} ratio={}",
-                            snap.used(), snap.guarded(), snap.watermark(), snap.estimated(), snap.ratio());
-        } catch (Exception ignore) {
-            // 观测失败绝不阻断主循环
-        }
-    }
-
-    /**
-     * 取本会话的动态密度估算器：内存缓存，缺省从 store 的 session meta 水合，冷启动兜底。
-     */
-    private TokenRatioEstimator ratioOf(String sessionId) {
-        return tokenRatios.computeIfAbsent(sessionId, id -> {
-            double[] st = store.loadRatioState(id);
-            return st == null ? TokenRatioEstimator.coldStart() : new TokenRatioEstimator(st[0], st[1]);
-        });
-    }
-
-    /**
-     * 用本次请求的真实 prompt tokens / body 文本量喂一个样本；有效即落盘。
-     */
-    private void sampleRatio(String sessionId, long promptChars, Message.Usage usage) {
-        if (usage == null) return;
-        TokenRatioEstimator est = ratioOf(sessionId);
-        if (est.sample(promptChars, usage.promptTokens())) {
-            store.saveRatioState(sessionId, est.sTokens(), est.sChars());
-        }
-    }
+    // publishBudget / logOverflowCheck / ratioOf / sampleRatio 已搬至 WindowGauge（拆分第四步）：
+    // 两个 per-session 缓存（动态密度 + 窗口回落）随实现一起走，见 WindowGauge 类注释的不对称清理说明。
 
     private BaseTool.AskGateway.Verdict gateFor(Ctx ctx, String sessionId, String callId, String tool, String resource,
                                                 RunState rs) {
@@ -919,25 +841,21 @@ public final class AgentEngine implements AgentRunner {
         }
         msgs.addAll(store.workingMemory(sessionId));
         // 视图整形：token 比例水位（usable×view_watermark_ratio，含下限）+ 按轮保护区。[JC F-12]
-        // 先规范化再整形（与计量/发送同契约）：已 prune 的 observation 按占位符计水位，
-        // 掩码作用于真正进 body 的 observation 文本；streamOnce 内的 normalize 幂等。
-        List<Message> normalized = HistoryFlattener.normalize(msgs);
-        double ratio = ratioOf(sessionId).ratio();
-        int wm = config.compaction().viewWatermark(limitFor(sessionId));
-        List<Message> shaped = compactor.compact(normalized, ratio, wm, config.compaction().viewProtectTurns());
-        if (shaped != normalized) {
-            int masked = 0;
-            for (int i = 0; i < shaped.size() && i < normalized.size(); i++) {
-                if (shaped.get(i) != normalized.get(i)) masked++;
-            }
+        // "先 normalize 再 shape"的口径契约随实现搬至 HistoryView（与计量/发送同源那条硬约束在类注释里）。
+        // 这里只负责取数：workingMemory / ratio / watermark / viewProtectTurns —— §D3 收口规矩。
+        double ratio = gauge.ratio(sessionId).ratio();
+        int wm = config.compaction().viewWatermark(gauge.limit(sessionId));
+        HistoryView.View v = HistoryView.shape(msgs, compactor, ratio, wm,
+                config.compaction().viewProtectTurns());
+        if (v.changed()) {
             clog.session(sessionId).info("view shaped watermark={} maskedMessages={} history={} ratio={}",
-                    wm, masked, normalized.size(), ratio);
+                    wm, v.masked(), v.normalized().size(), ratio);
             try {
-                bus.publish(new Events.ViewShaped(sessionId, wm, masked, msgs.size()));
+                bus.publish(new Events.ViewShaped(sessionId, wm, v.masked(), v.rawCount()));
             } catch (Exception ignore) {
             }
         }
-        return shaped;
+        return v.shaped();
     }
 
     private List<ToolDefinition> visibleTools() {
@@ -1012,7 +930,7 @@ public final class AgentEngine implements AgentRunner {
      */
     public void compactNow(Ctx ctx, String sessionId) throws Exception {
         clog.session(sessionId).info("手动压缩请求 /compact");
-        triggerCompaction(ctx, sessionId, "manual", false, false, lastUsage(sessionId), 0L, new RunState());
+        triggerCompaction(ctx, sessionId, "manual", false, false, gauge.lastMeasuredUsage(sessionId), 0L, new RunState());
         List<Task> tasks = store.peekTasks(sessionId);
         if (!tasks.isEmpty()) handleTasks(ctx, sessionId, tasks);
         // 压完就地补一帧：/compact 是唯一"没有 LLM step 却把窗口大幅降下来"的状态变更，
@@ -1025,10 +943,10 @@ public final class AgentEngine implements AgentRunner {
      * 与 {@code streamOnce} 两处同口径：先 normalize 再计量，锚点取投影内最后一条带实测 usage 的 assistant。
      */
     private void emitWindowNow(Ctx ctx, String sessionId, String phase) {
-        List<Message> body = HistoryFlattener.normalize(buildHistory(sessionId));
-        Message anchor = usageAnchor(body);
+        List<Message> body = HistoryView.normalize(buildHistory(sessionId));
+        Message anchor = HistoryView.anchorOf(body);
         PromptSizer.Budget b = PromptSizer.measure(body, visibleTools());
-        emitContextWindow(ctx, sessionId, phase, 0, anchor == null ? null : anchor.usage(),
+        gauge.emit(ctx, sessionId, phase, 0, anchor == null ? null : anchor.usage(),
                 anchor == null ? b.total() : PromptSizer.deltaSince(body, anchor), body.size());
     }
 
@@ -1036,121 +954,9 @@ public final class AgentEngine implements AgentRunner {
         store.enqueueTask(sessionId, new Task.Compaction(Ids.next(), auto, overflow, "restart"));
     }
 
-    /** 观测用极简 JSON 对象（字符串值自动加引号并转义，数字/布尔原样）。 */
-    private static String obj(Object... kv) {
-        StringBuilder sb = new StringBuilder("{");
-        for (int i = 0; i + 1 < kv.length; i += 2) {
-            if (i > 0) sb.append(',');
-            sb.append('"').append(kv[i]).append("\":");
-            Object v = kv[i + 1];
-            if (v instanceof String str) {
-                sb.append('"').append(str.replace("\\", "\\\\").replace("\"", "\\\"")).append('"');
-            } else {
-                sb.append(v);
-            }
-        }
-        return sb.append('}').toString();
-    }
 
-    /** 生效窗口（CTX-04）：优先取本会话实测回落值，缺省用装配声明值。判定/观测/三轨预算统一走它。 */
-    private ModelLimit limitFor(String sessionId) {
-        return limitOverrides.getOrDefault(sessionId, config.limit());
-    }
-
-    /** 生效水位线（观测统一口径：日志/事件与判定同源，不在别处再算一遍）。 */
-    private long watermark(String sessionId) {
-        ModelLimit l = limitFor(sessionId);
-        return Overflow.usableTokens(l, l.maxOutputTokens(),
-                config.compaction().reservedTokens(), config.compaction().threshold());
-    }
-
-    /**
-     * provider 报溢出后的窗口实测回落（CTX-04）：把本会话 usable 基数下调到最近实测 prompt×1.1
-     * （无实测则按当前 body 估算），让后续预检/流内判定提前触线，而非一错到底。WARN + 落事件，不静默。
-     */
-    private void onProviderOverflow(String sessionId) {
-        // 回落需要一个可信实测锚点（最近一次成功请求的 prompt）；无实测则不臆测窗口，交由反应式压缩兜底。
-        Message.Usage last = lastUsage(sessionId);
-        if (last == null) return;
-        ModelLimit cur = limitFor(sessionId);
-        long adjusted = (long) (last.promptTokens() * 1.1);
-        if (adjusted <= 0 || adjusted >= cur.context()) return;
-        limitOverrides.put(sessionId, new ModelLimit((int) adjusted, cur.input(), cur.output()));
-        clog.session(sessionId).warn("上下文窗口实测回落 context={}→{} measuredPrompt={}（provider 报溢出，CTX-04）",
-                cur.context(), adjusted, last.promptTokens());
-        try {
-            store.appendEvent(sessionId, "context_limit_adjusted",
-                    obj("from", cur.context(), "to", adjusted, "measuredPrompt", last.promptTokens()));
-        } catch (Exception ignore) {
-            // 观测失败绝不阻断主循环
-        }
-    }
-
-    /**
-     * 观测锚点：视图里最后一条<b>带实测 usage</b> 的 assistant。压缩摘要/中断占位等 usage=null 的消息
-     * 不能当基线（否则把未度量过的旧值当真实占用）。[Codex history.rs:last_server_reported_usage_item_count]
-     *
-     * <p>另一条更隐蔽的规则：锚点必须<b>不早于视图里最近一次摘要</b>。压缩重写了历史，那次实测对应的
-     * 是"被摘要掉的旧内容"，再拿它当基线会让页面压完仍显示高位（Crush 在 applyCheckpointCounters 里
-     * 同样把计数换成压缩后的估算并标 estimated）。返回 null 即"当前视图没有可信实测基线"，整段按密度估。
-     */
-    private static Message usageAnchor(List<Message> msgs) {
-        Message found = null;
-        for (Message m : msgs) {
-            if (m.role() != Message.Role.ASSISTANT || m.usage() == null) continue;
-            if (found == null || m.id().compareTo(found.id()) > 0) found = m;
-        }
-        if (found == null) return null;
-        for (Message m : msgs) {
-            if (m.summary() && m.id().compareTo(found.id()) > 0) return null;
-        }
-        return found;
-    }
-
-    /**
-     * 上下文窗口快照发射（每步两帧：pre_request 预测 / measured 实测）。三通道：
-     * 事件流（SSE → 页面实时仪表）、{@code event} 表（刷新/回放经 {@code /api/stats} 读回）、
-     * 当前 Span（单次 run 的耗时树上可见窗口）。数值口径全部出自 {@link ContextMeter}，
-     * 页面只做除法与上色——不在前端复现判定逻辑。
-     *
-     * <p>与 {@code overflow_check}（判定过程留痕）分工不同：本节点是"当前状态"，那条是"为什么判成/没判成"。
-     */
-    private void emitContextWindow(Ctx ctx, String sessionId, String phase, int turn,
-                                   Message.Usage anchor, long deltaChars, int messages) {
-        try {
-            ContextMeter.Snapshot s = ContextMeter.measure(anchor, deltaChars, ratioOf(sessionId),
-                    limitFor(sessionId), config.compaction().reservedTokens(), config.compaction().threshold(),
-                    messages);
-            bus.publish(new Events.ContextWindow(sessionId, phase, turn, s.anchorTokens(), s.deltaChars(),
-                    s.delta(), s.used(), s.guarded(), s.limit(), s.watermark(), s.known(), s.estimated(),
-                    s.messages(), s.ratio()));
-            // 键名与 SSE 事件字段严格一致：前端同一套渲染吃两条来源（实时事件 / /api/stats 读回）。
-            store.appendEvent(sessionId, "context_window",
-                    obj("phase", phase, "turn", turn, "anchorTokens", s.anchorTokens(),
-                            "deltaChars", s.deltaChars(),
-                            "delta", s.delta(), "used", s.used(), "guarded", s.guarded(), "limit", s.limit(),
-                            "watermark", s.watermark(), "known", s.known(), "estimated", s.estimated(),
-                            "messages", s.messages(), "ratio", Math.round(s.ratio() * 10000) / 10000d));
-            Span sp = ctx.get(Ctx.SPAN_KEY, Span.class);
-            if (sp != null) {
-                sp.attribute("ctx_used", s.used());
-                sp.attribute("ctx_limit", s.limit());
-                sp.attribute("ctx_watermark", s.watermark());
-                sp.attribute("ctx_estimated", s.estimated());
-            }
-        } catch (Exception ignore) {
-            // 观测失败绝不阻断主循环
-        }
-    }
-
-    /** 会话最后一次实测 usage（观测用）。 */
-    private Message.Usage lastUsage(String sessionId) {
-        List<Message> all = store.messages(sessionId);
-        for (int i = all.size() - 1; i >= 0; i--) {
-            if (all.get(i).usage() != null) return all.get(i).usage();
-        }
-        return null;
-    }
+    // limitFor / watermark / onProviderOverflow / emitContextWindow / lastUsage 已搬至 WindowGauge
+    // （拆分第四步）。对外只经 gauge.* 访问，判定/观测/预算三处共用同一份生效窗口，不在别处复算。
 
     /**
      * 压缩触发点归一（轮前预检 / 流内触线 / 手动）：事件 + 日志 + 任务入队一处收口。
@@ -1158,11 +964,11 @@ public final class AgentEngine implements AgentRunner {
      */
     private void triggerCompaction(Ctx ctx, String sessionId, String reason, boolean auto, boolean overflow,
                                    Message.Usage usage, long deltaChars, RunState rs) {
-        TokenRatioEstimator est = ratioOf(sessionId);
+        TokenRatioEstimator est = gauge.ratio(sessionId);
         long prompt = usage == null ? 0L : usage.promptTokens();
         long rawExtra = est.estTokens(deltaChars);
         long extra = est.estDeltaWithMargin(deltaChars);
-        long wm = watermark(sessionId);
+        long wm = gauge.watermark(sessionId);
         int messages = store.workingMemory(sessionId).size();
         Log l = clog.session(sessionId).with("turn", rs.turn).with("reason", reason);
         l.info("trigger prompt={} deltaChars={} extra={} estimated={} watermark={} ratio={} messages={} auto={} overflow={}",
@@ -1171,7 +977,7 @@ public final class AgentEngine implements AgentRunner {
             bus.publish(new Events.CompactionStarted(sessionId, reason, auto, overflow, rs.turn, prompt, wm,
                     est.ratio(), messages));
             store.appendEvent(sessionId, "compaction_start",
-                    obj("reason", reason, "auto", auto, "overflow", overflow, "turn", rs.turn,
+                    EngineSupport.obj("reason", reason, "auto", auto, "overflow", overflow, "turn", rs.turn,
                             "prompt", prompt, "deltaChars", deltaChars, "extra", extra,
                             "estimated", prompt + rawExtra, "watermark", wm, "ratio", est.ratio(),
                             "messages", messages));
@@ -1191,7 +997,7 @@ public final class AgentEngine implements AgentRunner {
                 store.appendMessage(sessionId, Message.engineUser(Ids.next(),
                         String.format(EnginePrompts.TASK_REPORT_WRAP, st.taskId(), report), Part.Origin.SUBAGENT));
             }
-            store.completeTask(sessionId, taskIdOf(t));
+            store.completeTask(sessionId, EngineSupport.taskIdOf(t));
         }
     }
 
@@ -1202,7 +1008,7 @@ public final class AgentEngine implements AgentRunner {
     private void runCompaction(Ctx ctx, String sessionId, Task.Compaction c) throws Exception {
         String reason = c.reason() == null ? "restart" : c.reason();
         int before = store.messages(sessionId).size();
-        long beforePrompt = c.taskId() != null && lastUsage(sessionId) != null ? lastUsage(sessionId).promptTokens() : 0L;
+        long beforePrompt = c.taskId() != null && gauge.lastMeasuredUsage(sessionId) != null ? gauge.lastMeasuredUsage(sessionId).promptTokens() : 0L;
         Ctx cctx = Span.start(ctx, "Compaction");
         Span cs = cctx.get(Ctx.SPAN_KEY, Span.class);
         long t0 = System.nanoTime();
@@ -1243,7 +1049,7 @@ public final class AgentEngine implements AgentRunner {
                 bus.publish(new Events.CompactionFinished(sessionId, reason, ok, ms, beforePrompt, 0L, dropped,
                         0, err));
                 store.appendEvent(sessionId, "compaction_done",
-                        obj("reason", reason, "ok", ok, "ms", ms, "messagesBefore", before,
+                        EngineSupport.obj("reason", reason, "ok", ok, "ms", ms, "messagesBefore", before,
                                 "messagesAfter", after, "promptBefore", beforePrompt,
                                 "droppedApprox", dropped));
             } catch (Exception ignore) {
@@ -1308,7 +1114,7 @@ public final class AgentEngine implements AgentRunner {
         boolean abnormal = !Message.FINISH_STOP.equals(finish) && !Message.FINISH_TOOL_CALLS.equals(finish);
         try {
             store.appendEvent(sessionId, "finish",
-                    obj("turn", turn, "finish", finish, "providerFinish", providerFinish,
+                    EngineSupport.obj("turn", turn, "finish", finish, "providerFinish", providerFinish,
                             "toolCalls", toolCalls, "outputTokens", outputTokens, "textChars", textChars));
         } catch (Exception ignore) {
             // 观测写失败不影响推理链路
@@ -1327,48 +1133,7 @@ public final class AgentEngine implements AgentRunner {
                 s == null ? 0 : s.totalCost(), s == null ? 0 : s.inputTokens(), s == null ? 0 : s.outputTokens());
     }
 
-    /**
-     * 单次 run 的可变状态（执行前 doom_loop 计数 + 审批拒绝标志）。
-     * 必须是 per-run 而非实例字段：serve 全局共用一个引擎，一旦 blocked 跨 run 残留，
-     * 之后每个会话的每轮都会在第一次工具调用后立刻 break（表现为「模型说要核查，然后没下文」）。
-     */
-    private static final class RunState {
-        /** 空转探测（per-run）：跨 run 保留会让上个会话的失败计数串到下个会话。 */
-        final DoomTracker doom = new DoomTracker();
-        /** 本 run 内已发生的空转拦停次数，超预算即终止本轮。 */
-        int doomDenials;
-        volatile boolean blocked;
-        volatile boolean autoOffWarned;   // compaction.auto=false 的溢出提示只发一次
-        /**
-         * doom_loop 被配置放开后跳过了多少次拦停。首条打 warn，之后只累加计数（并写进 trace 属性）：
-         * 真在刷循环时这里每轮都命中，全打 warn 会把日志刷没；但一条不发就又回到"防护静默空转没人知道"。
-         *
-         * <p>用原子类而非裸 int：只读工具走虚拟线程并行执行（{@code executeToolCalls}），
-         * 拦停分支对任何工具都可能命中，{@code ++} 会丢计数（丢多了就是一条 warn 都不发）。
-         * 既有 {@code doomDenials} 只在 bash 串行路径自增，所以没这个问题，这里不照抄它的写法。
-         */
-        final java.util.concurrent.atomic.AtomicInteger doomBypassed =
-                new java.util.concurrent.atomic.AtomicInteger();
-        volatile boolean compactionAbort; // thinking Phase1 触线：本轮作废，回循环顶先压（CTX-03）
-        int overflowRecoveries;           // 本 run 内 provider 413 转压缩的已用次数（CTX-02）
-        /**
-         * 本 run 内因「外力截断」（length / stream-truncated）而自动补发的次数。
-         * 必须有上限：每次补发都是一整个请求（本机 max_tokens 上限 32000），
-         * 无上限时"被截断"会从"静默停住"变成"空转到 safety cap 烧钱"。
-         */
-        int truncationResumes;
-        /**
-         * 本 run 内<b>最近一步</b>的权威收口值，由 {@code streamOnce} 亲自写下。
-         *
-         * <p>存在的理由：截断检测若只看视图（{@code buildHistory} → {@code HistoryFlattener:75}
-         * 会丢弃"无 tool + 文本空 + 无 reasoning"的空壳 assistant），那么"模型一个字都没吐就
-         * 被掐流"这种形状会让闸口彻底失明 —— 实测退化为一路重发到 safety_cap(5000) 才停，
-         * 每轮最多 32000 output tokens，"有界"承诺直接落空。RunState 是 per-run 新建的
-         * （{@code run(...)} 里 {@code new RunState()}），所以这个兜底值不会跨会话串味。
-         */
-        volatile String lastFinish;
-        int turn;                         // 仅观测用：事件/日志带轮次
-    }
+    // RunState 已搬至同包独立文件（拆分第一步，内容逐字节未改，仅可见性放宽为 package-private）。
 
     private record Call(String callId, String name, String args) {
     }

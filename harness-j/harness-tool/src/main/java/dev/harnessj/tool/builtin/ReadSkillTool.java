@@ -91,7 +91,9 @@ public final class ReadSkillTool implements BaseTool {
             if ((n.isEmpty() ? sk.getParent().getFileName().toString() : n).equals(name)) {
                 int body = content.indexOf(ToolDefaults.DEF_FRONTMATTER_DELIM, content.indexOf(ToolDefaults.DEF_FRONTMATTER_DELIM) + 3);
                 String text = body > 0 ? content.substring(body + 3).strip() : content;
-                return ToolOutput.ok(name, String.format(ToolPrompts.SKILL_CONTENT_WRAP, name, text));
+                Path dir = sk.getParent();
+                return ToolOutput.ok(name, String.format(ToolPrompts.SKILL_CONTENT_WRAP, name, dir, text)
+                        + String.format(ToolPrompts.SKILL_DIR_FOOTER, dir));
             }
         }
         return ToolOutput.error(String.format(ToolPrompts.SKILL_NOT_FOUND, name, String.join(", ", scanNames(ctx.workDir()))));

@@ -308,12 +308,20 @@ public final class ToolPrompts {
 
     // ==================== read_skill ====================
     public static final String SKILL_DESCRIPTION =
-            "加载指定技能的完整操作指南（SKILL.md 正文）。先查 system 中的技能清单再按需调用。";
+            "加载指定技能的完整操作指南（SKILL.md 正文）。先查 system 中的技能清单再按需调用。"
+                    + "正文引用的 scripts/ 脚本用 bash 直接执行即可，不要先读脚本源码——只有要修改脚本时才读。";
     public static final String SKILL_SCHEMA =
             "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}";
     public static final String SKILL_LIST_MODE_PREFIX = "list 模式:\n";
-    /** 技能正文 XML 包裹：%s = name，%s = 正文。 */
-    public static final String SKILL_CONTENT_WRAP = "<skill_content name=\"%s\">\n%s\n</skill_content>";
+    /** 技能正文 XML 包裹：%s = name，%s = 技能目录绝对路径，%s = 正文。
+     *  dir 必须给：全局 ~/.harness/skills 与项目 .harness/skills 同名时项目覆盖全局（SkillLoader.discover
+     *  的 put 顺序），只给 name 会让 Agent 猜错 scripts/ 路径而静默跑到另一个 scope 的旧脚本。 */
+    public static final String SKILL_CONTENT_WRAP =
+            "<skill_content name=\"%s\" dir=\"%s\">\n%s\n</skill_content>";
+    /** 正文尾部一行指引：%s = 技能目录绝对路径。相对路径歧义是 A 要修的真 bug，故显式声明基准。 */
+    public static final String SKILL_DIR_FOOTER =
+            "\n<skill_dir>%s</skill_dir><!-- 正文相对路径(scripts/、references/)以此为基准；"
+                    + "references/ 按需 read_file 不预读，scripts/ 仅在要改脚本时读 -->";
     public static final String SKILL_NOT_FOUND = "技能不存在: %s。可用: %s";
 
     // ==================== registry 统一错误（发给模型） ====================
