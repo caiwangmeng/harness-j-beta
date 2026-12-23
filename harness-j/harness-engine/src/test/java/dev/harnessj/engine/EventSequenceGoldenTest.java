@@ -10,9 +10,12 @@ import dev.harnessj.schema.LlmEvent;
 import dev.harnessj.schema.Message;
 import dev.harnessj.schema.ModelLimit;
 import dev.harnessj.schema.Part;
+import dev.harnessj.schema.ToolDefinition;
 import dev.harnessj.store.InMemorySessionStore;
 import dev.harnessj.store.SessionStore;
 import dev.harnessj.store.Task;
+import dev.harnessj.tool.BaseTool;
+import dev.harnessj.tool.ToolOutput;
 import dev.harnessj.tool.ToolRegistry;
 import dev.harnessj.tool.Truncate;
 import dev.harnessj.tool.builtin.BashTool;
@@ -94,19 +97,67 @@ class EventSequenceGoldenTest {
     }
 
     private Recorded record(MockLlmClient llm) {
+        return record(llm, List.of(new BashTool()));
+    }
+
+    /**
+     * @param tools 注入的工具集。默认只给 bash —— 注意 {@code BashTool.readOnly()==false}，
+     *              所以默认配置下引擎永远走串行分支；要测并行回填必须显式给只读工具。
+     */
+    private Recorded record(MockLlmClient llm, List<BaseTool> tools) {
         EventBus bus = new EventBus();
         List<String> seq = new ArrayList<>();
         bus.subscribeAll(e -> seq.add(e.getClass().getSimpleName()));   // 通配按发布顺序入列
         SessionStore store = new InMemorySessionStore();
         store.create("s1", dir.toString(), "mock");
         ToolRegistry reg = new ToolRegistry(new Truncate(dir.resolve(".harness")));
-        reg.register(new BashTool());
+        for (BaseTool t : tools) reg.register(t);
         EngineConfig cfg = new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), dir,
                 false, false, 0, 5_000L, false);
         AgentEngine engine = new AgentEngine(llm, reg, store,
                 new DefaultPermissionEngine(RuleSet.yolo()), new ApprovalManager(bus), bus, cfg);
         engine.run(Ctx.background(), "s1", "跑一下");
         return new Recorded(seq, store);
+    }
+
+    /**
+     * 自造只读工具：慢一点并记录每次执行的<b>起止时间与线程名</b>。
+     *
+     * <p>存在的唯一理由是证明"并行分支真的被走到"。不用耗时阈值判定（2 核机上 flaky），
+     * 而用区间重叠 + 线程名前缀这两个确定性证据：{@code Thread.sleep} 不占载体线程，
+     * 虚拟线程即便在双核上也会并发推进，所以串行分支下必不重叠、必不出现 {@code h-tool-} 线程名。
+     */
+    private static final class SlowReadTool implements BaseTool {
+        final List<long[]> spans = java.util.Collections.synchronizedList(new ArrayList<>());
+        final List<String> threads = java.util.Collections.synchronizedList(new ArrayList<>());
+
+        @Override
+        public String name() {
+            return "slow_read";
+        }
+
+        @Override
+        public boolean readOnly() {
+            return true;
+        }
+
+        @Override
+        public ToolDefinition definition() {
+            return new ToolDefinition(name(), "slow read only", "{\"type\":\"object\",\"properties\":{}}");
+        }
+
+        @Override
+        public ToolOutput execute(dev.harnessj.tool.BaseTool.Context ctx) {
+            long t0 = System.nanoTime();
+            threads.add(Thread.currentThread().getName());
+            try {
+                Thread.sleep(120);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            spans.add(new long[]{t0, System.nanoTime()});
+            return ToolOutput.ok("done");
+        }
     }
 
     private static MockLlmClient toolTurn(String callId, String cmd) {
@@ -257,24 +308,55 @@ class EventSequenceGoldenTest {
         assertTrue(pairs >= 1, "本脚本至少应产生一对 tool_use/tool_result，实际 " + pairs);
     }
 
-    /** 并发只读批次也要保持"发出顺序=落库顺序"（拆 ToolDispatcher 时的重点）。 */
+    /**
+     * 并行只读批次必须保持「发出顺序 == 落库顺序」，且<b>本用例要证明它真的走了并行分支</b>。
+     *
+     * <p>为什么不能用 bash：引擎的分支条件是 {@code allReadOnly && calls.size() > 1}（L742），
+     * 而 {@code BashTool.readOnly()==false}。第一版正是用两个 bash 调用冒充"并行批次"，
+     * 实际整批走的是串行 for 循环 —— <b>测的根本不是它名字声称的东西</b>，而断言（顺序）在串行下
+     * 恒真，所以永远绿。这类错只能靠去读分支条件发现，靠"测试通过"发现不了。
+     *
+     * <p>拆 {@code ToolDispatcher} 时"并行执行 / 有序回填"这对语义是最容易被改坏的接缝
+     * （改成就序执行则性能回退、改成完成即回填则顺序错乱），故两条都要有确定性证据。
+     */
     @Test
-    void 并行只读批次仍按发出顺序回填() {
-        // 一条 assistant 里发两个只读 bash（registry.readOnly 命中 → 走虚拟线程分支）
-        Recorded r = record(new MockLlmClient()
-                .then(new LlmEvent.ToolCallReady("a", "bash", "{\"command\":\"echo A\"}"),
-                        new LlmEvent.ToolCallReady("b", "bash", "{\"command\":\"echo B\"}"),
-                        new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, new Message.Usage(5, 2, 0, 0, 0)))
-                .then(new LlmEvent.Finish(Message.FINISH_STOP, null)));
+    void 并行只读批次按发出顺序回填且确实并发() {
+        SlowReadTool slow = new SlowReadTool();
+        assertTrue(slow.readOnly(), "本用例的全部意义依赖工具被判定为只读");
 
-        List<Message> hist = r.store.messages("s1");
+        Recorded r = record(new MockLlmClient()
+                .then(new LlmEvent.ToolCallReady("x1", "slow_read", "{}"),
+                        new LlmEvent.ToolCallReady("x2", "slow_read", "{}"),
+                        new LlmEvent.ToolCallReady("x3", "slow_read", "{}"),
+                        new LlmEvent.Finish(Message.FINISH_TOOL_CALLS, new Message.Usage(5, 2, 0, 0, 0)))
+                .then(new LlmEvent.Finish(Message.FINISH_STOP, null)), List.of(slow));
+
+        // ① 落库顺序 == 发出顺序
         List<String> obsOrder = new ArrayList<>();
-        for (Message m : hist) {
+        for (Message m : r.store.messages("s1")) {
             if (m.isObservation()) obsOrder.add(m.toolCallId());
         }
-        assertEquals(List.of("a", "b"), obsOrder,
-                "并行执行但必须按<b>发出顺序</b>回填（results[i] 槽位语义）；乱序会让模型看到的"
-                        + "结果顺序与它发出的调用顺序不一致");
+        assertEquals(List.of("x1", "x2", "x3"), obsOrder,
+                "并行执行但必须按发出顺序回填（results[i] 槽位语义）；乱序会让模型看到的结果顺序"
+                        + "与它发出的调用顺序不一致");
+
+        // ② 确实并发了：起止区间两两重叠。串行分支下必不重叠 → 本条会把"退化成串行"抓出来
+        assertEquals(3, slow.spans.size(), "三个只读调用都应执行到");
+        boolean overlapped = slow.spans.get(0)[1] > slow.spans.get(1)[0]
+                || slow.spans.get(1)[1] > slow.spans.get(2)[0];
+        assertTrue(overlapped,
+                "执行区间无重叠 → 走的是串行分支，①的断言在串行下恒真、本用例失去意义。"
+                        // 打印成"相对首个起点的毫秒"：long[] 直接拼进消息只会得到 [J@25e2a451，
+                        // 排障时看不出任何信息（反向验证时就是这样，得再跑一遍才知道原因）。
+                        + "各区间起(相对首条,ms)=" + slow.spans.stream()
+                        .map(sp -> (sp[0] - slow.spans.get(0)[0]) / 1_000_000L).toList()
+                        + " 时长(ms)=" + slow.spans.stream()
+                        .map(sp -> (sp[1] - sp[0]) / 1_000_000L).toList());
+
+        // ③ 线程名互证：并行执行器命名 h-tool-<sid>-（引擎 L744）。若将来有人把批次改回串行，
+        //    这条与②一起报警，且不依赖计时，双核机器上也不会 flaky。
+        assertTrue(slow.threads.stream().anyMatch(t -> t.startsWith("h-tool-")),
+                "至少应有调用跑在并行执行器线程上，实际线程=" + slow.threads);
     }
 
     /** 压缩任务与子任务在同一次 drain 里各自归位（Coordinator 拆分后的接缝）。 */

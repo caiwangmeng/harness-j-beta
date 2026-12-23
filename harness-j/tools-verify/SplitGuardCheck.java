@@ -54,6 +54,12 @@ public class SplitGuardCheck {
             "dev.harnessj.engine.WindowGauge",
             "dev.harnessj.engine.CompactionCoordinator");
 
+    /**
+     * AgentEngine 的<b>行数棘轮上限</b>（检查⑤）。只能下调，上调必须进 diff 被 review。
+     * 2026-12-23 基线 1160（S1~S6 拆分后）；S5b 删掉内联三重退出链与影子脚手架后应下调至 ~1120。
+     */
+    static final int MAX_ENGINE_LINES = 1160;
+
     /** 一旦出现这些类型，就说明有人把"per-run 可变状态"挂成了引擎字段。 */
     static final Set<String> FORBIDDEN_SIMPLE = Set.of(
             "int", "long", "boolean", "double", "float", "short", "byte", "char",
@@ -169,6 +175,16 @@ public class SplitGuardCheck {
         // 一起删没"的时点。改成源码里是否还引用 TurnDecider —— S5a（影子）与 S5b（分派）两阶段都成立。
         if (code != null) {
             ok(code.contains("TurnDecider."), "AgentEngine 仍在使用 TurnDecider（不是无主的抽象层）");
+
+            // ⑤ 反增长棘轮：AgentEngine 只能变短，不能变长。
+            //    "以后别往引擎里加代码"写进口头约定一定会被绕过，绕过方式还很自然
+            //    （"先塞这儿，回头再抽"）。棘轮把规矩变成一个数字：基线随每次成功的抽取下调，
+            //    要上调就必须改动本常量 —— 于是它会出现在 diff 里，成为必须被 review 的那一行。
+            //    基线取当前实测 1160；S5b 删掉内联链与影子脚手架后应下调到 ~1120 以下。
+            long lines = code.lines().count();
+            ok(lines <= MAX_ENGINE_LINES,
+                    "AgentEngine 行数 " + lines + " ≤ 基线 " + MAX_ENGINE_LINES
+                            + "（新增簇请先抽到协作者；确需上调基线，改本常量并在提交说明写清原因）");
         }
 
         System.out.println(fail == 0 ? "\nSPLIT-GUARD OK" : "\nSPLIT-GUARD FAIL=" + fail);
