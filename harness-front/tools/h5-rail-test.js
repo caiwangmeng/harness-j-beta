@@ -326,6 +326,30 @@ async function main() {
     ok('G3 索引已到底时状态行给出总轮数',
       DEGRADED ? true : /共 \d+ 轮/.test(bot.ft), bot.ft);
 
+    /* G6 两处"总轮数"必须相等 —— 本次 2A 的核心不变式。
+     * 速览状态行「共 N 轮」取的是索引行数，分页器「已加载 X / Y 轮」的 Y 取 /api/history 的
+     * totalTurns（= store.turnCount）。修前两者是 17 与 18：索引已切渲染轨而 turnCount 仍走
+     * UI 轨，差的那 1 就是 doom-loop 注入伪轮。当时没有任何断言把这两个数放在一起比，
+     * 所以矛盾一路活到用户截图报上来。谁再把两个判据改回不同轨，这条立刻红。 */
+    if (!DEGRADED) {
+      const g6 = JSON.parse(await ev(`(() => {
+        const ft = (document.querySelector('#rail .rail-ft') || {}).textContent || '';
+        const pg = (document.querySelector('#pager-hd .pager-info') || {}).textContent || '';
+        const railN = (ft.match(/共 (\\d+) 轮/) || [])[1];
+        // 分页器那句形如「已加载 97 / 97 条 · 12 / 12 轮」：条与轮两组数字都在里面，
+        // 只能按「N / M 轮」取轮那一组（早先写成 /已加载 (\\d+)/ 抓到的是条数 97，
+        // 与总轮数 12 比必然假红 —— 断言自己的解析也要防错）。
+        const turnPair = pg.match(/(\\d+) \\/ (\\d+) 轮/) || [];
+        const pageLoaded = turnPair[1], pageTot = turnPair[2];
+        return JSON.stringify({ railN, pageTot, pageLoaded, ft, pg });
+      })()`));
+      ok('G6 速览「共 N 轮」== 分页器「/ Y 轮」（两处总数同源，不得差注入条数）',
+        g6.railN != null && g6.pageTot != null && g6.railN === g6.pageTot, g6);
+      // 分子不得超过分母（渲染轨是 UI 轨的子集，countTurns 与 turnCount 同轨后的必然结论）
+      ok('G7 已加载轮数不超过总轮数（分子分母同轨）',
+        g6.pageLoaded == null || Number(g6.pageLoaded) <= Number(g6.pageTot), g6);
+    }
+
     /* ---------- 每轮最多两条（页边界劈轮的回归位） ----------
      * 真实会话一轮常被切成两个宿主（前半 + 尾巴）。若合并时只是把两组 rows 串起来，
      * 一轮就会出 3~4 条，且条目数随翻页次数一路涨（端到端实测 8 → 11）。

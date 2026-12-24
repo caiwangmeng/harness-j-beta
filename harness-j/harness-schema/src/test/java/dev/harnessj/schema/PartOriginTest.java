@@ -79,6 +79,45 @@ class PartOriginTest {
         assertTrue(m.isHumanTurn());
     }
 
+    /**
+     * 渲染轨真值表（九组）。这张表是<b>前后端唯一的对齐契约</b>：前端
+     * {@code js/history.js#isEngineInject} 决定"这条 USER 消息要不要开一个新的 .wrap.turn"，
+     * 后端 {@code isRenderTurn()} 决定"这条消息要不要算一轮（总数/索引行/页内计数）"。
+     * 两侧错开任意一格，就会出现"索引有行、DOM 无宿主"的点不到的死条目，
+     * 或者「共 17 轮 / 已加载 18 轮」两个总数打架（实测 web-1797933187331）。
+     * 九组均已用 CDP 在真实页面里与前端逐格比对通过（见 20261223_轮次口径与翻页成本-待决策.md）。
+     */
+    @Test
+    void renderTurn_truthTable_matchesFrontendIsEngineInject() {
+        // 1) 真人提问 → 算一轮
+        assertTrue(Message.user("u", "问题").isRenderTurn());
+        // 2) 整段 ENGINE（doom-loop 防死循环提醒 / 压缩续跑提示）→ 不算
+        assertFalse(new Message("e", Message.Role.USER, null,
+                List.of(new Part.Text("提醒", false, Part.Origin.ENGINE)), null, null, false, 1).isRenderTurn());
+        // 3) 整段 SUBAGENT（子智能体报告）→ 不算（与 ENGINE 同等，漏它就又分家）
+        assertFalse(new Message("s", Message.Role.USER, null,
+                List.of(new Part.Text("报告", false, Part.Origin.SUBAGENT)), null, null, false, 1).isRenderTurn());
+        // 4) 老库 marker：只有 synthetic、origin 缺省 → 不算（isHumanTurn 会算，渲染轨必须更严）
+        Message legacy = new Message("l", Message.Role.USER, null,
+                List.of(new Part.Text("What did we do so far?", true)), null, null, false, 1);
+        assertTrue(legacy.isHumanTurn(), "压缩轨不看 synthetic —— 所以轮次计数不能拿 isHumanTurn 当判据");
+        assertFalse(legacy.isRenderTurn());
+        // 5/6/7) 掺有任一人写/工具写文本段就仍是真人轮（every 语义，与前端 tp.every(...) 同构）
+        assertTrue(row(Part.Origin.HUMAN, false, Part.Origin.ENGINE, false).isRenderTurn());
+        assertTrue(row(null, true, Part.Origin.HUMAN, false).isRenderTurn());
+        assertTrue(row(Part.Origin.SUBAGENT, false, Part.Origin.HUMAN, false).isRenderTurn());
+        // 8) 没有任何 text part（只有压缩任务标记）→ 维持旧行为算一轮，不因数据形状意外吞轮
+        assertTrue(new Message("n", Message.Role.USER, null,
+                List.of(new Part.CompactionTask(true, false, false, null)), null, null, false, 1).isRenderTurn());
+        // 9) observation 永远不算轮（工具回传），即使带 HUMAN origin
+        assertFalse(Message.observation("o", "call_1", "输出").isRenderTurn());
+    }
+
+    private static Message row(Part.Origin o1, boolean syn1, Part.Origin o2, boolean syn2) {
+        return new Message("r", Message.Role.USER, null,
+                List.of(new Part.Text("a", syn1, o1), new Part.Text("b", syn2, o2)), null, null, false, 1);
+    }
+
     @Test
     void compactionMarker_isEngineEvenThoughSynthetic() {
         // 压缩 marker：synthetic=true 且由引擎写。isEngineAuthored 刻意不看 synthetic，

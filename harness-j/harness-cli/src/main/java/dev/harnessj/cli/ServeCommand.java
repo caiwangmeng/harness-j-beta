@@ -563,8 +563,8 @@ public final class ServeCommand {
      * 喂给 {@code oneLine()} 的原料（{@code slice()} 取气泡 textContent 前 260 字）保持一致：
      * markdown 记号的剥离只在前端一处实现，两边才不会算出两句话。
      *
-     * <p><b>轮边界用 {@link Message#isHumanTurn()}（真人轮）而不是 {@code Seq.turnStart()}（UI 轨）</b>。
-     * 这是本方法与 {@code turnCount()}/{@code cutTurns()} 唯一的口径差，且是必须的：前端
+     * <p><b>轮边界用渲染轨 {@code Seq.renderTurn()}（{@link Message#isRenderTurn()}）而不是
+     * UI 轨 {@code Seq.turnStart()}</b>，与 {@code turnCount()} 同口径。这是必须的：前端
      * {@code js/history.js#buildTurns} 分组时把引擎注入（doom-loop 防死循环提醒 / 压缩续跑提示 /
      * 子任务报告 / 压缩 marker）就地留在<b>当前</b> .wrap.turn 里（{@code isEngineInject} 判据），
      * 绝不为它开新轮。索引若按 UI 轨切，就会为一条注入产出一行 {@code seq=注入消息的 seq} 的索引，
@@ -574,10 +574,12 @@ public final class ServeCommand {
      *   <li>点它时 {@code rail.js#reveal} 的 {@code turnBySeq(seq, exact)} 永远 miss，一路空翻到库底，
      *       最后报"离当前画面太远，已翻了 24 页仍未到" —— 一条永远点不到的死条目。</li>
      * </ol>
-     * 注入仍留在它所属的那一<b>真人</b>轮内（其工具计数一并归入），与 DOM 分组完全一致。
-     * {@code /api/history} 的分页（{@code cutTurns}）不改：那是渲染取数的游标语义，改动会牵动
-     * {@code turnCount()} 的 SQL 主路径与 {@code totalTurns} 显示值；且页首落在注入时前端已由
-     * 「⤒ 上文续」+ {@code floorTurn} 回推兜住。
+     * 注入仍留在它所属的那一轮内（其工具计数一并归入），与 DOM 分组完全一致。
+     *
+     * <p><b>唯一仍用 UI 轨的地方是切页判据 {@code cutTurns}</b>：那是游标推进语义，换成更严的
+     * 判据会改变每页装多少内容、连带影响已验收的"首屏 &lt; 300KB"（§7-1）。页内轮数
+     * {@code countTurns} 已随本方法切到渲染轨，且渲染轨是 UI 轨的子集，所以
+     * 「已加载 X / Y 轮」的分子分母同源、X 不可能大于 Y。
      *
      * @param asc      {@code pageMessages} 的产物（升序）
      * @param maxChars 每句话的截断长度（{@code WebDefaults.DEF_RAIL_LEAD_CHARS}）
@@ -627,35 +629,26 @@ public final class ServeCommand {
     }
 
     /**
-     * 速览索引的轮起点判据（渲染轨）：真人提问才算新一轮。
+     * 速览索引的轮起点判据（渲染轨），委托 {@code Seq.renderTurn()}。
      *
-     * <p>= {@code Seq.turnStart() && Message.isHumanTurn()}，再补一条 synthetic 全段判断。前两者的
-     *    口径差（引擎注入算不算一轮）是有意保留的（见 {@code Seq} 的注释与
-     * 20261219_引擎注入治理-实施清单.md §六），但速览这条轨上，"索引轮"必须等于
-     * "前端画出来的 .wrap.turn"，否则就会造出点不到的死条目 —— 所以这里取更严的判据。
+     * <p>为什么必须有这条轨：{@code /api/rail} 的索引行要能被前端点得动，就必须在
+     * "轮"的定义上等于 {@code js/history.js#buildTurns} 画出的 {@code .wrap.turn} 数。
+     * UI 轨（{@code Seq.turnStart()}）把引擎注入（doom-loop 防死循环提醒 / 压缩续跑提示 /
+     * 子任务报告 / 压缩 marker）也算作轮首，而渲染侧刻意让注入就地留在当前轮 ——
+     * 于是索引里就会多出一行"DOM 里结构性不存在宿主"的死条目（实测 web-1797933187331
+     * seq=412，症状是侧栏列出引擎文案 + 点它报"翻了 24 页仍未到"）。
      *
-     * <p>最后那条 synthetic 判断是为了与前端 {@code js/history.js#isEngineInject} <b>逐字同构</b>：
-     * {@code Message.isEngineAuthored()} 刻意不看 synthetic（它服务压缩轨，判"该不该保护真人提问"），
-     * 而老库的压缩 marker 是 {@code Part.Text(text, synthetic=true)} 且 <b>origin 缺省</b>
-     * （{@code origin} 是后加的分量，见 MessageJson 的兼容注释）。这类行 {@code isHumanTurn()}
-     * 判 true（origin==null 算非代笔），前端却按注入处理、不为它开 .wrap.turn —— 于是又是
-     * "索引有行、DOM 无宿主"。速览只关心"这行点不点得动"，所以以渲染侧为准；
-     * 压缩轨不受本方法影响。
-     *
-     * <p>{@code message} 为 null 的坏行退回 UI 轨（等价于修复前行为，不因脏数据改变切轮口径）。
+     * <p>判据本身只有一处实现（{@code Message.isRenderTurn()}），{@code turnCount()} 的
+     * SQL 主路径 / Java 回退路径与 {@code countTurns()} 都用它，所以"共 N 轮"、
+     * "已加载 X / Y 轮"、速览条目数三者必然一致。
      */
     static boolean isRailTurnStart(dev.harnessj.schema.Seq s, Message m) {
-        if (m == null) return s.turnStart();
-        if (!m.isHumanTurn()) return false;
-        boolean anyText = false;
-        for (dev.harnessj.schema.Part p : m.parts()) {
-            if (!(p instanceof dev.harnessj.schema.Part.Text t)) continue;
-            anyText = true;
-            // 掺有任一"人写/工具写"的文本段就仍是真人轮（与前端 tp.every(...) 同判据）
-            if (!t.synthetic() && t.origin() != dev.harnessj.schema.Part.Origin.ENGINE
-                    && t.origin() != dev.harnessj.schema.Part.Origin.SUBAGENT) return true;
-        }
-        return !anyText;   // 整段都是注入/synthetic → 不算轮；一个 text part 都没有 → 维持旧行为
+        // 判据只留一处实现：委托 Seq.renderTurn()（= Message.isRenderTurn），
+        // 它同时是 turnCount()/countTurns() 的口径 —— 速览条目数、页内轮数、总轮数因此必然同源。
+        // 与 UI 轨 Seq.turnStart() 的差（引擎注入算不算一轮）只在"索引/计数"这条轨上收敛，
+        // 切页判据 cutTurns 仍用 UI 轨（游标推进语义，换判据会改变每页装多少内容、
+        // 影响已验收的首屏 < 300KB）。m==null 的坏行退回 UI 轨，不因脏数据吞掉一轮。
+        return m == null ? s.turnStart() : s.renderTurn();
     }
 
     /** 折叠连续空白后截到 lead 字符；被截时补省略号，让索引行一眼看出"这是节选"。 */
@@ -760,9 +753,19 @@ public final class ServeCommand {
     }
 
     /** 页内轮数（轮边界条数）。页首是上一轮尾巴时可能比"看起来的段数"少 1，这是有意口径。 */
+    /**
+     * 页内轮数（前端「已加载 X / Y 轮」的分子）。
+     *
+     * <p><b>必须与 {@code turnCount()}（分母）同一判据</b>，否则会出现"已加载 18 / 17 轮"这种
+     * 分子超过分母的自相矛盾。分母已是渲染轨（{@code Message.isRenderTurn}），这里跟着走渲染轨。
+     *
+     * <p>注意它与切页判据 {@code cutTurns} 不同轨是<b>有意</b>的：{@code cutTurns} 用 UI 轨决定
+     * 游标往哪推进（换成更严判据会改变每页装多少内容、影响已验收的首屏体积），
+     * 而本方法只负责"这一页里有几轮是真人轮"。渲染轨是 UI 轨的子集，故两者都自洽。
+     */
     static int countTurns(List<dev.harnessj.schema.Seq> asc) {
         int n = 0;
-        if (asc != null) for (dev.harnessj.schema.Seq s : asc) if (s.turnStart()) n++;
+        if (asc != null) for (dev.harnessj.schema.Seq s : asc) if (s.renderTurn()) n++;
         return n;
     }
 

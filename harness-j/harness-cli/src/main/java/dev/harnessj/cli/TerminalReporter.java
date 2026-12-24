@@ -75,8 +75,10 @@ public final class TerminalReporter {
                 System.out.println(DIM + "  ◌ 视图整形：掩码 " + e.maskedMessages() + " 条（水位 "
                         + e.watermarkTokens() + " tokens）" + RESET));
         bus.subscribe(Events.RunDone.class, e -> {
+            // 步数（= 本次 run 里真实 LLM 调用次数），与页面顶栏/IM 同口径；
+            // 原先写「轮数」，而 config.maxTurns 的中文提示也叫轮数，两个"轮"不是同一件事。
             System.out.println("\n" + BOLD + "■ 结束" + RESET + " 原因=" + e.stopReason()
-                    + " 轮数=" + e.turns() + DIM + String.format(" in=%d out=%d",
+                    + " 步数=" + e.turns() + DIM + String.format(" in=%d out=%d",
                     e.inputTokens(), e.outputTokens()) + RESET);
         });
     }

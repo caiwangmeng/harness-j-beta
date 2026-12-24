@@ -127,8 +127,10 @@ public final class ImReporter {
         // 却最容易与"答完了"混淆的一种（历史上它一路记 natural，只能靠人肉比对冒号）。
         // truncated 只打 ⚠️ 不当 ✕ —— 引擎已尽力补发过，不算运行故障。
         boolean truncated = sr.startsWith("truncated");
+        // 「N 步」= 这次 run 里发生了几次真实 LLM 调用（Events.RunDone.turns，同样是步数口径），
+        // 不是"跑了 N 轮问答"——一次提问就能烧掉几十步。写「轮」会让人以为自己在多轮拉锯。
         return (bad ? "⚠️ 本轮结束：" : truncated ? "⚠️ 本轮未写完：" : "✅ 本轮完成 ")
-                + "· " + e.turns() + " 轮"
+                + "· " + e.turns() + " 步"
                 + (e.totalCost() > 0 ? " · $" + String.format(java.util.Locale.ROOT, "%.4f", e.totalCost()) : "")
                 + " · " + sr
                 + (e.traceFile() == null || e.traceFile().isBlank() ? "" : " · trace 已存");

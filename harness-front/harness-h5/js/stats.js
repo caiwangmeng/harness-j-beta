@@ -75,7 +75,7 @@ function renderStats() {
   if (!box) return;
   /* 命中率永远可见 → 它与「缓存命中」标签独立于计量数字之外，flex:none 不参与抢宽；
      数字段 .st-tok 自己 overflow:hidden，挤不动时按 CSS 分级把次要指标整段摘掉
-     （缓存写 → 轮次 → 缓存读），而不是像旧版那样把行尾的命中率裁成 "…"。
+     （缓存写 → 步数 → 缓存读），而不是像旧版那样把行尾的命中率裁成 "…"。
      完整精确值（千分位）在 .st-tok 的 title 里，悬停即得。 */
   const m = (cls, full, short, val) => `<span class="m ${cls}"><span class="lf">${full}</span>`
     + `<span class="lm">${short}</span> ${fmtK(val)}</span>`;
@@ -84,9 +84,14 @@ function renderStats() {
     : `<span class="hit ${s.hit < HIT_BAD ? 'bad' : 'good'}" title="缓存命中率 ${s.hit}%`
       // 口径照后端 Session.cacheHitRate()：cacheRead / 本会话累计 prompt，不是单轮
       + `（缓存读 ${fmtTok(s.cacheRead)} / 累计 prompt ${fmtTok(promptOf(s))}）">${s.hit}%</span>`;
-  box.innerHTML = `<span class="st-tok" title="轮次 ${s.turns} · 输入 ${fmtTok(s.input)}`
+  /* s.turns 是「模型步数」不是「轮次」：后端 Session.turns 由 AgentEngine 在 ReAct 内层循环里
+     每发生一次真实 LLM 调用 +1（一次提问可以让模型跑几十步，实测某会话 234 步 / 真人轮只有 17）。
+     旧文案写「轮次」，与分页器「已加载 N / M 轮」、速览「共 K 轮」并列时就像三个数在打架 ——
+     字段名 turns 保留（改 JSON 契约要前后端同发版），只把<b>展示</b>改对。
+     真正的会话轮数在 stats 里没有（要它得让 /api/stats 去调 turnCount），这里不虚报。 */
+  box.innerHTML = `<span class="st-tok" title="模型步数 ${s.turns}（一次提问可跑多步）· 输入 ${fmtTok(s.input)}`
     + ` · 缓存读 ${fmtTok(s.cacheRead)} · 缓存写 ${fmtTok(s.cacheWrite)} · 输出 ${fmtTok(s.output)}">`
-    + m('st-n', '轮次', '轮', s.turns)
+    + m('st-n', '步数', '步', s.turns)
     + m('st-i', '输入', '入', s.input)
     + m('st-cr', '缓存读', '读', s.cacheRead)
     + m('st-cw', '缓存写', '写', s.cacheWrite)

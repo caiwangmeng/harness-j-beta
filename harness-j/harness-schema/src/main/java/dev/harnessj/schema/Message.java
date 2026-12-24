@@ -150,6 +150,44 @@ public record Message(String id, Role role, String toolCallId, List<Part> parts,
         return role == Role.USER && !isObservation() && !isEngineAuthored();
     }
 
+    /**
+     * 是否算「渲染轨的一轮起点」—— <b>页面/回放唯一轮次判据</b>，也是 {@code turnCount} 的口径。
+     *
+     * <p>比 {@link #isHumanTurn()} 再严一档：整段文本都是 {@code synthetic} 的行同样不算轮。
+     * 因为 {@code isEngineAuthored()} 刻意<b>不看 synthetic</b>（它服务压缩轨，判"该不该保护真人
+     * 提问"，看 synthetic 会把压缩摘要误判成注入），而<b>老库的压缩 marker</b> 正是
+     * {@code Part.Text(text, synthetic=true)} 且 <b>origin 缺省</b>——{@code origin} 是后加的分量
+     * （见 {@link Part.Text} 注释）。这类行 {@code isHumanTurn()} 判 true，
+     * 前端 {@code js/history.js#isEngineInject} 却按注入处理、绝不为它开 {@code .wrap.turn}。
+     *
+     * <p>为什么必须存在"渲染轨"这个独立口径：速览条目（{@code /api/rail}）与总数（{@code turnCount}）
+     * 都得等于"前端实际画出来的 .wrap.turn 数"。任一处用了更宽的 {@code Seq.turnStart()}，
+     * 就会造出索引里有行、DOM 里无宿主的<b>点不到的死条目</b>，或者"共 17 轮 / 18 轮"两个总数打架
+     * （实测 web-1797933187331，见 历史迭代/20261223_速览引擎注入伪轮-实施记录.md）。
+     *
+     * <p>判据与前端 {@code isEngineInject} 逐字同构（前端是 {@code tp.every(注入)}，这里是它的对偶
+     * {@code !tp.some(人写)}）：{@code parts} 里只要有<b>任一</b>非 synthetic、非 ENGINE/SUBAGENT
+     * 的文本段，就仍是真人轮（掺了真人那句话就不是注入）。没有任何 text part 的行维持旧行为
+     * （算轮）——不因数据形状意外吞掉一轮。
+     *
+     * <p><b>刻意不复用 {@link #isEngineAuthored()}</b>：下面那个循环已经完整覆盖了它在本判据里的
+     * 作用（"整段都是 ENGINE/SUBAGENT"⇔"不存在人写/工具写的文本段"），再调一次是双份实现 ——
+     * 变异测试实测两处各删其一时行为不变、必须同删才红，正是冗余的信号。
+     * 单一判据只写在循环里这一处。
+     */
+    public boolean isRenderTurn() {
+        if (role != Role.USER || isObservation()) return false;
+        boolean anyText = false;
+        for (Part p : parts) {
+            if (!(p instanceof Part.Text t)) continue;
+            anyText = true;
+            if (!t.synthetic() && t.origin() != Part.Origin.ENGINE && t.origin() != Part.Origin.SUBAGENT) {
+                return true;
+            }
+        }
+        return !anyText;
+    }
+
     public String text() {
         StringBuilder sb = new StringBuilder();
         for (Part p : parts) {

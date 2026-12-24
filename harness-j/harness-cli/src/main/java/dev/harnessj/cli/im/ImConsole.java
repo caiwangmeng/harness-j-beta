@@ -117,6 +117,8 @@ final class ImConsole {
                     .append(",\"title\":").append(str(s.title()))
                     .append(",\"label\":").append(str(shown))
                     .append(",\"isIm\":").append(s.id().startsWith(ImDefaults.SESSION_PREFIX))
+                    // 字段名 turns 保留（管理台 JSON 契约，改名要两端同发版），但它记的是<b>模型步数</b>
+                    // 而非轮次 —— 见 Session#turns 注释。前端渲染时请标「步数」。
                     .append(",\"turns\":").append(s.turns())
                     .append(",\"cost\":").append(String.format(java.util.Locale.ROOT, "%.4f", s.totalCost()))
                     .append(",\"workdir\":").append(str(s.workDir()))
@@ -143,6 +145,7 @@ final class ImConsole {
             // displayTitle 会自己退到别名——不能因为"引擎查不到"就显示成裸 id。
             sb.append("{\"id\":").append(str(sid))
                     .append(",\"label\":").append(str(ImView.displayTitle(s, mount.nameOf(sid), sid)))
+                    // 同上：键名 turns 是模型步数（见 Session#turns），不是轮次
                     .append(",\"turns\":").append(s == null ? 0 : s.turns())
                     .append(",\"gone\":").append(s == null)
                     .append('}');

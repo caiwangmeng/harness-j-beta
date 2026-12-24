@@ -2,6 +2,7 @@ package dev.harnessj.store;
 
 import dev.harnessj.schema.Ids;
 import dev.harnessj.schema.Message;
+import dev.harnessj.schema.Part;
 import dev.harnessj.schema.Seq;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -113,9 +114,11 @@ class PageMessagesTest {
     }
 
     @Test
-    void 轮数口径与Seq的turnStart一致() {
-        // turnCount 走 JSON1，Seq.turnStart 走 Java 对象：两条路径判出的轮数必须相等，
-        // 否则前端「已加载 X / Y 轮」会自相矛盾。
+    void 轮数口径是渲染轨且SQL与Java两路一致() {
+        // turnCount 走 JSON1，Seq.renderTurn 走 Java 对象：两条路径判出的轮数必须相等，
+        // 否则前端「已加载 X / Y 轮」会自相矛盾（回退路径给老库无 JSON1 用）。
+        // 口径是<b>渲染轨</b>（引擎注入不算轮），刻意不等于 UI 轨 Seq.turnStart()：
+        // 那个数进的是页面两处"总轮数"，必须等于前端实际画出的 .wrap.turn 数。
         Path db = dir.resolve("turn.db");
         try (SqliteSessionStore store = new SqliteSessionStore(db)) {
             store.create("s1", "/tmp", "m");
@@ -125,11 +128,48 @@ class PageMessagesTest {
             store.appendMessage("s1", Message.user("u2", "二"));
             store.appendMessage("s1", Message.system("sy", "s"));
 
+            List<Seq> all = store.pageMessages("s1", 0, 100);
             int viaSql = store.turnCount("s1");
-            int viaJava = (int) store.pageMessages("s1", 0, 100).stream().filter(Seq::turnStart).count();
+            int viaJava = (int) all.stream().filter(Seq::renderTurn).count();
             assertEquals(2, viaSql, "observation 与 SYSTEM 都不算轮起点");
-            assertEquals(viaJava, viaSql, "两套口径必须一致");
+            assertEquals(viaJava, viaSql, "SQL 主路径与 Java 判据必须一致");
+            assertEquals(all.stream().filter(Seq::turnStart).count(), viaSql,
+                    "无注入时渲染轨与 UI 轨相等（下面那步才让它俩分家）");
+
+            // 注入伪轮：UI 轨算一轮、渲染轨不算 —— turnCount 必须跟着渲染轨走
+            store.appendMessage("s1", Message.engineUser("e1", "[harness-j 防死循环提醒] 别再重试"));
+            store.appendMessage("s1", Message.assistant("a2"));
+            int uiTrack = (int) store.pageMessages("s1", 0, 100).stream().filter(Seq::turnStart).count();
+            assertEquals(3, uiTrack, "UI 轨仍把注入算成轮（切页游标依赖它，勿动）");
+            assertEquals(2, store.turnCount("s1"), "总轮数必须剔掉注入，否则与速览条目数打架");
+            // 内存版同判据：两版 store 轮数不一致，测试与页面都会错乱
+            SessionStore mem = new InMemorySessionStore();
+            mem.create("s1", "/tmp", "m");
+            for (Seq s : store.pageMessages("s1", 0, 100)) mem.appendMessage("s1", s.message());
+            assertEquals(store.turnCount("s1"), mem.turnCount("s1"), "sqlite 与内存版口径必须相同");
         }
+    }
+
+    @Test
+    void 老库无origin的synthetic行不算轮() {
+        // origin 是后加的分量：老库压缩 marker 只有 synthetic=true。isEngineAuthored 刻意不看
+        // synthetic（服务压缩轨），所以这里靠 isRenderTurn 的 synthetic 分支兜住 —— SQL 与
+        // Java 两路都必须判"不算轮"，这正是两路最容易分家的一种数据。
+        Message legacy = new Message("m0", Message.Role.USER, null,
+                List.of(new Part.Text("What did we do so far?", true)), null, null, false, 0L);
+        assertFalse(legacy.isEngineAuthored(), "压缩轨不看 synthetic（该行为不改）");
+        assertTrue(legacy.isHumanTurn(), "所以 isHumanTurn 会把它算成真人轮 —— 渲染轨不能用它的");
+        assertFalse(legacy.isRenderTurn(), "渲染轨看 synthetic：整段 synthetic 不是提问");
+        SessionStore mem = new InMemorySessionStore();
+        mem.create("s1", "/tmp", "m");
+        mem.appendMessage("s1", Message.user("u1", "真提问"));
+        mem.appendMessage("s1", legacy);
+        assertEquals(1, mem.turnCount("s1"), "注入行不占总数");
+        // 掺了真人那句就仍是轮（every 语义，与前端 isEngineInject 同判据）
+        Message mixed = new Message("m1", Message.Role.USER, null,
+                List.of(new Part.Text("我补一句", false, Part.Origin.HUMAN),
+                        new Part.Text("引擎尾注", true, Part.Origin.ENGINE)), null, null, false, 0L);
+        assertTrue(mixed.isRenderTurn());
     }
 
     @Test

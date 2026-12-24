@@ -51,5 +51,57 @@ final class RunState {
      * （{@code run(...)} 里 {@code new RunState()}），所以这个兜底值不会跨会话串味。
      */
     volatile String lastFinish;
+
+    /**
+     * 本 run 内<b>最近一步</b>（{@code streamOnce}）的正文长度与尾部快照，由 {@code streamOnce} 写。
+     *
+     * <p>为什么必须在这里记，而不是在决策点读消息对象：{@code Phase1/Phase2 共用同一条 assistant}
+     * （{@code AgentEngine} 的 {@code boolean hadCalls = false;} 之前那条占位由 :430  appendMessage
+     * 产生），而每步收尾走的是 {@code assistant.withParts(...)} —— {@code Message.withParts}
+     * 是<b>整段替换</b>，Phase2 不产文本时 Phase1 写进去的计划句被静默抹掉。实测印证（全库
+     * assistant parts 形态统计）：{@code (reasoning, 无text, tool)} 652 条 vs
+     * {@code (reasoning, text, tool)} 428 条 —— 前者就是计划句被覆盖的现场。
+     * 所以在决策点读 {@code assistant.text()} 恒为空，只能由步内自记。
+     *
+     * <p>{@code lastStepTail} 只留尾部 64 字符（够判「…吗？」「要我…还是…」这类征询句），
+     * 不留整段正文：本类生命周期是 run，但 serve 同 JVM 多会话并发，全量正文驻留会顶穿
+     * {@code -XX:SoftMaxHeapSize=384m} 并把 G1 周期回收打回 full GC —— 这是有先例的。
+     */
+    int lastStepTextChars = -1;
+    volatile String lastStepTail;
+    /**
+     * 本 run 内最近一步的 output tokens（usage 缺失记 0）。
+     *
+     * <p>唯一用途是把 <b>mock 脚本耗尽</b>从「提前交卷」判据里剔出去。
+     * {@code MockLlmClient} 耗尽时是<b>显式发出</b> {@code Finish(FINISH_STOP, Usage.ZERO)}
+     * （见其脚本耗尽分支），所以它的 {@code providerFinish} 与真实 {@code end_turn}
+     * <b>同值为 "stop"</b>，兜底文案 "(mock 脚本耗尽，结束)" 也只有 14 字符 ——
+     * 收口值和长度两个维度都无法区分，只剩 {@code output==0} 这一条可用。
+     *
+     * <p>顺带好处：真实请求里「provider 一个 token 没吐就被掐流」同样落在 output==0，
+     * 那属于中断兜底（空壳/孤儿注入）的职责，不该由本判据处理，正好一并排除。
+     */
+    int lastStepOutput;
+    /**
+     * 本 run 内最近一步 provider 回传的收口<b>原值</b>（null = 该 provider 没发 Finish 事件）。
+     *
+     * <p><b>只作留痕维度，不作判据</b> —— 别指望它区分真假 end_turn：{@code MockLlmClient}
+     * 脚本耗尽时显式发 {@code Finish(FINISH_STOP, Usage.ZERO)}，与网关真回 {@code end_turn}
+     * <b>同值为 "stop"</b>，这个维度上两者不可分（能分的只有 output，见 {@link #lastStepOutput}）。
+     * 留着它是为了量「流里没有 Finish、被引擎兜底成 stop」这条分支在真实网关上多久发一次
+     * —— 那是一类此前完全看不见的静默形状。
+     */
+    volatile String lastProviderFinish;
+    /**
+     * 本 run 内「提前交卷」形状已命中的次数。
+     *
+     * <p>必须有：观测点在 {@code !hadCalls} 分支，而运行中转向（steering）会让同一 run
+     * 多次走到这里 —— 每次都打 WARN 就把日志刷没了（同 {@code doomBypassed} 的教训：
+     * 一条不发又回到"防护静默空转没人知道"）。故首条打 WARN，之后只累加计数并继续写事件。
+     */
+    int prematureDetections;
+    /** 本 run 内「Phase2 确实吐出过工具」的步数。>0 是「提前交卷」判据的必要前提。 */
+    int toolSteps;
+
     int turn;                         // 仅观测用：事件/日志带轮次
 }

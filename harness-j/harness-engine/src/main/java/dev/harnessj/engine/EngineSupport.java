@@ -30,6 +30,90 @@ final class EngineSupport {
         return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
+    /**
+     * 取<b>尾部</b>至多 64 个字符（{@link #preview} 取头部，两者用途相反故不合并）。
+     *
+     * <p>为「提前交卷」判据留的：征询句的特征在句尾（「…要我提交吗？」「…还是先进 P1？」），
+     * 截头部只会看到主语，判不出这是问还是陈述。
+     *
+     * <p>只留 64 字符而非常驻整段正文：本值写在 per-run 的 {@link RunState} 上，而 serve
+     * 是同 JVM 多会话并发，长 run 里每步都攥着整段文本会把堆往
+     * {@code -XX:SoftMaxHeapSize=384m} 以上顶，触发的是代价最高的那种回收。
+     */
+    static String tail64(CharSequence s) {
+        if (s == null || s.length() == 0) return "";
+        int max = 64;
+        return s.length() <= max ? s.toString() : "…" + s.toString().substring(s.length() - max);
+    }
+
+    /**
+     * 这段文本是否<b>像在征求授权</b>（「要我提交，还是你先看一遍？」／「需要我再重启吗？」）。
+     *
+     * <p>用途仅限给「提前交卷」观测事件打 {@code asking} 标注，<b>不参与任何判定</b>：
+     * 真启用补发时它是豁免条件 —— 对一句「要我 commit 吗？」发「现在就用工具执行它」，
+     * 等于引擎亲手把询问变成越权写操作。
+     *
+     * <p>判据只看<b>尾部</b>（所以调用方传 {@link #tail64} 的结果）：征询一律是句子的最后
+     * 一个动作，句中出现的「是否」多是在陈述内容而非提问。
+     *
+     * <p>刻意保守 —— <b>只放宽不误伤</b>的方向：漏判只是让第 2 步少一条豁免数据，
+     * 误判成征询才会漏掉真正该救的交卷。故用封闭的疑问标记（句末 ?／？、或句末带「吗／呢」），
+     * 不去猜「还是」「要不要」这类也能出现在陈述句里的词。
+     */
+    static boolean isAsking(String tail) {
+        if (tail == null || tail.isEmpty()) return false;
+        String t = tail.trim();
+        if (t.isEmpty()) return false;
+        char last = t.charAt(t.length() - 1);
+        if (last == '?' || last == '？') return true;
+        // 「……行吗」「……对吧」「……是不是」—— 问词在末尾两三个字内才算提问
+        int n = t.length();
+        if (n >= 2) {
+            String end = t.substring(Math.max(0, n - 3));
+            return end.contains("吗") || end.contains("呢") || end.contains("吧");
+        }
+        return false;
+    }
+
+    /**
+     * 尾部是否像在<b>声明还有动作没做</b>（「让我看一下 X」「接下来验证 Y」）。
+     * 给观测事件打 {@code plan} 标注用，<b>不参与判定</b>。
+     *
+     * <p>词表刻意保守，只收<b>第一人称 + 未来动作</b>这一类强指向的：「现在」「回到」
+     * 单独出现也可能是陈述（「现在只剩 .gitignore 了」），故一律要求带看/查/验证/改这类动词，
+     * 否则会把上一轮那条 130 字符正样本（「装配层的压缩模型<b>也要看一眼</b>」）漏掉。
+     *
+     * <p>词表放在方法内而非类字段：{@code EngineSupport} 的准入判据是"无状态纯函数"
+     * （见类注释），静态数组字段正是这次拆分明确要防的回退。
+     */
+    static boolean isPlanTail(String tail) {
+        if (tail == null || tail.isEmpty()) return false;
+        if (firstMark(tail,
+                "让我", "我先", "我来", "我去", "我再", "接下来", "下一步", "下面我",
+                "还要", "待会", "先看", "先查", "再看", "再查", "也要看", "接着做") != null) {
+            return true;
+        }
+        // 「现在」单独出现太可能是陈述（「现在只剩 .gitignore 了」），必须配动词才算计划
+        return tail.contains("现在") && hasVerb(tail);
+    }
+
+    /** 尾部是否像在<b>宣布这一步已做完</b>（「已确认」「全部完成」）—— 合法短收尾，第 2 步该豁免。 */
+    static boolean isConclusionTail(String tail) {
+        if (tail == null || tail.isEmpty()) return false;
+        return firstMark(tail,
+                "完成", "已收到", "都跑完", "已确认", "已核实", "没问题", "已通过", "校验通过",
+                "全部", "收尾", "以上", "结论", "无需", "不必", "不用", "已清理") != null;
+    }
+
+    private static String firstMark(String s, String... marks) {
+        for (String m : marks) if (s.contains(m)) return m;
+        return null;
+    }
+
+    private static boolean hasVerb(String s) {
+        return firstMark(s, "看", "查", "验证", "确认", "核实", "改", "读", "跑", "试") != null;
+    }
+
     /** 观测用极简 JSON 对象（字符串值自动加引号并转义，数字/布尔原样）。 */
     static String obj(Object... kv) {
         StringBuilder sb = new StringBuilder("{");

@@ -254,8 +254,10 @@ public final class InMemorySessionStore implements SessionStore {
         lock.readLock().lock();
         try {
             int n = 0;
+            // 渲染轨（与 SqliteSessionStore.turnCount 的 SQL 主路径同一判据）：引擎注入不算一轮。
+            // 两版 store 必须一致 —— 测试与页面都靠"换 store 不改轮数"这条前提。
             for (Message m : history.getOrDefault(sessionId, List.of())) {
-                if (m != null && m.role() == Message.Role.USER && !m.isObservation()) n++;
+                if (m != null && m.isRenderTurn()) n++;
             }
             return n;
         } finally {

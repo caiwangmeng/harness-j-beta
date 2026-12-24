@@ -33,4 +33,17 @@ public record Seq(long value, Message message) {
     public boolean turnStart() {
         return message != null && message.role() == Message.Role.USER && !message.isObservation();
     }
+
+    /**
+     * 「渲染轨」轮起点：{@link Message#isRenderTurn()} 的转发，坏行（message==null）退回
+     * {@link #turnStart()} 以保持既有行为，绝不因一条脏数据吞掉一轮。
+     *
+     * <p>{@code /api/rail} 索引、{@code countTurns} 页内轮数、{@code turnCount} 总轮数三处
+     * 都必须用它 —— 这是"速览条目数 == 前端 .wrap.turn 数"这条不变式的唯一支点。
+     * 分页切页（{@code cutTurns}）<b>刻意仍用 {@link #turnStart()}</b>：那是游标推进语义，
+     * 换成更宽的判据会改变每页装多少内容，连带影响已验收的首屏体积。
+     */
+    public boolean renderTurn() {
+        return message == null ? turnStart() : message.isRenderTurn();
+    }
 }

@@ -154,14 +154,40 @@ class RailTurnsTest {
     }
 
     @Test
-    void 索引轮判据与turnCount口径差是有意保留的() {
-        // 钉住"两套口径"这件事本身：railTurns 用真人轮，turnStart（UI 轨/分页游标）仍含注入。
-        // 谁把两者统一成一个判据，这条会红 —— 因为 /api/history 的切页与 totalTurns 会跟着变。
+    void 索引判据与切页判据的口径差是有意保留的() {
+        // 现在唯一保留的两轨差是：索引/计数（railTurns + countTurns + turnCount）走渲染轨，
+        // 而切页游标（cutTurns 里的 Seq.turnStart）仍走 UI 轨 —— 后者换成更严判据会改变
+        // 每页装多少内容，连带影响已验收的"首屏 < 300KB"（§7-1）。
+        // 谁把 cutTurns 也一起改了，这条会红。
         dev.harnessj.schema.Seq inj = new Seq(2L, inject(2, "提醒", Part.Origin.ENGINE));
         assertTrue(inj.turnStart(), "UI 轨：注入仍算轮首（分页游标依赖它，勿动）");
-        assertFalse(ServeCommand.isRailTurnStart(inj, inj.message()), "渲染轨：速览索引不算轮");
+        assertFalse(ServeCommand.isRailTurnStart(inj, inj.message()), "渲染轨：索引/计数不算轮");
         dev.harnessj.schema.Seq ask = new Seq(1L, user(1, "问"));
         assertTrue(ServeCommand.isRailTurnStart(ask, ask.message()));
+    }
+
+    @Test
+    void 速览条目数必须等于turnCount的总轮数() {
+        // 这是本次（2A）要钉死的不变式：同一会话页面上并列「共 N 轮」（= idx.turns.length）与
+        // 「已加载 X / Y 轮」（Y = totalTurns = turnCount()）。修前两者是 17 与 18 —— 因为
+        // turnCount 走 UI 轨而索引走渲染轨，差的那 1 就是注入伪轮。
+        // 断言写在同一份数据上，谁把两个判据改回不同轨，这条立刻红。
+        var store = new dev.harnessj.store.InMemorySessionStore();
+        store.create("s1", "/tmp", "m");
+        store.appendMessage("s1", user(1, "真提问一"));
+        store.appendMessage("s1", asst(2, "答一"));
+        store.appendMessage("s1", inject(3, "[harness-j 防死循环提醒] 别再重试", Part.Origin.ENGINE));
+        store.appendMessage("s1", asst(4, "换个方法后答完"));
+        store.appendMessage("s1", user(5, "真提问二"));
+        store.appendMessage("s1", obs(5, "输出"));
+
+        List<dev.harnessj.schema.Seq> win = store.pageMessages("s1", 0, 100);
+        int indexed = ServeCommand.railTurns(win, WebDefaults.DEF_RAIL_LEAD_CHARS).size();
+        assertEquals(store.turnCount("s1"), indexed, "总轮数与速览条目数必须同源");
+        assertEquals(2, indexed, "两条真人提问；注入不占名额");
+        assertEquals(2, ServeCommand.countTurns(win), "页内轮数（分子）也同轨，否则已加载会超过总共");
+        assertEquals(3, win.stream().filter(dev.harnessj.schema.Seq::turnStart).count(),
+                "UI 轨仍是 3 —— 切页判据没被顺手动过");
     }
 
     /* ---------------- 回答选取（对齐 DOM 判据） ---------------- */

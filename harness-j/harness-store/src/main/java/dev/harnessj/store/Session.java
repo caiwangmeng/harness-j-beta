@@ -8,6 +8,14 @@ import java.time.Instant;
  *
  * <p>token 分档一律取模型回传的 usage 原值：{@code inputTokens} 为<b>未缓存</b>的输入，
  * 命中读/写缓存各占一列（Anthropic 的 input_tokens 本身就不含缓存；OpenAI 侧由 provider 减掉）。
+ *
+ * <p><b>{@code turns} 这个字段名是历史遗留，它记的是「模型步数」而不是「轮次」</b>：
+ * {@code AgentEngine} 在 ReAct 内层循环里每发生一次真实 LLM 调用就 {@code addTurns(sid,1)}
+ * （一次用户提问可以让模型跑几十步）。实测本库某会话 {@code turns=234} 而真人轮只有 17，
+ * 差 13 倍；跨 14 个会话该值恒等于「非摘要 assistant 行数」（同一件事的两种数法）。
+ * 要「会话轮数」请用 {@code SessionStore#turnCount}（渲染轨，等于前端画出的 .wrap.turn 数）。
+ * 展示层文案已统一为「步数」，字段名保留是为了不牵动 JSON 契约（{@code /api/stats}、
+ * {@code ImConsole} 的 {@code "turns"}）两侧必须同发版的问题。
  */
 public record Session(String id, String workDir, String model, String title,
                       long turns, double totalCost,

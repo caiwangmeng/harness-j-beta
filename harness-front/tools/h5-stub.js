@@ -116,8 +116,11 @@ function pageHistory(q) {
     newest: out.length ? out[out.length - 1].seq : 0,
     oldest: out.length ? out[0].seq : 0,
     hasMore: (win.length > out.length) || (out.length && out[0].seq > 1),
-    turns: out.filter(isTurnStart).length,
-    totalMsgs: MSGS.length, totalTurns: MSGS.filter(isTurnStart).length, maxChars: 4000,
+    // 计数走「渲染轨」（与修后 ServeCommand.countTurns / turnCount 同口径）：引擎注入不占名额。
+    // 注意上面的**切页循环**仍用 isTurnStart（UI 轨）—— 那是游标推进语义，后端 cutTurns 也留着，
+    // 两侧必须各自对齐，否则速览总数与分页器总数会打架（就是用户报的 17 vs 18）。
+    turns: out.filter(isHumanTurn).length,
+    totalMsgs: MSGS.length, totalTurns: MSGS.filter(isHumanTurn).length, maxChars: 4000,
   };
 }
 
@@ -162,7 +165,8 @@ function railIndex(q, src) {
     oldest: page.length ? page[0].seq : (rows.length ? rows[0].seq : 0),
     newest: rows.length ? rows[rows.length - 1].seq : 0,
     hasMore: page.length > 0 && page[0].seq > 1,
-    count: page.length, totalTurns: list.filter(isTurnStart).length, maxChars: 260,
+    // 与 /api/history 的 totalTurns 同轨（渲染轨）：两个接口报不同总数，页面就会自相矛盾
+    count: page.length, totalTurns: list.filter(isHumanTurn).length, maxChars: 260,
   };
 }
 

@@ -182,7 +182,10 @@ public final class ImBridge implements ImHost {
                 .kv("标题", s == null ? "(未落库)" : (s.title() == null || s.title().isBlank() ? "—" : s.title()))
                 .kv("工作区", s == null || s.workDir() == null ? runner.defaultWorkDir() : s.workDir())
                 .kv("模型", s == null ? "—" : s.model())
-                .kv("轮次", s == null ? 0 : s.turns())
+                // 「步数」不是「轮次」：Session.turns 由引擎在 ReAct 内层循环里每次真实 LLM
+                // 调用 +1，一次提问可以跑几十步（实测某会话 234 步 / 真人轮只有 17）。
+                // 与页面顶栏同文案，别一处叫轮次一处叫步数。
+                .kv("步数", s == null ? 0 : s.turns())
                 .kv("花费", s == null ? "$0" : String.format(java.util.Locale.ROOT, "$%.4f", s.totalCost()))
                 .kv("运行中", runner.busy(sid) ? "是" : "否")
                 .kv("慢思考", Boolean.TRUE.equals(runner.thinkingOf(sid)) ? "开" : "关")
@@ -398,7 +401,8 @@ public final class ImBridge implements ImHost {
             boolean cur = s.id().equals(now);
             String mark = cur ? "▶ " : "";
             String t = label(s.id(), 26);
-            String meta = s.turns() + " 轮 · $" + String.format(java.util.Locale.ROOT, "%.4f", s.totalCost())
+            // 同 ImBridge 卡片：Session.turns 是模型步数，不是轮次（一次提问可跑几十步）
+            String meta = s.turns() + " 步 · $" + String.format(java.util.Locale.ROOT, "%.4f", s.totalCost())
                     + " · " + ImView.when(s.updatedAt()) + (runner.busy(s.id()) ? " · 运行中" : "");
             // 一行一个按钮（rowButton）：普通 button 在飞书里是横排，
             // 十几条会话挤成三五行会把标题压成几个字，那就不叫列表了。

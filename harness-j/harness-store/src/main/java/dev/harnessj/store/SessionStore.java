@@ -86,20 +86,28 @@ public interface SessionStore {
     int messageCount(String sessionId);
 
     /**
-     * 会话内的「轮数」= 轮边界条数，口径与 {@code Seq.turnStart()} 严格一致
-     * （Role=USER 且非 observation）。分页响应里的 totalTurns 用它。
+     * 会话内的「轮数」= <b>渲染轨</b>轮边界条数，口径与 {@code Message#isRenderTurn()} 严格一致
+     * （Role=USER、非 observation、且不是引擎注入）。分页响应里的 totalTurns 用它。
      *
-     * <p><b>与压缩轨的口径差（有意为之）</b>：本方法是 UI/统计轨，仍把引擎注入
-     * （doom-loop 提醒、压缩续跑提示、子任务报告、压缩 marker）计入轮数——改它需要同时
-     * 动 {@code turnCount()} 的 SQL(JSON1) 主路径与 Java 回退路径，且会让已展示过的
-     * {@code totalTurns} 变小。压缩/视图轨（{@code Compactor.protectStartByTurns}、
-     * {@code SummaryCompactor.turnStarts/alignBoundary/prune}）已改用
-     * {@code Message.isHumanTurn()} 排除注入，因为那边错一轮就会把真人提问挤进摘要区、
-     * 直接改变模型看到什么。两边数字在有注入的会话上会相差注入条数，不是 bug。
+     * <p><b>为什么是渲染轨而不是 UI 轨（{@code Seq.turnStart()}）</b>：这个数直接进页面两处
+     * "总轮数"（{@code /api/history}、{@code /api/rail} 的 {@code totalTurns}），必须等于前端
+     * 实际画出的 {@code .wrap.turn} 数与速览条目数。用更宽的 UI 轨就会出现同一会话并列
+     * 「已加载 N / 18 轮」与「共 17 轮」两个总数（实测 web-1797933187331，差的那 1 是
+     * doom-loop 防死循环提醒注入）。
+     *
+     * <p><b>与压缩轨的口径差（仍有意保留）</b>：压缩/视图轨（{@code Compactor.protectStartByTurns}、
+     * {@code SummaryCompactor.turnStarts/alignBoundary/prune}）用 {@code Message.isHumanTurn()}，
+     * 那里错一轮就会把真人提问挤进摘要区、直接改变模型看到什么，所以它不看 synthetic；
+     * 而本方法看（老库压缩 marker 只有 synthetic=true、origin 缺省）。两者只在"整段 synthetic
+     * 且 origin 缺省"这种老库形态上相差，见 {@code Message#isRenderTurn()}。
+     *
+     * <p>切页判据 {@code ServeCommand.cutTurns} <b>仍用 UI 轨</b>（游标推进语义，换判据会改变
+     * 每页装多少内容、影响已验收的首屏体积）。渲染轨恒为 UI 轨的子集，故页内计数
+     * （{@code countTurns}）与总数同轨后，「已加载」不可能超过「总共」。
      *
      * <p>别拿 {@code Session#turns()} 替代：那是引擎每<b>模型步</b> +1 的累计值（含子智能体回计），
-     * 一次用户提问可能烧掉几十步。页面若把两套"轮"混着显示，就会出现
-     * 「已加载 8 / 27 轮」与顶栏「轮次 213」互相打脸。
+     * 一次用户提问可能烧掉几十步（实测本库某会话 turns=234 而真人轮只有 17）。
+     * 页面若把两套"轮"混着显示，就会出现顶栏与分页器互相打脸。
      */
     int turnCount(String sessionId);
 

@@ -486,28 +486,55 @@ public final class SqliteSessionStore implements SessionStore, AutoCloseable {
     /**
      * 轮数走 JSON1 一条索引内计数（与 {@code migrate()} 的回填同一口径）。老库没有 JSON1
      * 就退回游标遍历——O(n) 但只在页面拉历史时发生一次，且不能因为它把整个接口打红。
+     *
+     * <p><b>口径是「渲染轨」（{@code Message.isRenderTurn()}），不是 UI 轨的 {@code Seq.turnStart()}</b>：
+     * 这个数进的是页面两处"总轮数"（{@code /api/history} 与 {@code /api/rail} 的 {@code totalTurns}），
+     * 必须等于前端实际画出的 {@code .wrap.turn} 数与速览条目数，否则同一会话并列
+     * 「已加载 N / 18 轮」与「共 17 轮」两个总数（实测 web-1797933187331，
+     * 见 历史迭代/20261223_速览引擎注入伪轮-实施记录.md）。
+     *
+     * <p>SQL 里那段 {@code json_each} 与 {@link Message#isRenderTurn()} 的布尔代数<b>逐字同构</b>
+     * （实测 3503 行逐条比对，SQL 与 Java 判据零差异）：
+     * {@code 没有 text 段 || 存在某个 text 段（非 synthetic 且 origin∉{ENGINE,SUBAGENT}）}。
+     * {@code origin} 是后加的分量，老库压缩 marker 只有 {@code synthetic=true}，所以两个维度都得判。
+     * 代价实测：726 条的会话 19ms，且只在拉历史/索引时各调一次，不在流式热路径上。
+     *
+     * <p>切页判据（{@code ServeCommand.cutTurns}）<b>仍用 UI 轨</b>：那是游标推进语义，换成更严的
+     * 判据会改变每页装多少内容，连带影响已验收的"首屏 &lt; 300KB"。分子（{@code countTurns}）已同步
+     * 到渲染轨，而渲染轨恒为 UI 轨的子集，故「已加载」不可能超过「总共」。
      */
     @Override
     public int turnCount(String sessionId) {
         if (sessionId == null) return 0;
         try (PreparedStatement ps = db.prepareStatement(
-                "SELECT COUNT(*) FROM message WHERE session_id=?"
-                        + " AND json_extract(data,'$.role')='USER'"
-                        + " AND json_extract(data,'$.toolCallId') IS NULL")) {
+                "SELECT COUNT(*) FROM message m WHERE m.session_id=?"
+                        + " AND json_extract(m.data,'$.role')='USER'"
+                        + " AND json_extract(m.data,'$.toolCallId') IS NULL"
+                        + " AND (NOT EXISTS (SELECT 1 FROM json_each(json_extract(m.data,'$.parts')) p"
+                        + "                  WHERE json_extract(p.value,'$.k')='text')"
+                        + "      OR EXISTS (SELECT 1 FROM json_each(json_extract(m.data,'$.parts')) p"
+                        + "                 WHERE json_extract(p.value,'$.k')='text'"
+                        + "                   AND COALESCE(json_extract(p.value,'$.synthetic'),0)<>1"
+                        + "                   AND COALESCE(json_extract(p.value,'$.origin'),'')"
+                        + "                       NOT IN ('ENGINE','SUBAGENT')))")) {
             ps.setString(1, sessionId);
             ResultSet rs = ps.executeQuery();
             return rs.next() ? rs.getInt(1) : 0;
         } catch (Exception noJson1) {
             // 老库无 JSON1：退回全量遍历。O(n) 但只在页面拉历史时发生，且不能因为它把接口打红。
+            // 回退路径必须与 SQL 同一判据 —— 两条路径判出不同轮数，前端两处总数就会打架。
             int n = 0;
-            for (Message m : messages(sessionId)) if (isTurnStart(m)) n++;
+            for (Message m : messages(sessionId)) if (isRenderTurn(m)) n++;
             return n;
         }
     }
 
-    /** 与 {@code Seq.turnStart()} 同一判据，两处都要用故显式命名而不是就地写条件。 */
-    private static boolean isTurnStart(Message m) {
-        return m != null && m.role() == Message.Role.USER && !m.isObservation();
+    /**
+     * 渲染轨轮起点，与 {@code Seq.renderTurn()} / {@code Message.isRenderTurn()} 同一判据。
+     * SQL 主路径与 Java 回退路径两处都要用，故显式命名而不是就地写条件。
+     */
+    private static boolean isRenderTurn(Message m) {
+        return m != null && m.isRenderTurn();
     }
 
     @Override

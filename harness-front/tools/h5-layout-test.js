@@ -115,16 +115,26 @@ async function main() {
   /* ---------- 2. 分级只砍次要信息，标签与命中率始终留着 ---------- */
   await size(1280); await wait(320);
   let p = await probe();
-  ok('1280 全量标签在场（缓存读/轮次都写全）', p.lbTxt === '命中' && p.segs.length === 5
-    && /缓存读/.test(p.statsTxt) && /轮次/.test(p.statsTxt), { statsTxt: p.statsTxt, segs: p.segs, rv: p.rvTxt });
+  // 断言的是「步数」而非「轮次」：顶栏那个数来自 session.turns，实为模型步数
+  // （一次提问可跑几十步），文案已纠偏。类名仍是 st-n（CSS 契约不动）。
+  // 1280 > 分级阈值 1240px，此处**本就该是长标签**：topbar.css 的 `@media (max-width:1240px)`
+  // 才把 `.lf` 换成 `.lm`（实测 1280 时 .lf=inline/.lm=none，1240 起反过来）。
+  // 原断言写的是 `lbTxt === '命中'`（短标签），与 CSS 契约相反 —— 在未改动的基线上就红，
+  // 属既有错断（git stash 复跑验证过），与本次把「轮次」改成「步数」无关。
+  // 一并把长/短两档都钉住：短标签由下面 1112 那条断言，两档之间必须真的发生切换。
+  ok('1280 全量标签在场（长标签档：缓存读/步数/缓存命中都写全）', p.lbTxt === '缓存命中'
+    && p.segs.length === 5 && /缓存读/.test(p.statsTxt) && /步数/.test(p.statsTxt),
+    { statsTxt: p.statsTxt, segs: p.segs, lbTxt: p.lbTxt, rv: p.rvTxt });
   await size(1112); await wait(320);
   p = await probe();
   ok('1112 长标签让位成单字、撤销只剩图标、上下文只留百分比',
-    p.segs.length === 5 && p.rvLbVis === false && p.ctxTokVis === false,
-    { segs: p.segs, rvLbVis: p.rvLbVis, ctxTokVis: p.ctxTokVis, ctxTxt: p.ctxTxt });
+    // lbTxt 必须真的切成短标签「命中」：上面 1280 钉长标签档、这条钉短标签档，
+    // 两档合起来才锁住 1240px 这个切换点（只断言一档时，把阈值改到任何位置都测不出来）。
+    p.segs.length === 5 && p.rvLbVis === false && p.ctxTokVis === false && p.lbTxt === '命中',
+    { segs: p.segs, rvLbVis: p.rvLbVis, ctxTokVis: p.ctxTokVis, ctxTxt: p.ctxTxt, lbTxt: p.lbTxt });
   await size(980); await wait(320);
   p = await probe();
-  ok('980 砍掉轮次/缓存写，命中率仍在', p.segs.join(',') === 'st-i,st-cr,st-o' && p.hitTxt === '40%', { segs: p.segs, hit: p.hitTxt, statsTxt: p.statsTxt });
+  ok('980 砍掉步数/缓存写，命中率仍在', p.segs.join(',') === 'st-i,st-cr,st-o' && p.hitTxt === '40%', { segs: p.segs, hit: p.hitTxt, statsTxt: p.statsTxt });
   await size(800); await wait(320);
   p = await probe();
   ok('800 路径让位、只剩 入/出 + 命中', !p.wdVis && p.segs.join(',') === 'st-i,st-o' && p.hitTxt === '40%',

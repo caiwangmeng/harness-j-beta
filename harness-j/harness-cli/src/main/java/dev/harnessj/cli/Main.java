@@ -499,6 +499,11 @@ public final class Main {
         }
     }
 
+    /**
+     * 会话表（{@code harness-j sessions}）。列名 {@code turns} 刻意保留英文标识符不改：
+     * 它是机器可解析的表头，可能被脚本 grep。注意该值是<b>模型步数</b>而非轮次
+     * （见 {@code Session#turns}），要轮数用 {@code SessionStore#turnCount}。
+     */
     private static void printSessions(SessionStore store) {
         for (Session s : store.listSessions()) {
             System.out.printf("%-28s %-40s turns=%-4d in=%-8d cache=%d/%d out=%-6d hit=%.0f%% updated=%s%n",
