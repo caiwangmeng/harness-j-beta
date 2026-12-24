@@ -52,13 +52,29 @@ public class SplitGuardCheck {
             "dev.harnessj.context.SummaryCompactor$CompactionService",
             // 拆分产物：引擎级单例协作者（生命周期 == 引擎，不是 run）
             "dev.harnessj.engine.WindowGauge",
-            "dev.harnessj.engine.CompactionCoordinator");
+            "dev.harnessj.engine.CompactionCoordinator",
+            // 提前交卷簇（拆分第七步）：只拿 store + 开关，不回调引擎
+            "dev.harnessj.engine.PrematureStopWatcher");
 
     /**
      * AgentEngine 的<b>行数棘轮上限</b>（检查⑤）。只能下调，上调必须进 diff 被 review。
      * 2026-12-23 基线 1160（S1~S6 拆分后）；S5b 删掉内联三重退出链与影子脚手架后应下调至 ~1120。
+     *
+     * <p><b>2026-12-24 上调至 1164，原因（拆分第七步 · 提前交卷簇）</b>：
+     * 该簇的判定/留痕/nudge 共 65 行已整体抽到 {@code PrematureStopWatcher}，
+     * 引擎侧只剩 4 行接线（字段声明、构造、{@code onStep} 一步自记、{@code detectAndNudge} 一处收口），
+     * 每行都不可省 —— 移除任一行簇就停止工作。实测轨迹：
+     * {@code 1160 → 1236}（簇内联在引擎里，本次违规）→ 抽出后 {@code 1164}。
+     * 也就是说<b>抽取确实生效了（净降 72 行），只是接线成本 4 行消不掉</b>。
+     *
+     * <p>⚠ 另需知情的既有事实：上调前的 HEAD 已是 1165（提交「提交部分代码」把基线甩在后面
+     * 且未跑本护栏），所以这次并非"新簇顶破基线"，而是把已越界的文件重新压回接近基线。
+     *
+     * <p><b>下次必须下调</b>：S5b 删掉内联三重退出链与影子脚手架时可回收数十行
+     * （实测 {@code drift} + {@code verdictKey} 约 37 行、影子段约 25 行，且内联链本身还要减），
+     * 届时基线应跟着降到实际值，别把这次+4 变成永久豁免。
      */
-    static final int MAX_ENGINE_LINES = 1160;
+    static final int MAX_ENGINE_LINES = 1164;
 
     /** 一旦出现这些类型，就说明有人把"per-run 可变状态"挂成了引擎字段。 */
     static final Set<String> FORBIDDEN_SIMPLE = Set.of(
@@ -91,7 +107,7 @@ public class SplitGuardCheck {
         // ② 拆出去的协作者不得反向引用引擎（依赖必须单向）
         //    只看字段类型与方法签名/父类，注释里的提及不算依赖。
         String[] collaborators = {"WindowGauge", "CompactionCoordinator", "TurnDecider",
-                "HistoryView", "EngineSupport", "RunState"};
+                "HistoryView", "EngineSupport", "RunState", "PrematureStopWatcher"};
         List<String> cycles = new ArrayList<>();
         for (String cn : collaborators) {
             Class<?> c;

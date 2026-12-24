@@ -1,5 +1,7 @@
 package dev.harnessj.snapshot;
 
+import dev.harnessj.common.SnapshotDefaults;
+
 /**
  * 快照（影子 git）运行策略。
  *

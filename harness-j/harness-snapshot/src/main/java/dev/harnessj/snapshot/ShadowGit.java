@@ -103,7 +103,7 @@ public final class ShadowGit implements SnapshotHook {
      */
     @Override
     public boolean available() {
-        if (disabled) return false;
+        if (disabled || policy.forceOff()) return false;
         // 软熔断：到期自动恢复。12-22 那次事故里，一次竞态就让整个工作区「本进程永久失去快照」，
         // 而 ~/.harness/skills 这类不在用户 git 仓库里的目录并没有第二重退路——永久熔断代价过高。
         long until = breakUntilMs;
@@ -236,15 +236,24 @@ public final class ShadowGit implements SnapshotHook {
             // 「update-ref ... nonexistent object」就是这么来的。
             boolean stepOk = updateRef(stepRef, commit);
             boolean headOk = updateRef(headRef(sid), commit);
+            // 「可达」的判据是<b>任一</b> ref 锚上了：step ref 与 head ref 只要有一个指向它，
+            // gc 就删不掉，这个 commit 当链头是安全的。原来两个 updateRef 都吞异常且之后
+            // 无条件写缓存，才是野指针的来源。
+            boolean anchored = stepOk || headOk;
 
-            if (stepOk) {
-                // 有 ref 锚点 → 对象可达 → 可以放心当链头用
+            if (anchored) {
                 softFailures.set(0);
                 headCache.put(sid, commit);
+                if (!stepOk) {
+                    // 撤销点仍可达（靠 head ref），只是这一步不在 step 序列里，
+                    // 后续按 step ref 数步数会少算一轮 —— 报警但不弃帧。
+                    alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.REF_FAIL, commit, seq,
+                            "step ref 未写入但 head ref 已锚定，快照仍可达（步数统计可能少 1）");
+                }
             } else {
-                // 无锚点 → 绝不能写进缓存，否则下一轮 commit-tree -p 指向一个可能已被删的对象
+                // 无任何锚点 → 绝不能写进缓存，否则下一轮 commit-tree -p 指向一个随时可能被删的对象
                 headCache.remove(sid);
-                softFail("step ref 未写入（" + stepRef + "）");
+                softFail("两个 ref 均未写入（" + stepRef + "）");
                 alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.RESCUE, commit, seq,
                         "本轮快照未能锚定，已弃帧；链头回退到上一个可信快照，未污染后续轮次");
             }
@@ -270,7 +279,9 @@ public final class ShadowGit implements SnapshotHook {
                             "断链时有旧 ref 未删除，本轮跳过回收（只是磁盘晚点释放）");
                 }
             }
-            return stepOk ? commit : (headOk ? commit : null);
+            // 只有「确实可达」才把 hash 交出去：引擎会把它记进 StepFinish.part，
+            // revert 据此定位回滚点。交出不可达的 hash = 给用户一个点不开的撤销按钮。
+            return anchored ? commit : null;
         } catch (InterruptedException ie) {
             // 被中断：恢复标记位后返回 null。绝不能掉进下面的 catch(Exception) 被判成熔断——
             // git 没坏，是这一轮被停了。这正是本次要修的「一次偶然 = 永久失去撤销」的又一形态。

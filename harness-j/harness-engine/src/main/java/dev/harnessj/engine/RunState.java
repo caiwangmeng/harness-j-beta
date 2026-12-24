@@ -72,24 +72,26 @@ final class RunState {
     /**
      * 本 run 内最近一步的 output tokens（usage 缺失记 0）。
      *
-     * <p>唯一用途是把 <b>mock 脚本耗尽</b>从「提前交卷」判据里剔出去。
-     * {@code MockLlmClient} 耗尽时是<b>显式发出</b> {@code Finish(FINISH_STOP, Usage.ZERO)}
-     * （见其脚本耗尽分支），所以它的 {@code providerFinish} 与真实 {@code end_turn}
-     * <b>同值为 "stop"</b>，兜底文案 "(mock 脚本耗尽，结束)" 也只有 14 字符 ——
-     * 收口值和长度两个维度都无法区分，只剩 {@code output==0} 这一条可用。
+     * <p><b>只挡得住脚本耗尽兜底，挡不住正常结束的脚本</b> —— 这是 V1/V2 实验打出来的，
+     * 别再当成 mock 隔离手段：{@code MockLlmClient} 耗尽时发 {@code Finish(STOP, Usage.ZERO)}
+     * 确实 output==0，但测试脚本<b>自己写的最后一步</b>是 {@code Usage(6,1,…)}（output=1），
+     * 与真实提前交卷同貌，V2 实测照样打穿 {@code EventSequenceGoldenTest} 等 3 处。
+     * ⇒ mock 隔离只能靠 {@code EngineConfig.prematureStopNudge} 开关，见 watcher。
      *
-     * <p>顺带好处：真实请求里「provider 一个 token 没吐就被掐流」同样落在 output==0，
-     * 那属于中断兜底（空壳/孤儿注入）的职责，不该由本判据处理，正好一并排除。
+     * <p>剩下的实际用途：真实请求里「provider 一个 token 没吐就被掐流」也落在 output==0，
+     * 那属于中断兜底（空壳/孤儿注入）的职责，这里顺手排除。
      */
     int lastStepOutput;
     /**
      * 本 run 内最近一步 provider 回传的收口<b>原值</b>（null = 该 provider 没发 Finish 事件）。
      *
-     * <p><b>只作留痕维度，不作判据</b> —— 别指望它区分真假 end_turn：{@code MockLlmClient}
-     * 脚本耗尽时显式发 {@code Finish(FINISH_STOP, Usage.ZERO)}，与网关真回 {@code end_turn}
-     * <b>同值为 "stop"</b>，这个维度上两者不可分（能分的只有 output，见 {@link #lastStepOutput}）。
-     * 留着它是为了量「流里没有 Finish、被引擎兜底成 stop」这条分支在真实网关上多久发一次
-     * —— 那是一类此前完全看不见的静默形状。
+     * <p><b>只作留痕维度，不作判据</b>：{@code MockLlmClient} 耗尽时显式发
+     * {@code Finish(FINISH_STOP, Usage.ZERO)}，与网关真回 {@code end_turn} <b>同值为 "stop"</b>，
+     * 这个维度上真假交卷根本不可分。
+     *
+     * <p>留着它是为了量另一件事：{@code AgentEngine} 收口分层的最后一支是「provider 没发
+     * Finish → 引擎兜底成 stop」，这条分支在真实网关上多久走一次此前完全看不见；
+     * 本字段非 null 即说明走的是 provider 明示，为 null 则是引擎代答。
      */
     volatile String lastProviderFinish;
     /**

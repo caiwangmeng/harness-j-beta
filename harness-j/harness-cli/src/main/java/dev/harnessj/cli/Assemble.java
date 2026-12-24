@@ -6,6 +6,7 @@ import dev.harnessj.common.RepoPaths;
 import dev.harnessj.engine.AgentEngine;
 import dev.harnessj.engine.EngineConfig;
 import dev.harnessj.event.EventBus;
+import dev.harnessj.event.Events;
 import dev.harnessj.llm.LlmClient;
 import dev.harnessj.llm.MockLlmClient;
 import dev.harnessj.llm.RetryPolicy;
@@ -115,6 +116,13 @@ public final class Assemble {
         // of() 而非 new：同一工作区复用同一实例（共享 init/index/熔断状态），不同工作区各自独立
         // —— 会话切目录后 forSession() 会取到对应目录的实例，快照范围与工具写入范围这才对得上。
         SnapshotHook snapshots = (o.noSnapshot || homeDir) ? SnapshotHook.noop() : ShadowGit.of(workDir, dataDir);
+        // 快照告警接进总线（P10：事件形态属装配决策，snapshot 模块自身不依赖 harness-event）。
+        // 这三行整块删掉即可让本模块只留日志、不进总线，核心与 snapshot 都不用改。
+        snapshots.setAlertSink(a -> bus.publish(new Events.ErrorOccurred(
+                a.sessionId(), "snapshot:" + a.kind(),
+                a.workTree() + " :: " + a.detail())));
+        log.info("snapshot policy {}",
+                snapshots instanceof ShadowGit sg ? sg.policy().describe() : "off");
 
         ModelLimit limit = r.limit != null ? r.limit : ModelLimits.of(o.model);
         // 审批等待上限与「拒绝后是否继续跑」必须可配：
@@ -123,8 +131,12 @@ public final class Assemble {
         // 而 continueLoopOnDeny 硬编码 false，一次没人点的审批 = 整轮作废（实测扔掉 33 / 53 轮）。
         long approvalTimeout = longConf("HARNESS_APPROVAL_TIMEOUT_MS", EngineDefaults.DEF_APPROVAL_TIMEOUT_MS);
         boolean continueOnDeny = boolConf("HARNESS_CONTINUE_ON_DENY", true);
+        // 提前交卷补发：默认关。mock 测试的最后一步与真实交卷形状完全同貌
+        // （stop + 零工具 + 短文本 + output>0，实测打断 2 个既有测试），
+        // 任何文本判据都分不开 —— 隔离只能靠这个开关。
+        boolean prematureNudge = boolConf("HARNESS_PREMATURE_NUDGE", false);
         EngineConfig cfg = new EngineConfig(o.model, limit, workDir,
-                o.thinking, o.plan, o.turns, approvalTimeout, continueOnDeny, r.compaction);
+                o.thinking, o.plan, o.turns, approvalTimeout, continueOnDeny, r.compaction, prematureNudge);
         // 摘要/压缩走 small_model（若配置了），预留量随 compaction.reserved 走。[OC small_model]
         String compModel = o.smallModel != null ? o.smallModel : o.model;
         ModelLimit compLimit = o.smallLimit != null ? o.smallLimit : limit;

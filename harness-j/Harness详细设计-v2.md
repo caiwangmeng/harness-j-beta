@@ -555,6 +555,18 @@ todo(session_id, content, status, priority, position)      -- F-31
 - 影子仓库：`GIT_DIR=<data>/snapshot/<projectHash>`，work-tree=真实 workDir，用户 `.git` 零污染；首次 init 用
   `objects/info/alternates` 指向源仓库 objects（免重算哈希，大仓友好）+ 复制 index；尊重 .gitignore（check-ignore）、跳过 >
   2MB、每小时 `gc --prune=7.days`。
+
+- **回收的三条约束**（12-22 熔断事故的复盘，实现曾写成 `prune --expire=now` 而偏离本节）：
+  ① `--expire` 必须是**正缓冲**——git 按 mtime 判定 loose 对象，本轮刚 `commit-tree` 出的对象 mtime==now，
+  零缓冲会在它还没写上 ref 时被当场删掉（`repack -a -d` 自身默认保留近两周不可达对象，不是杀手）；
+  ② **顺序必须是「先锚定 ref → 再删旧 ref → 最后回收」**，反过来等于自己制造无保护窗口；
+  ③ 影子仓低于体积闸门（默认 64MiB，实测仅 5.1M）就跳过回收——没东西可省就别去和 track 抢同一个 gitDir。
+  参数全在 `SnapshotPolicy`（模块内，`-Dharness.snapshot.*` 可覆盖），不进 harness-common。
+
+- **失败形状**：ref 写不进属软失败，只弃当帧并累计（默认 3 次才软熔断，冷却 30 分钟自愈，
+  因为 `~/.harness/skills` 这类目录不在用户 git 仓库内，永久熔断等于没有第二重退路）；
+  只有 git 超时/无 git 才是硬关闭（不自愈）。链头**只写"确实可达"的 commit**，
+  锚定失败必须 `headCache.remove` —— 原实现无条件 put 野指针，才把一次竞态放大成整工作区永久失效。
 - track()：`git add -A` + `git write-tree` → hash；step 前预捕获、step-finish 记入 part（§2⑦）→ patch part（文件增删行数）供
   UI/diff。
 - revert(messageId)：扫其后 assistant parts 的 snapshot.files → `git checkout <hash> -- file`（快照无则删）；undo=回上一条用户消息边界。执行器：

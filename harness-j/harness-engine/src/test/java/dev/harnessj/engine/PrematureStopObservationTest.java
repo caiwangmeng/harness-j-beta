@@ -24,8 +24,10 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * 「提前交卷」<b>观测轨</b>（当前只留痕，不改控制流）：模型自回 end_turn、零工具、
- * 正文只是一句计划时，必须落一条 {@code premature_stop_detected} 事件 + 首条 WARN。
+ * 「提前交卷」簇（观测轨 + 开关下的 nudge）：模型自回 end_turn、零工具、
+ * 正文只是一句计划时，必须落一条 {@code premature_stop_detected} 事件 + 首条 WARN；
+ * 仅当 {@code EngineConfig.prematureStopNudge=true} 才额外注入一条 nudge 并补发一轮。
+ * 默认关，故本类默认场景等价于"只留痕、不改控制流"。
  *
  * <p>本测试守的是三条<b>会静默退化</b>的性质，不是文案：
  * <ol>
@@ -33,12 +35,16 @@ import static org.junit.jupiter.api.Assertions.*;
  *       同为 stop+零工具（全库 26 条这类事件里 11 条＝42% 同 turn 后又出 tool-calls），
  *       判点挪到事件层就会把规划轮误判成交卷。故这里必须造「Phase1 有正文 + Phase2 零正文」
  *       的形状，断言命中的是 Phase2 那一步的<b>真实</b>形态。</li>
- *   <li><b>mock 脚本耗尽不得计入。</b>{@code MockLlmClient} 耗尽时显式发
- *       {@code Finish(FINISH_STOP, Usage.ZERO)}，14 字符兜底文案与真实交卷同值同长度，
- *       唯一可分的是 output==0 —— 这条不守住，真启用补发时会打穿
- *       {@code FinishReasonPassthroughTest} 的封顶断言。</li>
- *   <li><b>观测不改轮数。</b>本步只做 appendEvent，run 的 turns / stopReason 必须
- *       与改动前逐字节一致。</li>
+ *   <li><b>开关默认关闭。</b>补发（nudge）只在 {@code EngineConfig.prematureStopNudge=true}
+ *       时发生，默认关。<b>这不是"稳妥起见"，是实测逼出来的</b>：mock 脚本<b>正常结束的最后一步</b>
+ *       （{@code stop} + 零工具 + 短文本 + {@code output>0}）与真实提前交卷<b>形状完全同貌</b>，
+ *       {@code output==0} 只能挡脚本耗尽兜底那一种。V2 实验（无豁免真注入）打断
+ *       {@code EventSequenceGoldenTest} + {@code AgentEngineLongArgsRegressionTest} +
+ *       本类共 3 处；V1（加 asking/concl 语义豁免）仍打穿
+ *       {@code FinishReasonPassthroughTest:160}（那条 turn2 收口 3 字符，既非征询也非结论词）。
+ *       ⇒ 语义豁免不足以隔离 mock，唯一可靠手段是这个开关。</li>
+ *   <li><b>观测不改轮数。</b>开关关闭时只做 appendEvent，run 的 turns / stopReason
+ *       必须与改动前逐字节一致（这正是哨兵的作用：第 3 步若误改默认值，本类立刻红）。</li>
  * </ol>
  */
 class PrematureStopObservationTest {
@@ -222,5 +228,97 @@ class PrematureStopObservationTest {
         assertTrue(EngineSupport.isPlanTail("装配层的压缩模型也要看一眼，然后用 jar 做无侵入复现。"));
         assertTrue(EngineSupport.isConclusionTail("全部完成"));
         assertTrue(EngineSupport.isConclusionTail("父：已收到子报告"));
+    }
+
+    // ---------- 开关（第 3 步）：默认关，打开才补发，且只补一次 ----------
+
+    private AgentEngine newEngine(MockLlmClient mock, EventBus bus, SessionStore store, boolean nudge) {
+        ToolRegistry reg = new ToolRegistry(new Truncate(dir.resolve(".harness")));
+        reg.register(new BashTool());
+        EngineConfig cfg = new EngineConfig("mock", new ModelLimit(200_000, 0, 8_000), dir,
+                false, false, 0, 5_000L, false, EngineConfig.Compaction.defaults(), nudge);
+        return new AgentEngine(mock, reg, store, new DefaultPermissionEngine(RuleSet.yolo()),
+                new ApprovalManager(bus), bus, cfg);
+    }
+
+    /**
+     * 开关打开 → 真的补发一轮，且<b>封顶 1 次</b>。
+     *
+     * <p>脚本设计成「工具 → 计划句交卷 → 再交卷」，若无封顶，第二次交卷还会再顶一轮。
+     * 用 requests() 数请求而不是只看 turns：turns 会被 steering 之类干扰，请求数才是真实代价。
+     */
+    @Test
+    void nudgeWhenEnabledInjectsExactlyOnce() {
+        EventBus bus = new EventBus();
+        SessionStore store = new InMemorySessionStore();
+        store.create("s-on", dir.toString(), "mock");
+
+        MockLlmClient mock = new MockLlmClient()
+                .then(new LlmEvent.ToolCallReady("c1", "bash", "{\"command\":\"true\"}"),
+                        finish(Message.FINISH_TOOL_CALLS, 60))
+                .then(new LlmEvent.TextStart(), text("让我看一下预检的日志和实际会话库里的痕迹。"),
+                        new LlmEvent.TextEnd(), finish(Message.FINISH_STOP, 98))
+                // 被 nudge 后再问一次，模型仍旧空手收口 → 不该再顶第三次
+                .then(new LlmEvent.TextStart(), text("还是先这样吧。"),
+                        new LlmEvent.TextEnd(), finish(Message.FINISH_STOP, 40));
+
+        AgentEngine.RunResult r = newEngine(mock, bus, store, true).run(Ctx.background(), "s-on", "排查");
+
+        // 1 次工具步 + 1 次交卷 + 1 次 nudge 补发 = 3 个请求；若封顶失效会是 4
+        assertEquals(3, mock.requests().size(), "补发必须封顶 1 次，实际请求数=" + mock.requests().size());
+        assertTrue(r.turns() <= 3, "轮数不应因补发失控，实际=" + r.turns());
+
+        List<String> evts = events(store, "s-on", "premature_stop_detected");
+        assertFalse(evts.isEmpty(), "开关打开仍应留痕");
+        assertTrue(evts.get(0).contains("\"nudged\":true"), "应标已补发，实际=" + evts.get(0));
+
+        // 注入的那条必须是引擎署名，否则前端会渲染成「你」说的话
+        boolean injected = store.messages("s-on").stream()
+                .anyMatch(m -> m.role() == Message.Role.USER && !m.isHumanTurn()
+                        && m.text().contains("声明了接下来要做的事"));
+        assertTrue(injected, "nudge 应以 origin=ENGINE 的 user 消息落库");
+    }
+
+    /** 开关打开但命中的是征询句 → 豁免，<b>不得</b>注入（否则等于授权越权写操作）。 */
+    @Test
+    void askingTailStaysExemptEvenWhenEnabled() {
+        EventBus bus = new EventBus();
+        SessionStore store = new InMemorySessionStore();
+        store.create("s-ask", dir.toString(), "mock");
+
+        MockLlmClient mock = new MockLlmClient()
+                .then(new LlmEvent.ToolCallReady("c1", "bash", "{\"command\":\"true\"}"),
+                        finish(Message.FINISH_TOOL_CALLS, 60))
+                .then(new LlmEvent.TextStart(), text("改动都做完了，要我现在提交吗？"),
+                        new LlmEvent.TextEnd(), finish(Message.FINISH_STOP, 30));
+
+        newEngine(mock, bus, store, true).run(Ctx.background(), "s-ask", "提交前确认");
+
+        assertEquals(2, mock.requests().size(), "征询句必须豁免，不能被顶着去执行写操作");
+        List<String> evts = events(store, "s-ask", "premature_stop_detected");
+        assertEquals(1, evts.size(), "仍要留痕，否则线上无从统计豁免占比");
+        assertTrue(evts.get(0).contains("\"asking\":true"), "实际=" + evts.get(0));
+        assertTrue(evts.get(0).contains("\"nudged\":false"), "实际=" + evts.get(0));
+    }
+
+    /** 开关关闭（默认）→ 只留痕不注入：这是 {@link #nudgeWhenEnabledInjectsExactlyOnce} 的对照组。 */
+    @Test
+    void disabledByDefaultInjectsNothing() {
+        EventBus bus = new EventBus();
+        SessionStore store = new InMemorySessionStore();
+        store.create("s-off", dir.toString(), "mock");
+
+        MockLlmClient mock = new MockLlmClient()
+                .then(new LlmEvent.ToolCallReady("c1", "bash", "{\"command\":\"true\"}"),
+                        finish(Message.FINISH_TOOL_CALLS, 60))
+                .then(new LlmEvent.TextStart(), text("让我看一下预检的日志和实际会话库里的痕迹。"),
+                        new LlmEvent.TextEnd(), finish(Message.FINISH_STOP, 98));
+
+        newEngine(mock, bus, store, false).run(Ctx.background(), "s-off", "排查");
+
+        assertEquals(2, mock.requests().size(), "默认关时不得多问一轮");
+        List<String> evts = events(store, "s-off", "premature_stop_detected");
+        assertEquals(1, evts.size(), "关着也要留痕，否则攒不到裁决数据");
+        assertTrue(evts.get(0).contains("\"nudged\":false"), "实际=" + evts.get(0));
     }
 }

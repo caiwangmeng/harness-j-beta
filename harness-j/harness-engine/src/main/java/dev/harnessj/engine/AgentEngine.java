@@ -263,9 +263,9 @@ public final class AgentEngine implements AgentRunner {
         }
         Path wd = workDirOf(sessionId);
         log.session(sessionId).info("run start model={} workdir={} contextLimit={} maxTurns={} plan={} "
-                        + "continueOnDeny={} compaction[{}]", config.model(), wd, config.limit().context(),
-                config.maxTurns(), config.planMode(), config.continueLoopOnDeny(),
-                config.compaction().describe(config.limit()));
+                        + "continueOnDeny={} prematureNudge={} compaction[{}]", config.model(), wd,
+                config.limit().context(), config.maxTurns(), config.planMode(), config.continueLoopOnDeny(),
+                config.prematureStopNudge(), config.compaction().describe(config.limit()));
         bus.publish(new Events.RunStarted(sessionId, wd.toString(), userText));
         Ctx runCtx = Span.start(ctx, "Agent.Run");
         Span root = runCtx.get(Ctx.SPAN_KEY, Span.class);
@@ -535,8 +535,7 @@ public final class AgentEngine implements AgentRunner {
                     break;
                 }
                 if (!hadCalls) {
-                    // true = 已注入 nudge（判点为何在此，见 PrematureStopWatcher）
-                    if (premature.detectAndNudge(sessionId, turn, lastStep, rs)) continue;
+                    if (premature.detectAndNudge(sessionId, turn, lastStep, rs)) continue;   // true=已注入 nudge
                     // 不立即 break：回到循环顶部重新判定。若用户在本次运行期间注入了新消息
                     // （lastUser 新于 lastAssistant），三重退出条件不满足 → 自然进入下一轮响应之，
                     // 实现运行中转向（steering）。无新消息则正常退出。[OC prompt.ts 每轮重载的红利]
