@@ -19,13 +19,20 @@ public record EngineConfig(
         int maxTurns,            // 0 = 无硬上限
         long approvalTimeoutMs,  // 高危审批等待上限
         boolean continueLoopOnDeny,
-        Compaction compaction    // harness.json 的 compaction 节
+        Compaction compaction,   // harness.json 的 compaction 节
+        boolean prematureStopNudge
 ) {
 
     public EngineConfig(String model, ModelLimit limit, Path workDir, boolean enableThinking, boolean planMode,
                         int maxTurns, long approvalTimeoutMs, boolean continueLoopOnDeny) {
         this(model, limit, workDir, enableThinking, planMode, maxTurns, approvalTimeoutMs, continueLoopOnDeny,
-                Compaction.defaults());
+                Compaction.defaults(), false);
+    }
+
+    public EngineConfig(String model, ModelLimit limit, Path workDir, boolean enableThinking, boolean planMode,
+                        int maxTurns, long approvalTimeoutMs, boolean continueLoopOnDeny, Compaction compaction) {
+        this(model, limit, workDir, enableThinking, planMode, maxTurns, approvalTimeoutMs, continueLoopOnDeny,
+                compaction, false);
     }
 
     public EngineConfig {
@@ -38,10 +45,17 @@ public record EngineConfig(
                 false, false, EngineDefaults.DEF_MAX_TURNS_UNLIMITED, EngineDefaults.DEF_APPROVAL_TIMEOUT_MS, false);
     }
 
-    /** 换模型/限额但保留压缩等其它配置（子智能体继承父配置）。 */
+    /**
+     * 换模型/限额但保留其它配置（含 prematureStopNudge —— 本方法只管换模型，
+     * 顺手关掉别处的开关就是越权）。
+     *
+     * <p>注：全工程当前<b>零调用者</b>（2026-12-25 实测 grep）。子引擎不复用它，
+     * 走的是 {@code AgentEngine.subagent} 自己 new 一条 config。也就是说这个"继承父配置"
+     * 的语义承诺从未被任何调用方兑现过；改它之前先确认真的有人用，别在这儿修死代码。
+     */
     public EngineConfig withModel(String newModel, ModelLimit newLimit, Path newWorkDir) {
         return new EngineConfig(newModel, newLimit, newWorkDir, enableThinking, planMode, maxTurns,
-                approvalTimeoutMs, continueLoopOnDeny, compaction);
+                approvalTimeoutMs, continueLoopOnDeny, compaction, prematureStopNudge);
     }
 
     /**

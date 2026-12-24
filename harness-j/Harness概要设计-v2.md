@@ -152,6 +152,11 @@ crond。[JC][OC][LE]
    、Truncate 控"入口"、Snapshot 留"后悔药"。
 6. 一切状态可从 SQLite 事件日志重建，进程无状态、随时可 kill；压缩永不修改底层全量数据（**视图压缩、全量存储**）[JC][OC]。
 7. 纯手工装配零框架：Jackson（JSON）+ sqlite-jdbc + picocli（可选）级别依赖；Provider/工具/入口/权限策略全可插拔。
+8. **附属能力（P10）的三条硬边界**：① 依赖单向——`harness-snapshot`/`harness-event` 之类的横切模块不得被彼此
+   反向 import（snapshot 的 pom 只允许 log/common/schema/ctx），需要总线时由**装配层**做桥接；② 对外只暴露接口 +
+   模块内自定义 sink，事件形态（要不要进 EventBus）属于装配决策而非模块决策；③ 停用必须是"删几行注册"而非
+   "挖一遍死代码"——`--no-snapshot` / `-Dharness.snapshot.disable` 任一开关生效即整块惰性。此约束源自
+   ShadowGit 熔断事故的复盘（详见 `文档/暂时不确定/ShadowGit修复方案-20261224.md`）。
 
 ## 7. 已知局限与演进路线（v2 更新）
 

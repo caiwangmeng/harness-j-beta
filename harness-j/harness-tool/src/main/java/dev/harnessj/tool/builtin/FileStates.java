@@ -266,6 +266,19 @@ public final class FileStates {
         return out;
     }
 
+    /**
+     * 按 code point 边界把超长单行裁到 {@code max} 个字符。
+     *
+     * <p>直接 {@code substring(0, max)} 会把 emoji / 生僻字的 UTF-16 代理对劈成两半，
+     * 留下游离 high surrogate——吐进 JSON 要么变 U+FFFD，要么让严格的 provider 直接报错。
+     * read_file 的行视图与 edit_file 的陈旧窗口都必须走它，保持同一口径。
+     */
+    public static String clipAtCp(String ln, int max) {
+        int cut = Math.min(max, ln.length());
+        if (cut > 0 && Character.isHighSurrogate(ln.charAt(cut - 1))) cut--;
+        return ln.substring(0, cut);
+    }
+
     /** 最后修改时间（毫秒），取不到返回 0。供错误文案判断对面是否仍在活跃写入。 */
     public static long mtimeMs(Path p) {
         try {

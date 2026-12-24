@@ -152,10 +152,35 @@ public final class ToolPrompts {
     public static final String READ_MISSING_PATH = "缺少 path 参数";
     public static final String READ_FILE_NOT_FOUND_PREFIX = "文件不存在 (ERR_FILE_NOT_FOUND): ";
     public static final String READ_BINARY = "二进制文件，无法作为文本读取: ";
-    /** 单行截断后缀。 */
-    public static final String READ_LINE_TRUNCATED_SUFFIX = "... (line truncated to 2000 chars)";
-    /** 总量截断提示头部。 */
-    public static final String READ_OUTPUT_CAPPED = "\n(Output capped at 50 KB. Showing lines ";
+    /**
+     * 非 UTF-8 文本。%s = 文件名，%s = 绝对路径。
+     * 旧行为是抛 MalformedInputException 被兜底成「工具执行异常: Input length = 1」，模型无从自救。
+     */
+    public static final String READ_NOT_UTF8 =
+            "非 UTF-8 编码，无法作为文本读取 (ERR_ENCODING_NOT_UTF8): %s\n"
+                    + "该文件含非法 UTF-8 字节序列（可能是 GBK/Big5/latin-1 等）。请勿反复重试 read_file，"
+                    + "改用 bash 转码后再读，例如：\n"
+                    + "  `iconv -f GBK -t UTF-8 \"%s\" > /tmp/conv.txt`（编码名可换 BIG5/LATIN1/GB18030）\n"
+                    + "或先 `file -I` 探测编码。若只是想定位关键字，也可直接用 bash `grep -a` 原样搜索。";
+    /** offset 越过文件末尾。%d = 请求的 offset，%d = 实际总行数。旧行为是裸返回空串。 */
+    public static final String READ_OFFSET_PAST_EOF =
+            "(offset=%d 超出文件范围：该文件共 %d 行。要看的区间请取 offset≤该值。)";
+    /**
+     * 大文件走流式窗口的附注（该路径不登记 CAS 基准，edit 会跳过陈旧判定，须让模型知情）。
+     * %d = 总行数，%d = 全文载入阈值（MB）。
+     */
+    public static final String READ_LARGE_FILE_NOTE =
+            "\n[注] 该文件较大（共 %d 行，超过 %dMB 全文载入阈值），本次按流式窗口读取，"
+                    + "未登记编辑防陈旧基准；若要 edit_file 此文件，请先用 grep 定位到具体区间再小窗口读取。";
+    /** 体积硬闸。%s = 文件名，%d = 已扫 MB，%d = 上限 MB，%s = 路径。 */
+    public static final String READ_TOO_LARGE =
+            "文件过大，已拒绝整读 (ERR_FILE_TOO_LARGE): %s（已扫 %dMB，上限 %dMB）\n"
+                    + "不要用 read_file 硬啃，改用：\n"
+                    + "  bash `sed -n '120,160p' \"%s\"` 取指定行区间，或 `grep -n 关键字 \"%s\"` 先定位再按 offset 精读。";
+    /** 单行截断后缀模板：已保留 %d = 保留字符数，%d = 原始字符数（让模型知道被砍多少、该不该换 grep 定位）。 */
+    public static final String READ_LINE_TRUNCATED_SUFFIX = "... (truncated: %d of %d chars)";
+    /** 总量截断提示头部：%d = 上限（K chars，计量按字符非字节）。 */
+    public static final String READ_OUTPUT_CAPPED = "\n(Output capped at %dK chars. Showing lines ";
     public static final String READ_SHOWING_LINES = "\n(Showing lines ";
     public static final String READ_USE_OFFSET_CONTINUE = ". Use offset=";
     public static final String READ_TO_CONTINUE = " to continue.)";

@@ -37,8 +37,24 @@ public final class ToolDefaults {
     public static final int DEF_READ_DEFAULT_LIMIT = 2000;
     /** 单行字符上限。 */
     public static final int DEF_READ_MAX_LINE_LENGTH = 2000;
-    /** 单次读取总量上限（字节）。 */
+    /**
+     * 单次读取总量上限。
+     *
+     * <p>注意单位口径：ReadTool 的预算循环按**字符**累计（{@code String.length()}，即 UTF-16 code unit），
+     * 不是 UTF-8 字节。故对全中文文件，实际吐出的 UTF-8 字节可达 ~3×。文案里统一说「K chars」，
+     * 不再谎称 KB；真要按字节限，应改成 outLine.getBytes(UTF_8).length 计价。
+     */
     public static final int DEF_READ_MAX_BYTES = 50 * 1024;
+    /** limit 参数硬上限：模型传 limit=9999999 时不至于先把 StringBuilder 撑爆再被总量闸拦下。 */
+    public static final int DEF_READ_MAX_LIMIT = 5000;
+    /**
+     * 全文载入阈值（字节）：≤ 此值走「整读 + 登记 CAS 基准」，> 此值走流式窗口（内存 O(窗口)）。
+     * 取 2MB 是经验折中：绝大多数源码/配置都在此之下，能保住 edit 的防陈旧写闸门；
+     * 超出的基本是日志/数据 dump，本就不该整文件编辑。
+     */
+    public static final long DEF_READ_FULL_LOAD_BYTES = 2L * 1024 * 1024;
+    /** 可读文件体积硬上限（字节）：超了直接拒绝并指路 grep/sed，避免流式扫到 10 分钟。 */
+    public static final long DEF_READ_MAX_FILE_BYTES = 20L * 1024 * 1024;
     /** 工作区外目录列举上限。 */
     public static final int DEF_READ_OUTSIDE_DIR_LIMIT = 40;
     /** 工作区内目录列举上限。 */

@@ -90,6 +90,7 @@ public final class AgentEngine implements AgentRunner {
     private final WindowGauge gauge;
     /** 压缩簇（拆分第六步）：入队去重 + 执行前复测 + 摘要轨。持有引擎回调，故在构造末尾建。 */
     private final CompactionCoordinator compactions;
+    private final PrematureStopWatcher premature;   // 提前交卷簇（拆分第七步）
 
     public AgentEngine(LlmClient llm, ToolRegistry registry, SessionStore store,
                        PermissionEngine permission, ApprovalManager approvals, EventBus bus,
@@ -158,6 +159,7 @@ public final class AgentEngine implements AgentRunner {
                         AgentEngine.this.recordInjection(sessionId, turn, kind, tool, messageId, text);
                     }
                 });
+        this.premature = new PrematureStopWatcher(store, config);
     }
 
 
@@ -533,9 +535,8 @@ public final class AgentEngine implements AgentRunner {
                     break;
                 }
                 if (!hadCalls) {
-                    // 纯观测：模型自己 end_turn 交卷、但正文只是一句计划（「让我看一下 X。」）
-                    // 的形状，先只留痕，不改控制流、不注入、不补发。见 detectPrematureStop 注释。
-                    detectPrematureStop(sessionId, turn, lastStep, rs);
+                    // true = 已注入 nudge（判点为何在此，见 PrematureStopWatcher）
+                    if (premature.detectAndNudge(sessionId, turn, lastStep, rs)) continue;
                     // 不立即 break：回到循环顶部重新判定。若用户在本次运行期间注入了新消息
                     // （lastUser 新于 lastAssistant），三重退出条件不满足 → 自然进入下一轮响应之，
                     // 实现运行中转向（steering）。无新消息则正常退出。[OC prompt.ts 每轮重载的红利]
@@ -705,15 +706,7 @@ public final class AgentEngine implements AgentRunner {
             finish = Message.FINISH_STOP;   // provider 没发 Finish（mock 脚本缺尾等）→ 保持旧行为
         }
         rs.lastFinish = finish;   // 权威兜底：视图看不见空壳（HistoryFlattener 丢弃）
-        // 「提前交卷」观测用的每步自记（当前只读不判，判在 loop 收尾的 !hadCalls 分支）。
-        // 三个值都必须在这里取，不能在决策点回读消息对象：withParts 是整段替换，
-        // Phase2 不产文本时 Phase1 的计划句已被抹掉（RunState.lastStepTextChars 注释有实测数据）。
-        // thinking=true 的那一步同样会写，但 Phase2 必在其后再写一次，决策点读到的是 Phase2 的值。
-        rs.lastStepTextChars = textBuf.length();
-        rs.lastStepTail = EngineSupport.tail64(textBuf);
-        rs.lastStepOutput = usageRef.get() == null ? 0 : usageRef.get().output();
-        rs.lastProviderFinish = providerFinish[0];
-        if (!calls.isEmpty()) rs.toolSteps++;
+        premature.onStep(rs, textBuf, usageRef.get(), providerFinish[0], !calls.isEmpty());
         Message done = assistant.withParts(List.copyOf(newParts)).withFinish(finish, usageRef.get());
         store.replaceMessage(sessionId, done);
         // 收口留痕：每步一行结构化事件（成本极低，是"截断/掐流/半句"唯一可回溯的凭据），
@@ -1154,70 +1147,6 @@ public final class AgentEngine implements AgentRunner {
                                     + "（非自然结束：内容可能不完整，勿当答完）",
                             finish, providerFinish == null ? "无(该provider未发Finish)" : providerFinish,
                             toolCalls, outputTokens, textChars);
-        }
-    }
-
-    /**
-     * 「提前交卷」形状检测 —— <b>纯观测，不改控制流、不注入、不补发</b>。
-     *
-     * <p>形状：模型自己回 end_turn 收工、一个工具都没发，正文只有一句计划
-     * （实测样本「让我看一下预检/视图这一块的日志和实际会话库里的痕迹。」27 字符），
-     * 会话就此停在半路，用户不得不手动发「继续」。
-     *
-     * <h3>为什么判点在这里，不在 {@code recordFinish}</h3>
-     * 慢思考开着时 Phase1 规划轮<b>也是</b> stop + 零工具：全库 26 条 {@code stop+toolCalls=0}
-     * 事件里 <b>11 条（42%）在同一 turn 之后又出现 tool-calls</b>。判据若挂在事件层，
-     * 会把这 42% 的正常规划轮误判成交卷。而走到本方法 ⇔ {@code !hadCalls} ⇔
-     * Phase2 亲自确认没吐工具（{@code :696} 的收口分层保证「出了工具」优先盖 tool-calls，
-     * Phase1 永远漏不进来）。这条不是风格偏好，是数据决定的。
-     *
-     * <h3>为什么用长度而不用文本启发式</h3>
-     * 6 条催更样本<b>全部以「。」结尾</b>，语法上是完整句子，「以冒号/无主语收尾」这类
-     * 启发式一条都抓不住；而长度上有实测断层（催更 27/41/54/94/130/174 vs 正常收尾最小 1430）。
-     *
-     * <h3>{@code output==0} 这一跳是为了不自测</h3>
-     * {@code MockLlmClient} 脚本耗尽时显式发 {@code Finish(FINISH_STOP, Usage.ZERO)}，
-     * 14 字符兜底文案 —— 与真实交卷同值同长度。若不排除，9 个 mock 测试文件的
-     * 观测轨迹会被这条新事件污染（真启用补发时更会直接打穿
-     * {@code FinishReasonPassthroughTest} 的封顶断言）。真实请求必然 output>0。
-     *
-     * <p>异常一律吞：观测绝不能影响推理链路（同 {@link #recordFinish}）。
-     */
-    private void detectPrematureStop(String sessionId, int turn, boolean lastStep, RunState rs) {
-        if (lastStep || rs.lastStepTextChars < 0 || rs.toolSteps == 0
-                || rs.lastStepOutput == 0
-                || !Message.FINISH_STOP.equals(rs.lastFinish)
-                || rs.lastStepTextChars > EngineDefaults.DEF_PREMATURE_STOP_MAX_CHARS) {
-            return;
-        }
-        rs.prematureDetections++;
-        String tail = rs.lastStepTail == null ? "" : rs.lastStepTail;
-        // 三个标注维度都不参与判定，只为第 2 步提供裁决数据。理由：本判据把「短」等同于
-        // 「没说完」，而 mock 全绿跑就给出了反例 —— 命中的 4 条里「好」「全部完成」
-        // 「两个大参数调用都跑完了」都是<b>合法的短收尾</b>（结论本就该短）。
-        // 所以真实命中率必须按这三档拆开统计，否则阈值 200 的精确率无从判断：
-        //   asking —— 征求授权（「要我提交吗？」）：必须豁免，否则 nudge 等于授权越权写操作；
-        //   plan   —— 声明还有动作（「让我看一下 X」）：这才是真正要救的那一档；
-        //   concl  —— 宣布这步做完（「已确认」「完成」）：合法收工，跟着 asking 一起豁免。
-        boolean asking = EngineSupport.isAsking(tail);
-        boolean plan = EngineSupport.isPlanTail(tail);
-        boolean concl = EngineSupport.isConclusionTail(tail);
-        try {
-            store.appendEvent(sessionId, "premature_stop_detected",
-                    EngineSupport.obj("turn", turn, "chars", rs.lastStepTextChars,
-                            "output", rs.lastStepOutput, "toolSteps", rs.toolSteps,
-                            "providerFinish", rs.lastProviderFinish,
-                            "asking", asking, "plan", plan, "concl", concl, "tail", tail));
-        } catch (Exception ignore) {
-            // 观测写失败不影响推理链路
-        }
-        // 首条打 WARN，之后只累加计数与写事件：steering（运行中转向）会让同一 run 多次命中，
-        // 全打就把日志刷没了；一条不发又回到"防护静默空转没人知道"。同 doomBypassed 的取舍。
-        if (rs.prematureDetections == 1) {
-            log.session(sessionId).with("turn", turn)
-                    .warn("疑似提前交卷：end_turn 且零工具，正文仅 {} 字符（本 run 已出工具 {} 步，"
-                                    + "turn={}）尾句={} 征询={} 计划={} 结论={} —— 当前仅观测，未补发",
-                            rs.lastStepTextChars, rs.toolSteps, turn, tail, asking, plan, concl);
         }
     }
 

@@ -6,11 +6,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * git 影子目录快照：`--git-dir` 指数据目录下的独立仓库，`--work-tree` 指真实工作区——
@@ -45,6 +48,9 @@ public final class ShadowGit implements SnapshotHook {
     /** 按工作区复用实例：同一目录共享 init/index/熔断状态，不同目录互不牵连。 */
     private static final ConcurrentHashMap<Path, ShadowGit> INSTANCES = new ConcurrentHashMap<>();
 
+    /** health() 回看的告警条数上限——环形保留，不能无限堆（serve 进程活几天，快照告警可能很多）。 */
+    private static final int DEF_RECENT_ALERTS = 20;
+
     /** 同工作区实例工厂。dataDir 固定用装配级（快照统一落在一个地方，按 workTree 哈希分仓）。 */
     public static ShadowGit of(Path workDir, Path dataDir) {
         Path key = workDir.toAbsolutePath().normalize();
@@ -54,6 +60,7 @@ public final class ShadowGit implements SnapshotHook {
     private final Path workTree;
     private final Path dataDir;
     private final Path gitDir;
+    private final SnapshotPolicy policy;
 
     /** 会话 → 该会话链头 commit。冷启动或换进程时从 ref 水合，绝不依赖"上次 track 留下的内存值"。 */
     private final ConcurrentHashMap<String, String> headCache = new ConcurrentHashMap<>();
@@ -61,13 +68,33 @@ public final class ShadowGit implements SnapshotHook {
     private volatile boolean probed;
     private volatile boolean probeOk;
     private volatile boolean inited;
+    /** 硬关闭：无 git / 工作区是家目录 / git 超时。一旦置位不再自愈——这是环境不行，等多久都没用。 */
     private volatile boolean disabled;
+    /** 软熔断到期时间。到期自动恢复（区别于 {@link #disabled}）——见类注释「熔断分级」。 */
+    private volatile long breakUntilMs;
+    /** 连续软失败计数：ref 写不进、对象不可达这类。达 {@link SnapshotPolicy#breakAfterSoftFailures()} 才熔断。 */
+    private final AtomicInteger softFailures = new AtomicInteger();
+
+    /** track 是否在跑；prune 后台线程据此让路，别和 add/commit-tree 抢同一个 gitDir。 */
+    private final AtomicBoolean tracking = new AtomicBoolean();
+    /** 上次回收时间，用于退避。 */
+    private volatile long lastPruneAtMs;
+    /** 告警出口；装配层可整行摘掉（P10）。 */
+    private volatile SnapshotAlerts.Sink alertSink = SnapshotAlerts.NOOP;
+    /** 有界环形告警，供 health() 回看「快照是什么时候废的」。 */
+    private final ArrayDeque<SnapshotAlerts.Alert> recentAlerts = new ArrayDeque<>();
 
     public ShadowGit(Path workDir, Path dataDir) {
+        this(workDir, dataDir, SnapshotPolicy.fromProperties());
+    }
+
+    /** 测试/自定义策略入口。policy 为 null 时回落系统属性默认。 */
+    public ShadowGit(Path workDir, Path dataDir, SnapshotPolicy policy) {
         this.workTree = workDir.toAbsolutePath().normalize();
         this.dataDir = dataDir.toAbsolutePath();
         String hash = Integer.toHexString(this.workTree.toString().hashCode());
         this.gitDir = this.dataDir.resolve(SnapshotDefaults.DEF_SNAPSHOT_SUBDIR).resolve(hash);
+        this.policy = policy == null ? SnapshotPolicy.fromProperties() : policy;
     }
 
     /**
@@ -77,6 +104,15 @@ public final class ShadowGit implements SnapshotHook {
     @Override
     public boolean available() {
         if (disabled) return false;
+        // 软熔断：到期自动恢复。12-22 那次事故里，一次竞态就让整个工作区「本进程永久失去快照」，
+        // 而 ~/.harness/skills 这类不在用户 git 仓库里的目录并没有第二重退路——永久熔断代价过高。
+        long until = breakUntilMs;
+        if (until > 0) {
+            if (System.currentTimeMillis() < until) return false;
+            breakUntilMs = 0;
+            softFailures.set(0);
+            alert(SnapshotAlerts.Level.INFO, SnapshotAlerts.Kind.RECOVER, null, 0, "软熔断冷却到期，快照能力恢复");
+        }
         if (probed) return probeOk;
         // 家目录/根级大目录禁止影子快照：git add -A 会全盘扫描阻塞主循环。
         Path home = Path.of(RepoPaths.home());
@@ -84,6 +120,8 @@ public final class ShadowGit implements SnapshotHook {
             disabled = true;
             probeOk = false;
             probed = true;
+            alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.OFF, null, 0,
+                    "工作区是家目录或根级，快照已关闭（避免 git add -A 全盘扫描）");
             return false;
         }
         try {
@@ -98,20 +136,83 @@ public final class ShadowGit implements SnapshotHook {
         return probeOk;
     }
 
+    /** 注册告警出口。装配层删掉这一行即可让本模块彻底静默（只留日志）。 */
+    @Override
+    public void setAlertSink(SnapshotAlerts.Sink sink) {
+        this.alertSink = sink == null ? SnapshotAlerts.NOOP : sink;
+    }
+
+    /**
+     * 发一条告警：先落日志（保证没接总线也可排障），再送 sink。
+     * sink 抛异常绝不能连累主流程——快照是附属能力，不是关键路径。
+     */
+    private void alert(SnapshotAlerts.Level level, SnapshotAlerts.Kind kind,
+                       String commit, int step, String detail) {
+        SnapshotAlerts.Alert a = SnapshotAlerts.Alert.of(level, kind, workTree.toString(),
+                currentSession(), commit, step, detail);
+        synchronized (recentAlerts) {
+            recentAlerts.addLast(a);
+            while (recentAlerts.size() > DEF_RECENT_ALERTS) recentAlerts.removeFirst();
+        }
+        String msg = "快照[" + kind + "] " + detail;
+        if (level == SnapshotAlerts.Level.WARN) log.warn(msg);
+        else log.info(msg);
+        try {
+            alertSink.on(a);
+        } catch (Throwable sinkBroke) {
+            log.warn("快照告警 sink 异常（已忽略）: {}", sinkBroke.getMessage());
+        }
+    }
+
+    /** track/revert 都是单会话串行调用，用 ThreadLocal 记当前会话给告警打标签，省掉到处传参。 */
+    private static final ThreadLocal<String> CURRENT_SID = new ThreadLocal<>();
+
+    private static String currentSession() {
+        return CURRENT_SID.get();
+    }
+
+    /** 一次软失败：计数并在达阈值时进入软熔断。超时/无 git 不走这里（那些是硬关闭）。 */
+    private void softFail(String what) {
+        int n = softFailures.incrementAndGet();
+        if (n >= policy.breakAfterSoftFailures()) {
+            breakUntilMs = System.currentTimeMillis() + policy.breakCooldownMs();
+            alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.BREAK, null, 0,
+                    "连续 " + n + " 次软失败，本工作区快照暂停 "
+                            + (policy.breakCooldownMs() / 60_000) + " 分钟（最近一次：" + what + "）");
+        }
+    }
+
     @Override
     public String track(String sessionId) {
         if (!available()) return null;
+        if (!tracking.compareAndSet(false, true)) {
+            // 同一工作区被两个会话并发 track：影子 index 是共享的，并发 add -A 会互相踩。
+            // 让路而不是排队——丢一帧快照远比在虚拟线程上阻塞主循环划算。
+            alert(SnapshotAlerts.Level.INFO, SnapshotAlerts.Kind.GC_SKIP, null, 0,
+                    "另一会话正在打快照，本轮跳过（index 共享，避免并发 add -A）");
+            return null;
+        }
+        String sid = safeSid(sessionId);
+        CURRENT_SID.set(sessionId);
         try {
             ensureInit();
             run(SnapshotDefaults.DEF_GIT_ADD_TIMEOUT_SEC, "git", "add", "-A", "--ignore-errors", "--");
             String tree = run(SnapshotDefaults.DEF_GIT_WRITE_TREE_TIMEOUT_SEC, "git", "write-tree").trim();
-            String sid = safeSid(sessionId);
             List<String> steps = stepRefs(sid);
 
             // 到量就断链：把本轮做成 root commit 并删掉旧段的全部 step ref。
             // 只删 ref 不省空间——head 的父链仍会让旧对象可达，必须切断 -p 才有东西可回收。
-            boolean breakChain = steps.size() >= keepSteps();
+            boolean breakChain = steps.size() >= policy.keepSteps();
             String parent = breakChain ? null : headOf(sid);
+            if (parent != null && !parent.isBlank() && !commitExists(parent)) {
+                // 缓存里的链头已被回收（进程重启前遗留/别处 gc）——直接拿来当 -p 会 fatal，
+                // 而 fatal 会一路走到熔断。这里降级：弃缓存、回读 ref、本轮做 root commit。
+                alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.HYDRATE_FAIL, parent, 0,
+                        "缓存链头已不可达，本轮改挂 root 而非报错");
+                headCache.remove(sid);
+                String fromRef = readRef(headRef(sid));
+                parent = (fromRef != null && !fromRef.isBlank() && commitExists(fromRef)) ? fromRef : null;
+            }
             // 首轮 parent 也是 null：绝不能把 null 塞进 ProcessBuilder（会抛 NPE 被外层
             // catch 成熔断，实测过一次——所有快照瞬间全废）
             List<String> ct = new ArrayList<>(List.of("git", "commit-tree", tree));
@@ -123,24 +224,75 @@ public final class ShadowGit implements SnapshotHook {
             ct.add(SnapshotDefaults.DEF_SNAP_COMMIT_MSG);
             String commit = run(SnapshotDefaults.DEF_GIT_COMMIT_TREE_TIMEOUT_SEC,
                     ct.toArray(new String[0])).trim();
-            if (breakChain) {
-                for (String r : steps) run(SnapshotDefaults.DEF_GIT_UPDATE_REF_TIMEOUT_SEC, "git", "update-ref", "-d", r);
-                log.info("快照链达 {} 步，已断链并清理旧 ref（workTree={}），旧对象转为可回收",
-                        keepSteps(), workTree);
-                schedulePrune();
-            }
+
             // 编号取"现有最大序号+1"而不是"数量+1"：万一某个 step ref 被外部删过，
             // 按数量算会撞上仍存在的 ref，静默覆盖掉那一轮的撤销点。
-            updateRef(refPrefix(sid) + SnapshotDefaults.DEF_SNAP_REF_STEP
-                    + (breakChain ? 1 : maxStepSeq(steps) + 1), commit);
-            updateRef(headRef(sid), commit);
-            headCache.put(sid, commit);
-            return commit;
-        } catch (Exception e) {
-            // 熔断范围＝本工作区实例，不再是全进程；其它目录的会话不受牵连
-            disabled = true;
-            log.warn(e, "快照 track 失败，工作区 {} 的快照已熔断（该目录后续 revert 不再可用）", workTree);
+            int seq = breakChain ? 1 : maxStepSeq(steps) + 1;
+            String stepRef = refPrefix(sid) + SnapshotDefaults.DEF_SNAP_REF_STEP + seq;
+
+            // ★ 顺序是本处的全部要点：**先锚定新 commit，再删旧 ref，最后才允许回收**。
+            // 原来反过来（删 ref → 起 gc → 才 update-ref），于是新造出的 commit 在一段时间里
+            // 无 ref 保护，同 gitDir 的并发 prune --expire=now 会把它当垃圾删掉——12-22 的
+            // 「update-ref ... nonexistent object」就是这么来的。
+            boolean stepOk = updateRef(stepRef, commit);
+            boolean headOk = updateRef(headRef(sid), commit);
+
+            if (stepOk) {
+                // 有 ref 锚点 → 对象可达 → 可以放心当链头用
+                softFailures.set(0);
+                headCache.put(sid, commit);
+            } else {
+                // 无锚点 → 绝不能写进缓存，否则下一轮 commit-tree -p 指向一个可能已被删的对象
+                headCache.remove(sid);
+                softFail("step ref 未写入（" + stepRef + "）");
+                alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.RESCUE, commit, seq,
+                        "本轮快照未能锚定，已弃帧；链头回退到上一个可信快照，未污染后续轮次");
+            }
+
+            if (breakChain) {
+                // 清理旧段。必须排除本轮目标 ref：断链时新 ref 固定叫 step-1，而旧段里也有
+                // step-1，不排掉就会把刚写好的锚点删掉（先写后删的顺序掩盖了这个坑）。
+                // 删除带 oldvalue 乐观校验：值不符（说明那正是本轮新写的）就不动。
+                List<String[]> olds = refValues(steps);
+                boolean allDeleted = true;
+                for (String[] sr : olds) {
+                    if (stepRef.equals(sr[0])) continue;
+                    if (!deleteRef(sr[0], sr[1])) allDeleted = false;
+                }
+                if (allDeleted) {
+                    log.info("快照链达 {} 步，已断链并清理旧 ref（workTree={}），旧对象转为可回收",
+                            policy.keepSteps(), workTree);
+                    schedulePrune();
+                } else {
+                    // 没删干净 → 那些对象仍被 ref 引用；此时跑 prune 也不会省空间，
+                    // 反而多一次和 track 抢仓库的机会。跳过本轮回收。
+                    alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.STALE_REFS, commit, seq,
+                            "断链时有旧 ref 未删除，本轮跳过回收（只是磁盘晚点释放）");
+                }
+            }
+            return stepOk ? commit : (headOk ? commit : null);
+        } catch (InterruptedException ie) {
+            // 被中断：恢复标记位后返回 null。绝不能掉进下面的 catch(Exception) 被判成熔断——
+            // git 没坏，是这一轮被停了。这正是本次要修的「一次偶然 = 永久失去撤销」的又一形态。
+            Thread.currentThread().interrupt();
+            log.warn("快照 track 被中断，本轮无快照（不影响后续） workTree={}", workTree);
             return null;
+        } catch (Exception e) {
+            boolean timeout = e.getMessage() != null && e.getMessage().startsWith("git timeout");
+            if (timeout) {
+                // 硬关闭：git 真卡死/仓库损坏，重试只会每轮再白等 20-60s。
+                disabled = true;
+                log.warn(e, "快照 track 超时，工作区 {} 的快照已关闭（该目录后续 revert 不再可用）", workTree);
+                alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.OFF, null, 0,
+                        "git 命令超时，本工作区快照关闭：" + e.getMessage());
+            } else {
+                softFail("track 异常：" + e.getMessage());
+                log.warn(e, "快照 track 失败，本轮无快照 workTree={}（连续失败达阈值才会熔断）", workTree);
+            }
+            return null;
+        } finally {
+            tracking.set(false);
+            CURRENT_SID.remove();
         }
     }
 
@@ -151,6 +303,17 @@ public final class ShadowGit implements SnapshotHook {
      * 断链后回收不可达对象——<b>必须在后台线程</b>：track 跑在每轮循环的主线程上
      * （AgentEngine 流开始前），大仓 {@code git gc} 真能跑到分钟级，同步做就是把整轮卡死。
      *
+     * <p>三道闸门把回收频率压到极低（实测影子仓仅 5.1M，本来也没什么可回收）：
+     * ① 体积未到 {@link SnapshotPolicy#pruneFloorBytes()} 直接跳过；② 距上次不足
+     * {@link SnapshotPolicy#pruneBackoffMs()} 跳过；③ 有 track 在跑就跳过——回收和
+     * add/commit-tree 共用同一个 gitDir，撞车正是本次事故的现场。
+     *
+     * <p>{@code --expire} 必须是<b>正缓冲</b>。原实现是 {@code prune --expire=now}（零缓冲），
+     * 而 git 对 loose 对象按 mtime 判定：本轮刚 commit-tree 出来的对象 mtime == now，
+     * 只要还没写上 ref 就会被当场删掉。详细设计 §8.2 原本写的就是 {@code gc --prune=7.days}，
+     * 是实现偏离了设计。另外 {@code repack -a -d} 自身默认近两周不可达对象会解包保留，
+     * 并非杀手，杀手只有那条 expire=now。
+     *
      * <p>best-effort 三重保险：快照可达性靠 ref 而不靠 gc（gc 只影响磁盘占用）；
      * 同一工作区只允许一个 gc 在跑；失败/超时只记 warn。
      */
@@ -158,14 +321,58 @@ public final class ShadowGit implements SnapshotHook {
         if (!pruning.compareAndSet(false, true)) return;
         Thread.ofVirtual().name("h-snap-gc").start(() -> {
             try {
+                if (tracking.get()) {
+                    alert(SnapshotAlerts.Level.INFO, SnapshotAlerts.Kind.GC_SKIP, null, 0,
+                            "有快照正在写入，本轮跳过回收（共用同一 gitDir）");
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                long since = lastPruneAtMs == 0 ? Long.MAX_VALUE : now - lastPruneAtMs;
+                if (since < policy.pruneBackoffMs()) {
+                    alert(SnapshotAlerts.Level.INFO, SnapshotAlerts.Kind.GC_SKIP, null, 0,
+                            "距上次回收不足 " + (policy.pruneBackoffMs() / 60_000) + " 分钟，跳过");
+                    return;
+                }
+                long bytes = shadowBytes();
+                if (bytes >= 0 && bytes < policy.pruneFloorBytes()) {
+                    // 量太小不值得 gc：ref 已删，对象转不可达，等攒够体积再一次性回收。
+                    alert(SnapshotAlerts.Level.INFO, SnapshotAlerts.Kind.GC_SKIP, null, 0,
+                            "影子仓仅 " + (bytes / 1024) + "KiB，低于闸门 "
+                                    + (policy.pruneFloorBytes() / (1024 * 1024)) + "MiB，本轮不回收");
+                    return;
+                }
                 run(SnapshotDefaults.DEF_GIT_GC_TIMEOUT_SEC, "git", "repack", "-a", "-d", "-q");
-                run(SnapshotDefaults.DEF_GIT_GC_TIMEOUT_SEC, "git", "prune", "--expire=now");
+                run(SnapshotDefaults.DEF_GIT_GC_TIMEOUT_SEC, "git", "prune", "--expire=" + policy.pruneExpire());
+                lastPruneAtMs = now;
+                alert(SnapshotAlerts.Level.INFO, SnapshotAlerts.Kind.GC_DONE, null, 0,
+                        "回收完成，当前 " + (shadowBytes() / 1024) + "KiB");
             } catch (Exception soft) {
+                // 回收失败只是磁盘晚点释放，绝不能连累快照可用性，更不能熔断。
                 log.warn("影子仓回收未完成（不影响快照可用性，仅影响磁盘占用）: {}", soft.getMessage());
+                alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.GC_FAIL, null, 0,
+                        "回收未完成（仅影响磁盘占用）: " + soft.getMessage());
             } finally {
                 pruning.set(false);
             }
         });
+    }
+
+    /** 影子仓占用字节（含松散对象与 pack）。目录不存在返回 -1（无法判定，交给调用方按「不跳过」处理）。 */
+    private long shadowBytes() {
+        if (!Files.isDirectory(gitDir)) return -1L;
+        long[] sum = {0L};
+        try (java.util.stream.Stream<Path> walk = Files.walk(gitDir)) {
+            walk.filter(Files::isRegularFile).forEach(p -> {
+                try {
+                    sum[0] += Files.size(p);
+                } catch (Exception ignore) {
+                    // 单个文件读不到不影响总量估算
+                }
+            });
+        } catch (Exception e) {
+            return -1L;
+        }
+        return sum[0];
     }
 
     private void ensureInit() throws Exception {
@@ -340,6 +547,51 @@ public final class ShadowGit implements SnapshotHook {
 
     // ==================== ref 工具 ====================
 
+    /**
+     * 写 ref。返回是否成功——原来是 void + 吞异常，调用方（track）随后无条件把 commit 写进
+     * 内存链头，于是「ref 没写进去」这个软失败被升级成「下一轮 commit-tree -p 野指针 → fatal →
+     * 整工作区永久熔断」。现在成功与否必须让调用方看得见。
+     */
+    private boolean updateRef(String ref, String commit) {
+        try {
+            run(SnapshotDefaults.DEF_GIT_UPDATE_REF_TIMEOUT_SEC, "git", "update-ref", ref, commit);
+            return true;
+        } catch (Exception e) {
+            // ref 写不进去 → 该快照无锚点，下次 gc 就没了。必须可见，且不能再被当成链头。
+            alert(SnapshotAlerts.Level.WARN, SnapshotAlerts.Kind.REF_FAIL, commit, 0,
+                    "update-ref " + ref + " 失败: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** 删 ref。带 oldvalue 乐观校验，值不符则不删（防止删掉本轮刚写的新锚点）。 */
+    private boolean deleteRef(String ref, String expectedOldValue) {
+        try {
+            if (expectedOldValue == null || expectedOldValue.isBlank()) {
+                run(SnapshotDefaults.DEF_GIT_UPDATE_REF_TIMEOUT_SEC, "git", "update-ref", "-d", ref);
+            } else {
+                run(SnapshotDefaults.DEF_GIT_UPDATE_REF_TIMEOUT_SEC, "git", "update-ref", "-d",
+                        ref, expectedOldValue.trim());
+            }
+            return true;
+        } catch (Exception e) {
+            // 删失败只是「旧对象还可达、磁盘晚点回收」，不影响新链；但本轮就不该再跑 prune。
+            log.warn("delete-ref {} 失败（旧对象暂不可回收）: {}", ref, e.getMessage());
+            return false;
+        }
+    }
+
+    /** 读 ref 指向的 commit（trim 后）；ref 不存在返回空串，读失败返回 null。 */
+    private String readRef(String ref) {
+        try {
+            String out = run(SnapshotDefaults.DEF_GIT_REV_PARSE_TIMEOUT_SEC, "git", "show-ref", "-s", ref);
+            return out == null ? "" : out.trim();
+        } catch (Exception e) {
+            // show-ref 在 ref 不存在时退出码 1，属正常「没有」
+            return "";
+        }
+    }
+
     /** 会话 id 会直接拼进 ref 名，必须滤掉 / 空格 .. 等能改写别的 ref 的字符。 */
     private static String safeSid(String sid) {
         if (sid == null || sid.isBlank()) return "-";
@@ -361,15 +613,6 @@ public final class ShadowGit implements SnapshotHook {
         return refPrefix(sid) + SnapshotDefaults.DEF_SNAP_REF_HEAD;
     }
 
-    private void updateRef(String ref, String commit) {
-        try {
-            run(SnapshotDefaults.DEF_GIT_UPDATE_REF_TIMEOUT_SEC, "git", "update-ref", ref, commit);
-        } catch (Exception e) {
-            // ref 写不进去 → 该快照下次 gc 就没了，必须可见而不是静默
-            log.warn("update-ref {} 失败，该快照可能不可长期保留: {}", ref, e.getMessage());
-        }
-    }
-
     /** 该会话链头：内存缓存 → ref → null。注意不能靠 step ref 排序取最新（step-10 字典序在 step-2 前）。 */
     private String headOf(String sid) {
         String cached = headCache.get(sid);
@@ -385,23 +628,6 @@ public final class ShadowGit implements SnapshotHook {
             // 没有该 ref（首次/别的机器）→ 无链头，正常
         }
         return null;
-    }
-
-    /**
-     * 每会话保留的快照步数。{@code -Dharness.snapshot.keep} 可覆盖（自检用它把 40 轮压到几轮，
-     * 否则"断链是否真触发"这种关键路径在离线测试里根本跑不到）。非法值回落默认。
-     */
-    private static int keepSteps() {
-        String v = System.getProperty("harness.snapshot.keep");
-        if (v != null && !v.isBlank()) {
-            try {
-                int n = Integer.parseInt(v.trim());
-                if (n >= 1) return n;
-            } catch (NumberFormatException ignore) {
-                // 回落默认，不让排障参数把快照关掉
-            }
-        }
-        return SnapshotDefaults.DEF_SNAP_KEEP_STEPS;
     }
 
     /**
@@ -441,6 +667,44 @@ public final class ShadowGit implements SnapshotHook {
             }
         }
         return max;
+    }
+
+    /**
+     * 该会话全部 step ref 的 <b>名字与当前值</b>（值为空表示读不到）。
+     *
+     * <p>为什么删 ref 前要先把值读出来：{@code update-ref -d <ref> <oldvalue>} 带上期望值，
+     * git 才会在"这条 ref 已经不是那个对象"时拒绝删除。断链场景里新 ref 与旧 ref 同名
+     * （都可能是 step-1），没有这层校验就会把本轮刚写好的锚点删掉。
+     * 原实现 {@code update-ref -d <ref>} 无校验 + 顺序在锚定之前，两个坑叠在一起。
+     */
+    private List<String[]> refValues(List<String> stepRefs) {
+        List<String[]> out = new ArrayList<>();
+        for (String ref : stepRefs) {
+            out.add(new String[]{ref, readRef(ref)});
+        }
+        return out;
+    }
+
+    /**
+     * 本工作区影子仓里所有会话的 step ref 总数。
+     *
+     * <p>刻意从 ref 实读而不是数内存缓存：进程重启后 {@code headCache} 是空的，
+     * 用它统计会把「已有 30 帧」报成 0，自检与排障都会被带偏。
+     */
+    private List<String> allStepRefs() {
+        List<String> out = new ArrayList<>();
+        try {
+            String res = run(SnapshotDefaults.DEF_GIT_REV_PARSE_TIMEOUT_SEC, "git", "for-each-ref",
+                    "--format=%(refname)", SnapshotDefaults.DEF_SNAP_REF_PREFIX);
+            String stepMark = "/" + SnapshotDefaults.DEF_SNAP_REF_STEP;
+            for (String line : res.split("\n")) {
+                String r = line.trim();
+                if (!r.isEmpty() && r.contains(stepMark)) out.add(r);
+            }
+        } catch (Exception e) {
+            // 读不到按 0 计：只影响 health 展示，不影响快照本身
+        }
+        return out;
     }
 
     private boolean commitExists(String commit) {
@@ -483,6 +747,31 @@ public final class ShadowGit implements SnapshotHook {
         } finally {
             Files.deleteIfExists(outFile);
         }
+    }
+
+    @Override
+    public SnapshotHealth health() {
+        boolean avail = available();
+        boolean broken = breakUntilMs > 0 && System.currentTimeMillis() < breakUntilMs;
+        String why;
+        if (policy.forceOff()) why = "-Dharness.snapshot.disable=true";
+        else if (disabled) why = "无 git 或工作区不被允许（家目录/根级）或 git 超时";
+        else if (broken) why = "连续软失败熔断中，" + ((breakUntilMs - System.currentTimeMillis()) / 1000) + "s 后自动恢复";
+        else if (!probed) why = "尚未探测";
+        else why = avail ? "可用" : "不可用";
+        // 步数从 ref 实读，不靠 headCache——进程重启后缓存是空的，只有 ref 才是真相。
+        int steps = allStepRefs().size();
+        List<SnapshotAlerts.Alert> recent;
+        synchronized (recentAlerts) {
+            recent = List.copyOf(recentAlerts);
+        }
+        return new SnapshotHealth(avail, broken, softFailures.get(), steps,
+                Math.max(0L, shadowBytes()), why, recent);
+    }
+
+    /** 本模块当前生效策略（装配层打印与自检断言用）。 */
+    public SnapshotPolicy policy() {
+        return policy;
     }
 
     /**

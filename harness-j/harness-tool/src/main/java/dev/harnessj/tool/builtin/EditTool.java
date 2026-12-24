@@ -228,7 +228,8 @@ public final class EditTool implements BaseTool {
         for (int i = from; i <= to; i++) {
             String ln = cons.get(i);
             if (ln.length() > dev.harnessj.common.ToolDefaults.DEF_READ_MAX_LINE_LENGTH) {
-                ln = ln.substring(0, dev.harnessj.common.ToolDefaults.DEF_READ_MAX_LINE_LENGTH) + "...";
+                // 与 read_file 同口径：按 code point 裁，别把代理对劈成游离高位（会污染返回给模型的 JSON）。
+                ln = FileStates.clipAtCp(ln, dev.harnessj.common.ToolDefaults.DEF_READ_MAX_LINE_LENGTH) + "...";
             }
             sb.append(sb.length() > 0 ? "\n" : "").append(i + 1).append(": ").append(ln);
         }

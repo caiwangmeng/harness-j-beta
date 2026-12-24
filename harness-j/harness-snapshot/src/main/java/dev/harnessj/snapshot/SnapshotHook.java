@@ -98,4 +98,20 @@ public interface SnapshotHook {
     default SnapshotHook forSession(String sessionId, Path workDir) {
         return this;
     }
+
+    /**
+     * 注册告警出口。default 空实现——{@code noop()} 与任何已有实现类都无需改动，
+     * 因此这条扩展不破坏 {@link SnapshotHook} 的既有契约。
+     *
+     * <p>刻意做成 setter 而非构造参数：装配层可整行删除而不影响其它构造路径
+     * （P10「停用=删几行注册」）。
+     */
+    default void setAlertSink(SnapshotAlerts.Sink sink) {
+        // 默认不产告警
+    }
+
+    /** 快照能力健康态。默认回答「不可用」，与 {@link #noop()} 语义一致。 */
+    default SnapshotHealth health() {
+        return SnapshotHealth.disabled("快照能力未启用（--no-snapshot 或无 git）");
+    }
 }
