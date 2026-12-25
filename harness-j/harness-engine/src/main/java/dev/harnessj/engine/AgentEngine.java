@@ -334,8 +334,14 @@ public final class AgentEngine implements AgentRunner {
         EngineConfig subCfg = new EngineConfig(sub.model() != null ? sub.model() : config.model(), config.limit(),
                 workDir, sub.enableThinking(), sub.planMode(), sub.maxTurns(), config.approvalTimeoutMs(), false,
                 config.compaction());   // 压缩策略继承父会话
+        // compactionService 继承父引擎而非传 null：传 null 会让子会话的压缩走
+        // {@code CompactionCoordinator.marker()} 降级（只落 marker、不产 summary），而
+        // {@code Projection.workingMemory} 的铁律是"无 summary 顶替绝不清空 head"
+        // —— 于是压缩对投影<b>零收益</b>，溢出判定输入不变 → 预检每轮恒触线 → 自挤死循环
+        // （实测 6 秒内 299 次压缩、主模型 0 次调用、只能外部终止；见排查报告 G4）。
+        // Llm 实例字段全 final、compact() 只按入参 sessionId 读写各自的会话，父子共用无共享可变状态。
         AgentEngine subEngine = new AgentEngine(llm, subRegistry(), store, derivePermission(),
-                approvals, bus, subCfg, SnapshotHook.noop(), null, gauge);
+                approvals, bus, subCfg, SnapshotHook.noop(), compactionService, gauge);
         // 父子计量"独立"但缓存"同源"：下面两个分量都是父 config 的同一引用，故 Gauge 内按父 config
         // 算 limit/watermark 与按子 config 算完全等价（子只在 model/thinking/maxTurns 上不同，Gauge 不读它们）。
         try {
@@ -383,7 +389,7 @@ public final class AgentEngine implements AgentRunner {
                 // 任务队列优先（compaction/subtask 是持久化任务消息）。[OC prompt.ts:1144]
                 List<Task> tasks = store.peekTasks(sessionId);
                 if (!tasks.isEmpty()) {
-                    handleTasks(ctx, sessionId, tasks);
+                    handleTasks(ctx, sessionId, tasks, rs);
                     continue;
                 }
 
@@ -466,6 +472,7 @@ public final class AgentEngine implements AgentRunner {
                         config.compaction().threshold(), preBody.size());
                 if (snap.overWatermark()) {
                     gauge.logOverflowCheck(sessionId, snap, turn);
+                    // stall 保护（CTX-09）已下沉到 triggerCompaction 漏斗（三个自动触发点都要过）。
                     if (!config.compaction().auto()) {
                         // auto=false：不自动压缩，交给下面的真实轮次（Provider 会以 ContextOverflow 明示）。
                         if (!rs.autoOffWarned) {
@@ -479,9 +486,11 @@ public final class AgentEngine implements AgentRunner {
                             store.appendEvent(sessionId, "compaction_skip",
                                     EngineSupport.obj("reason", "auto_off", "turn", turn, "watermark", snap.watermark()));
                         }
-                    } else {
-                        triggerCompaction(ctx, sessionId, "pre_check", true, false,
-                                anchor == null ? null : anchor.usage(), deltaChars, rs);
+                    } else if (triggerCompaction(ctx, sessionId, "pre_check", true, false,
+                            anchor == null ? null : anchor.usage(), deltaChars, rs)) {
+                        // 入队成功才 continue 回循环顶执行；被止损闸拒绝时<b>必须继续往下</b>
+                        // 落入真实轮次（provider 会以 ContextOverflow 明示）——continue 就是原地空转，
+                        // 而本分支在 turn++ 之前，safety_cap 对它不计数。
                         continue;
                     }
                 }
@@ -523,8 +532,10 @@ public final class AgentEngine implements AgentRunner {
                         gauge.onProviderOverflow(sessionId);
                         clog.session(sessionId).with("turn", turn)
                                 .warn("provider 报上下文溢出，转压缩路径 recovery={}", rs.overflowRecoveries);
-                        triggerCompaction(ctx, sessionId, "provider_413", true, true, gauge.lastMeasuredUsage(sessionId), 0L, rs);
-                        continue;
+                        // 被止损闸拒绝时不再 continue（回顶也无任务可做），落到下面 throw 交上层。
+                        if (triggerCompaction(ctx, sessionId, "provider_413", true, true, gauge.lastMeasuredUsage(sessionId), 0L, rs)) {
+                            continue;
+                        }
                     }
                     throw coe;
                 }
@@ -724,8 +735,11 @@ public final class AgentEngine implements AgentRunner {
         if (thinking) {
             // Phase1 不执行工具，但溢出判定必须在此消费——否则标志被 early return 永久丢弃（CTX-03）。
             if (needsCompaction.get()) {
-                triggerCompaction(ctx, sessionId, "stream_finish", true, true, usageRef.get(), 0L, rs);
-                rs.compactionAbort = true;   // 本轮作废：循环顶先压缩，Phase2 不再重发超大 body
+                // 只有<b>真的入队了</b>才作废本轮：被止损闸拒绝时若仍置 compactionAbort，
+                // 循环顶既没有压缩任务可做、本轮又被丢弃 → 回到顶再走一遍 → 纯空转。
+                if (triggerCompaction(ctx, sessionId, "stream_finish", true, true, usageRef.get(), 0L, rs)) {
+                    rs.compactionAbort = true;   // 本轮作废：循环顶先压缩，Phase2 不再重发超大 body
+                }
             }
             return false;
         }
@@ -1054,7 +1068,7 @@ public final class AgentEngine implements AgentRunner {
         clog.session(sessionId).info("手动压缩请求 /compact");
         triggerCompaction(ctx, sessionId, "manual", false, false, gauge.lastMeasuredUsage(sessionId), 0L, new RunState());
         List<Task> tasks = store.peekTasks(sessionId);
-        if (!tasks.isEmpty()) handleTasks(ctx, sessionId, tasks);
+        if (!tasks.isEmpty()) handleTasks(ctx, sessionId, tasks, null);   // 手动压缩不做 stall 对账
         // 压完就地补一帧：/compact 是唯一"没有 LLM step 却把窗口大幅降下来"的状态变更，
         // 不补的话页面要等下次运行才回落（用户会以为没压）。
         emitWindowNow(ctx, sessionId, "after_compact");
@@ -1078,17 +1092,60 @@ public final class AgentEngine implements AgentRunner {
 
     /**
      * 压缩触发点归一 → {@link CompactionCoordinator#request}（拆分第六步）。
-     * 薄壳保留只为不动 5 处调用点（pre_check / stream_finish ×2 / provider_413 / manual）；
-     * 去重与入队留痕的实现都在 Coordinator 里。
+     *
+     * <p><b>自动压缩的止损闸也在这里</b>（CTX-09）：三个自动触发点（pre_check /
+     * stream_finish ×2 / provider_413）都汇到本方法，闸必须建在漏斗上而非某个调用分支里 ——
+     * 端到端实测（probeN）证明只拦 pre_check 时，488 次 stream_finish 压缩轻松绕开。
+     * 两道闸任一命中即拒绝入队并返回 false（留痕 compaction_stall_stop）：
+     * <ul>
+     *   <li>{@code compactionStalls ≥ DEF_COMPACTION_STALL_LIMIT}：连续无收益（drain 对账写回）；</li>
+     *   <li>{@code compactionRounds ≥ DEF_COMPACTION_ROUNDS_CAP}：绝对兜底，防"每轮裁一点"
+     *       让 stall 永远归零（"600k→599k→…"仍无限挤，且 pre_check 的 continue 不推进 turn，
+     *       safety_cap 对它不计数）。</li>
+     * </ul>
+     * 手动压缩（auto=false）不受闸约束——那是用户明确意愿。
+     *
+     * @return true = 已入队；false = 被止损闸拒绝，调用方必须<b>继续正常执行</b>而非空转等待
+     *         （pre_check 分支据此决定 continue 还是落入真实轮次，由 provider 裁决）。
      */
-    private void triggerCompaction(Ctx ctx, String sessionId, String reason, boolean auto, boolean overflow,
-                                   Message.Usage usage, long deltaChars, RunState rs) {
+    private boolean triggerCompaction(Ctx ctx, String sessionId, String reason, boolean auto, boolean overflow,
+                                      Message.Usage usage, long deltaChars, RunState rs) {
+        if (auto) {
+            if (rs.compactionStalls >= EngineDefaults.DEF_COMPACTION_STALL_LIMIT
+                    || rs.compactionRounds >= EngineDefaults.DEF_COMPACTION_ROUNDS_CAP) {
+                clog.session(sessionId)
+                        .warn("停止自动压缩 reason={} stalls={}/{} rounds={}/{} → 交 provider 判定",
+                                reason, rs.compactionStalls, EngineDefaults.DEF_COMPACTION_STALL_LIMIT,
+                                rs.compactionRounds, EngineDefaults.DEF_COMPACTION_ROUNDS_CAP);
+                try {
+                    store.appendEvent(sessionId, "compaction_stall_stop",
+                            EngineSupport.obj("reason", reason, "stalls", rs.compactionStalls,
+                                    "rounds", rs.compactionRounds));
+                } catch (Exception ignore) {
+                }
+                return false;
+            }
+            rs.compactionRounds++;
+        }
         compactions.request(ctx, sessionId, reason, auto, overflow, usage, deltaChars, rs.turn);
+        return true;
     }
 
-    /** 任务队列处理 → {@link CompactionCoordinator#drain}（拆分第六步）：含执行前复测与取消检查。 */
-    private void handleTasks(Ctx ctx, String sessionId, List<Task> tasks) throws Exception {
-        compactions.drain(ctx, sessionId, tasks);
+    /**
+     * 任务队列处理 → {@link CompactionCoordinator#drain}（拆分第六步）：含执行前复测与取消检查。
+     *
+     * <p>{@code rs} 用于把"本轮压缩有无收益"写回 per-run 状态（CTX-09 stall 保护的输入）。
+     * 传 null 即不对账（{@code compactNow} 走这条：手动压缩是用户明确意愿，
+     * 不该被自动压缩的止损计数牵连，也不该污染后续 run 的 stall 判定）。
+     */
+    private void handleTasks(Ctx ctx, String sessionId, List<Task> tasks, RunState rs) throws Exception {
+        boolean gained = compactions.drain(ctx, sessionId, tasks);
+        if (rs == null) return;
+        if (gained) {
+            rs.compactionStalls = 0;         // 有收益即归零：不影响长 run 里合法的多次压缩
+        } else {
+            rs.compactionStalls++;
+        }
     }
 
     // runCompaction / runCompactionMarker 已搬至 CompactionCoordinator（拆分第六步）：

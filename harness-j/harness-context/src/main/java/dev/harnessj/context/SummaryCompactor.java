@@ -221,24 +221,52 @@ public final class SummaryCompactor {
         }
 
         /**
-         * 计算尾部保护区起点下标（tail 区间 = [返回值, size)，head = [0, 返回值)）。**全程以「轮」为粒度**，
-         * 返回值必落在某个 user 轮起点（非 observation），故天然不会拆 tool_call↔observation 对。
+         * 计算尾部保护区起点下标（tail 区间 = [返回值, size)，head = [0, 返回值)）。
          *
-         * <p>保护区大小 = {@code max(tokenBudget, min(lastNturns, ceiling))}：
+         * <p><b>默认以「轮」为粒度</b>：返回值落在某个 user 轮起点，天然不拆 tool_call↔observation 对。
+         * 保护区大小 = {@code max(tokenBudget, min(lastNturns, ceiling))}：
          * <ul>
          *   <li>tokenBudget：从最后一轮起向前整轮累加、最多不超预算（保底 1 轮）。</li>
          *   <li>lastNturns：最近 N 轮的起点，作为 floor 兜底，≥1 即消灭「单条巨型消息→尾部清零」。</li>
          *   <li>ceiling：floor 撑出的保护区若超 ceiling，按整轮向前回缩，防「N 个巨型 turn」把保护撑爆。</li>
          * </ul>
+         *
+         * <p><b>「最后一个真人轮自身就超 ceiling」时改走 {@link #shrinkTail}（消息粒度）</b>：
+         * 工具密集会话（一次提问跑上百步）里整轮可能有十几万 token，而 ceiling 只有几万字。
+         * 此时下方两条路径都会退化成 {@code lastTurn} —— byTurns 的回缩条件
+         * {@code byTurns < lastTurn} 恒假，<b>ceiling 形同不存在</b>（纯函数实测：保护区 = ceiling 的
+         * 6~8 倍）→ head 只剩一条 system → 压缩对投影零收益 → 溢出判定输入不变 → 预检每轮恒触线
+         * → 自挤死循环（即"到 0.6 水位线卡住、必须点暂停才能继续"的直接成因）。
+         *
+         * <p><b>无真人轮的形状（子智能体会话）同样走 {@link #shrinkTail}</b>：旧实现直接
+         * {@code alignBoundary(n)} 返回 size → {@code tailStartId=null} → 投影 tail 全空，实测压完只剩
+         * 3 条 57 字（占 usable 的 0.01%，即用户看到的"压缩后上下文掉到约 1%"）。现按预算在尾部切出
+         * 若干 step；仅当预算容得下整段（微型历史，本就触不了线）时才退回原语义返回 n。
          * ratio 为无余量 chars→tokens 密度。
          */
         static int resolveTailStart(List<Message> all, double ratio, int tokenBudget, int ceiling, int protectLastTurns) {
             int n = all.size();
             if (n == 0) return 0;
             List<Integer> starts = turnStarts(all);            // 升序：每轮（user 非 observation）起点
-            if (starts.isEmpty()) return alignBoundary(all, n); // 无 user 轮（罕见）：全入 head 不保护
+            // 无真人轮（子智能体形状）：旧实现直接 alignBoundary(n) → 返回 size → tailStartId=null →
+            // 投影 tail 全空，实测压完只剩 3 条 57 字（占 usable 0.01%，即"压缩后掉到约 1%"）。
+            // 改走消息粒度 shrinkTail 按预算切出 tail（切点天然落在 assistant.tool_call，不拆对）。
+            // 但小历史（budget 容得下全部 → cut=0）时仍返回 n 维持原语义：这类历史本就触不了线，
+            // 且返回 n 让 无user轮全入head 用例（2 条微型历史）保持稳定，不引入"head 空=零收益"。
+            if (starts.isEmpty()) {
+                int cut = shrinkTail(all, ratio, tokenBudget, n);
+                return cut <= 0 ? n : cut;
+            }
             int last = starts.size() - 1;
             int lastTurn = starts.get(last);
+            // 单轮即超 ceiling（工具密集会话：一次提问跑上百步）时，下方 byBudget/byTurns 两条
+            // 路径都会退化成 lastTurn —— while 的 `byTurns < lastTurn` 恒假，ceiling 形同不存在，
+            // 纯函数实测保护区达 ceiling 的 6~8 倍 → 压缩对投影零收益 → 溢出判定输入不变 →
+            // 预检每轮恒触线 → 自挤死循环（即"到 0.6 水位线卡住"的直接成因）。
+            // 故此处必须允许在轮内按 token 预算继续回缩。
+            if (regionTokens(all, ratio, lastTurn, n) > ceiling) {
+                return shrinkTail(all, ratio, tokenBudget, n);
+            }
 
             // byBudget：从最后一轮向前整轮累加，最多不超 tokenBudget（最后一轮无条件保留）。
             int byBudget = lastTurn;
@@ -262,6 +290,51 @@ public final class SummaryCompactor {
                 start = Math.min(byBudget, byTurns);          // 更小下标＝更大保护区＝max(预算, 轮数兜底)
             }
             return start;                                      // 已是轮起点，无需再对齐
+        }
+
+        /**
+         * 消息粒度的尾部回缩：从 {@code n} 往前整条累加，触及 {@code tokenBudget} 即停，
+         * 再把切点对齐到 observation <b>之前</b>（切点若落在 observation 上就左移，
+         * 使其与配对的 assistant.tool_call 同侧），避免把 tool_call↔observation 拆到 head/tail 两侧。
+         *
+         * <p>与 {@link #alignBoundary}（只认 {@code isHumanTurn}）不同，本方法<b>不要求</b>切点是真人轮
+         * 起点 —— 它恰恰在"轮粒度不可用"的两种形状里被调用：①最后一个真人轮自己就超 ceiling
+         * （轮起点正是保护区过大的元凶，按轮切等于没切）；②整段没有真人轮（子智能体会话，
+         * 根本没有轮起点可对齐）。
+         *
+         * <p><b>左移的落点一定是非 observation</b>（{@code cut==0} 或该条不是 observation），故切点
+         * 左侧不会留下"无主 tool result"：observation 必定与其 assistant.tool_call 同侧（都在 tail）。
+         * 有真人轮时左移天然停在 {@code lastTurn + 1}（轮起点是 isHumanTurn、其上那条 assistant 也非
+         * observation，都会先终止循环），故无需额外下界参数（实测见 {@code 并行工具批次整批进tail
+         * 但不越轮起点} 用例）。
+         *
+         * <p><b>保护区的实际下界是「一个完整 step」而非 tokenBudget</b>：一条 assistant 带 N 个
+         * tool_call 会产生 N 条连续 observation（并行只读批次），拆对是不允许的，所以这批
+         * {@code assistant + N×observation} 必须整块留在 tail。极端下单块就能超 ceiling
+         * （实测 3 条 100k 字符的并行结果 = budget 的 37 倍），此时保护区由该块决定 ——
+         * 但块<b>之前</b>的历史仍被正常裁进 head，压缩依然有收益；真正兜不住的是 provider 413，
+         * 由 {@code DEF_COMPACTION_STALL_LIMIT} 那条止损闸接手，不再空转。
+         *
+         * <p>返回 {@code 0} 表示"整段都装得进预算"（微型历史），由调用方决定退回哪种语义；
+         * 非 0 时保证 tail 至少 1 条（末尾 {@code min(cut, n-1)}）——另一头失效是"tail 清零 →
+         * 投影只剩 [marker,summary]"（实测子智能体形状压完只剩 3 条 57 字，占 usable 的 0.01%，
+         * 即用户看到的"压缩后上下文掉到约 1%"）。
+         */
+        static int shrinkTail(List<Message> all, double ratio, int tokenBudget, int n) {
+            if (n <= 0) return 0;
+            int acc = 0;
+            int cut = n;
+            // 从尾部往前累加，遇到第一条会撑爆预算的即停（cut 指向该条之后）。
+            // cut<n 的短路保证「最后一条无论如何都进 tail」——否则单条即超预算时 tail 会被清零。
+            for (int i = n - 1; i >= 0; i--) {
+                int tok = TokenRatioEstimator.tokensOf(PromptSizer.messageChars(all.get(i)), ratio);
+                if (acc + tok > tokenBudget && cut < n) break;
+                acc += tok;
+                cut = i;
+            }
+            // 切点不得落在 observation 上：左移到其 tool_call 之前（整块进 tail）。
+            while (cut > 0 && cut < n && all.get(cut).isObservation()) cut--;
+            return Math.max(Math.min(cut, n - 1), 0);
         }
 
         /**

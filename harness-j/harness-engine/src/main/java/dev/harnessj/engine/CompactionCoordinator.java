@@ -161,20 +161,56 @@ final class CompactionCoordinator {
      * 任务留在持久化队列里，下次 run 顶上还会重放（与搬移前的恢复语义一致）。
      *
      * <p>{@code completeTask} 刻意放在执行<b>之后</b>：这就是"崩溃后仍会执行"的由来，勿先出队再执行。
+     *
+     * <p><b>返回值 = 本轮压缩是否真的把投影降下来</b>（CTX-09 stall 保护的输入）：
+     * 在每条压缩任务前后各取一次同源纯读视图（{@link Hooks#view}），比字符量。
+     * 用字符量而非条数 —— 压缩要 +2~3 条残骸（marker/summary/续跑提示），条数判收益必假阴性；
+     * 且"裁掉一条 300KB 的 observation、补上三条小残骸"是真收益，条数上只体现为 -1。
+     * 无压缩任务被执行的轮次一律返回 {@code true}（不构成"无收益"证据，不该累加 stall）。
      */
-    void drain(Ctx ctx, String sessionId, List<Task> tasks) throws Exception {
+    boolean drain(Ctx ctx, String sessionId, List<Task> tasks) throws Exception {
+        boolean anyCompaction = false;
+        boolean gained = false;
         for (Task t : tasks) {
             ctx.checkCancelled();
             if (t instanceof Task.Compaction c) {
+                anyCompaction = true;
                 if (stale(sessionId, c)) {
                     skipped(sessionId, c);
+                    gained = true;          // 复测已回落＝水位确实降了，算收益
                 } else {
+                    int before = viewChars(sessionId);
                     run(ctx, sessionId, c);
+                    int after = viewChars(sessionId);
+                    // 严格"变小才算收益"：压缩必然新增 marker/summary/续跑提示，
+                    // 若裁掉的量抵不上这几条，投影没真正降下来 —— 正是无收益，不该放行。
+                    if (after < before) gained = true;
+                    else noteNoGain(sessionId, c, before, after);
                 }
             } else if (t instanceof Task.Subtask st) {
                 hooks.runSubtask(ctx, sessionId, st);
             }
             store.completeTask(sessionId, EngineSupport.taskIdOf(t));
+        }
+        return !anyCompaction || gained;
+    }
+
+    /** 同源视图字符量（与发送/计量同一投影，纯读不发事件）。 */
+    private int viewChars(String sessionId) {
+        int sum = 0;
+        for (Message m : hooks.view(sessionId)) sum += PromptSizer.messageChars(m);
+        return sum;
+    }
+
+    /** 无收益留痕（CTX-09）：这是"压缩做了但没用"的唯一事后证据，不记就只能靠复现。 */
+    private void noteNoGain(String sessionId, Task.Compaction c, int before, int after) {
+        clog.session(sessionId).with("reason", c.reason())
+                .warn("压缩未降低投影 chars {}→{} taskId={}", before, after, c.taskId());
+        try {
+            store.appendEvent(sessionId, "compaction_no_gain",
+                    EngineSupport.obj("reason", c.reason(), "auto", c.auto(), "taskId", c.taskId(),
+                            "charsBefore", before, "charsAfter", after));
+        } catch (Exception ignore) {
         }
     }
 

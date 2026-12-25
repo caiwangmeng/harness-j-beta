@@ -36,6 +36,36 @@ final class RunState {
     volatile boolean compactionAbort; // thinking Phase1 触线：本轮作废，回循环顶先压（CTX-03）
     int overflowRecoveries;           // 本 run 内 provider 413 转压缩的已用次数（CTX-02）
     /**
+     * 本 run 内<b>连续</b>几次压缩对投影视图零收益（压完条数不降）。达上限即停自动压缩。
+     *
+     * <p>必须是 per-run 且<b>有收益就归零</b>：
+     * <ul>
+     *   <li>per-run —— 跨 run 保留会让上个会话的失败计数串到下个会话（同 {@code blocked} 那条事故）；</li>
+     *   <li>归零语义 —— 一个长 run 里"每若干步触线压一次"是<b>合法且常见</b>的，按总次数封顶会把
+     *       正常压缩掐掉；只有"压了确实没用"才是病。</li>
+     * </ul>
+     *
+     * <p>为什么按<b>投影条数</b>而不是 store 消息数判收益：压缩本身要 +2~3 条
+     * （marker / summary / 续跑提示），raw 条数永远上升，拿它判收益必假阳性。
+     * 投影（{@code hooks.view}）才是"模型实际看到多少"，也是溢出判定与复测的同源口径。
+     *
+     * <p>没有这道闸时的实测后果（排查报告 G4/I1）：无收益压缩 → 水位不降 → 预检每轮恒触线 →
+     * {@code continue} 回到循环顶（{@code turn++} 在其之后，故 safety_cap 不计数）→
+     * 主模型 0 次调用、6 秒内 299 次压缩、只能外部终止。
+     */
+    int compactionStalls;
+    /**
+     * 本 run 内预检触发自动压缩的<b>总次数</b>（绝对兜底，与 {@link #compactionStalls} 两道闸并存）。
+     *
+     * <p>为什么只靠"连续无收益"不够：每轮都裁掉一点点（比如 marker 残骸）也算有收益，
+     * {@code after < before} 永远成立 → stall 恒被归零 → "600k→599k→598k…" 仍可无限挤下去，
+     * 而这条路径上 {@code turn} 不推进，safety_cap 依旧不计数。
+     *
+     * <p>取 10：单个真实轮次前连压 10 次仍在水位线上，属病态而非正常水位波动；
+     * 正常压缩一轮即降到水下（投影只剩 tail+摘要），故 10 倍余量足够安全。
+     */
+    int compactionRounds;
+    /**
      * 本 run 内因「外力截断」（length / stream-truncated）而自动补发的次数。
      * 必须有上限：每次补发都是一整个请求（本机 max_tokens 上限 32000），
      * 无上限时"被截断"会从"静默停住"变成"空转到 safety cap 烧钱"。

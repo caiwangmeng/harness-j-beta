@@ -54,6 +54,27 @@ public final class EngineDefaults {
      */
     public static final int DEF_OVERFLOW_RECOVERY_LIMIT = 1;
     /**
+     * 单次 run 内<b>连续</b>几次压缩对投影视图零收益即停自动压缩（CTX-09 / R3 stall 保护）。
+     *
+     * <p>存在的理由：压缩若没把投影降下来，溢出判定的输入就没变，预检必然再次触线；
+     * 而预检分支的 {@code continue} 发生在 {@code turn++} 之前，{@link #DEF_SAFETY_TURN_CAP}
+     * 对这条循环<b>完全不计数</b> —— 于是无限自挤：实测 6 秒内 299 次压缩、主模型 0 次调用、
+     * 只能靠外部终止打断（即"到阈值卡住，必须点暂停"）。
+     *
+     * <p>取 2 而非 1：留出"第一次因并发写入白压、第二次才生效"的余地；
+     * 且只在<b>连续</b>无收益时累加，有收益即归零，故不影响长 run 里合法的多次压缩。
+     */
+    public static final int DEF_COMPACTION_STALL_LIMIT = 2;
+    /**
+     * 单次 run 内预检触发自动压缩的<b>总次数</b>上限（CTX-09 绝对兜底）。
+     *
+     * <p>与 {@link #DEF_COMPACTION_STALL_LIMIT} 并存的必要性：只要每轮裁掉一点点（压缩残骸
+     * 也算变化），"连续无收益"就永远不成立 → "600k→599k→598k…" 仍能无限自挤，
+     * 而预检的 {@code continue} 在 {@code turn++} 之前，safety_cap 对它不计数。
+     * 正常压缩一轮即把投影降到水下（tail + 摘要），故 10 倍余量不会误伤。
+     */
+    public static final int DEF_COMPACTION_ROUNDS_CAP = 10;
+    /**
      * 事件/UI 预览截断长度（字符）。
      */
     public static final int DEF_PREVIEW_CHARS = 150;
