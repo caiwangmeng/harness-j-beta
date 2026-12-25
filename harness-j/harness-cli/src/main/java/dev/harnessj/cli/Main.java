@@ -85,6 +85,7 @@ public final class Main {
         } else {
             repl(app, o);
         }
+        recycleEmptySession(app, o.session);
         app.onClose().run();
     }
 
@@ -439,7 +440,7 @@ public final class Main {
     }
 
     private static void revert(Opts o) {
-        Assemble.Options ao = o.toAssemble();
+        Assemble.Options ao = o.toAssembleOneShot();
         ao.yolo = true;
         Assemble.App app = Assemble.build(ao);
         try {
@@ -450,7 +451,7 @@ public final class Main {
     }
 
     private static void sessions(Opts o) {
-        Assemble.Options ao = o.toAssemble();
+        Assemble.Options ao = o.toAssembleOneShot();
         Assemble.App app = Assemble.build(ao);
         try {
             printSessions(app.store());
@@ -463,7 +464,7 @@ public final class Main {
      * harness compact [-s session] —— 立即跑一次 LLM 语义摘要压缩（compaction.auto=false 时的手动入口）。
      */
     private static void compact(Opts o) {
-        Assemble.App app = Assemble.build(o.toAssemble());
+        Assemble.App app = Assemble.build(o.toAssembleOneShot());
         try {
             compactNow(app, sessionId(app, o));
         } finally {
@@ -488,7 +489,7 @@ public final class Main {
             System.err.println("用法: harness delete -s <session>   （先 harness sessions 看列表）");
             return;
         }
-        Assemble.App app = Assemble.build(o.toAssemble());
+        Assemble.App app = Assemble.build(o.toAssembleOneShot());
         try {
             boolean ok = app.store().deleteSession(o.session);
             // 与 ServeCommand /api/delete 同口径：删除即收尾引擎侧的会话级计量缓存（§D1③）。
@@ -506,15 +507,48 @@ public final class Main {
      */
     private static void printSessions(SessionStore store) {
         for (Session s : store.listSessions()) {
-            System.out.printf("%-28s %-40s turns=%-4d in=%-8d cache=%d/%d out=%-6d hit=%.0f%% updated=%s%n",
+            // id 列宽 32：会话 id 现在是 cli-<13 位毫秒>-<6 位序号>-<pid36>（最长 29 字符）
+            // 或 web-<13 位时间戳>，28 会让 workdir 列错位。
+            System.out.printf("%-32s %-40s turns=%-4d in=%-8d cache=%d/%d out=%-6d hit=%.0f%% updated=%s%n",
                     s.id(), s.workDir(), s.turns(), s.inputTokens(), s.cacheRead(), s.cacheWrite(),
                     s.outputTokens(), Math.max(0, s.cacheHitRate()), s.updatedAt());
         }
     }
 
+    /**
+     * 空会话回收：{@code harness} 打开 REPL 却一句话没说就退出时，别在会话表里留一条空记录。
+     *
+     * <p>"重启即新会话"之后会话行是<b>装配期</b>建的（见 {@code Assemble.newSessionId}），
+     * 于是"起来看一下就 /exit / Ctrl-D"也会攒出一条「未命名」空会话；它以 user-session 身份
+     * 混进网页侧栏（{@code isUserSession} 只滤 sub- 前缀），攒多了列表就没法看了。
+     *
+     * <p>两个约束缺一不可：
+     * <ul>
+     *   <li>只回收<b>本次自动新建</b>的那条（{@code explicit == null}）。用户显式 {@code -s} 指定的
+     *       会话即使空也是他要的目标，删掉等于把他的续跑入口抹了。</li>
+     *   <li>删除必须走 store + engine 两处：{@code engine.onSessionDeleted} 收尾会话级计量缓存
+     *       （与 /api/delete、{@code harness delete} 同口径），只删库会让缓存泄漏。</li>
+     * </ul>
+     * 包级可见只为让单测能直接打这条判据。
+     */
+    static void recycleEmptySession(Assemble.App app, String explicit) {
+        String sid = app.sessionId();
+        if (explicit != null || sid == null) return;
+        if (!app.store().messages(sid).isEmpty()) return;
+        app.store().deleteSession(sid);
+        app.engine().onSessionDeleted(sid);
+    }
+
     private static String sessionId(Assemble.App app, Opts o) {
+        // 优先级：显式 -s → 装配层已建好/选定的进程会话 → 列表第一条（revert/compact 这类
+        // 一次性命令，它们把 autoSession 关掉了，没有"本次会话"可依附）。
+        // 旧实现没有中间那一级，直接从"列表第一条"猜：CLI 真正在跑的会话（Assemble 建/选的那条）
+        // 与这里猜出来的可能不是一个——两处口径本就不同源，REPL 里 /revert /compact 因此
+        // 有可能作用到隔壁会话上。现在以 App.sessionId() 为唯一事实源。
         if (o.session != null) return o.session;
-        return app.store().listSessions().stream().findFirst().map(Session::id).orElse(CliDefaults.DEF_SESSION_ID_PREFIX + Ids.next());
+        if (app.sessionId() != null) return app.sessionId();
+        return app.store().listSessions().stream().findFirst().map(Session::id)
+                .orElse(CliDefaults.DEF_SESSION_ID_PREFIX + Ids.next());
     }
 
     private static void exportTrace(Assemble.App app, dev.harnessj.ctx.Span root, String sid) {
@@ -543,15 +577,20 @@ public final class Main {
                 harness [run] -p "<指令>" [-d dir] [-s session] [--thinking] [--plan] [--turns N]
                         [--no-yolo] [--model provider/model] [--provider <id>|openai|anthropic|mock]
                         [-c harness.json] [--mem] [--no-snapshot]
-                  harness -d <dir>           # 交互 REPL：多轮持久会话；运行中输入=注入转向；/stop 或 Ctrl+C 中断
+                  harness -d <dir>           # 交互 REPL；运行中输入=注入转向；/stop 或 Ctrl+C 中断
+                        # 会话身份：每次启动都是一条新会话（cli-<时间戳>），不再按工作区反查历史
+                        # ——旧实现取 sha256(workDir)，同一目录隔多少天重启都接上同一条老会话，
+                        # 带着上周上下文跑新任务。要续跑先 harness sessions 查 id，再 -s <id>。
                   harness serve [port] [webDir] [--dir <工作区>]   # HTTP + SSE (默认 48080)
                         # 工作区＝新建会话的默认目录 + .harness 数据目录所在处；
                         # 缺省 $HARNESS_WORK_DIR（别名 HARNESS_WORKSPACE），再缺省才回落 cwd。
                         # bin/harness-j.sh 总会显式传 --dir，别依赖启动时的 pwd。
+                        # serve 自身不建会话：页面点「新建」出 web-<ts>，IM 按绑定出 im-<…>。
                   harness bench              # 基准跑分（离线用确定性脚本，带 key 走真模型）
                   harness revert [-s sid] [--steps N|last] [--all]
                         # git 影子快照撤销。--steps N=回滚最近 N 轮（默认 1）；
                         # --all=不设本会话白名单限制、整仓回滚（bash 产物也只有这里能撤）
+                        # 不给 -s 时取会话列表第一条（一次性命令没有"自己的会话"）
                   harness sessions
                   harness compact [-s sid]  # 手动跑一次摘要压缩（REPL 内 /compact 同义）
                   harness delete -s <sid>    # 删除会话（消息/事件/任务/待办一并清除，不可恢复）
@@ -586,6 +625,19 @@ public final class Main {
                 a.model = model;
                 a.modelSet = true;
             }
+            return a;
+        }
+
+        /**
+         * 一次性子命令（revert / sessions / compact / delete）用的装配：这些命令只<b>操作既有会话</b>，
+         * 不该在会话表里凭空落一条新记录。所以关掉装配层的 autoSession——
+         * 于是 {@code App.sessionId()} 为 null，目标会话一律由 {@code -s} 指定，
+         * 缺省时退回"列表第一条"（见 Main.sessionId）。
+         * <p>真跑了 run/REPL 才需要"本次进程有一条自己的会话"，那条路走 toAssemble()。
+         */
+        Assemble.Options toAssembleOneShot() {
+            Assemble.Options a = toAssemble();
+            a.autoSession = false;
             return a;
         }
     }

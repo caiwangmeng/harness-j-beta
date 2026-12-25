@@ -103,10 +103,8 @@ public final class CliDefaults {
     public static final int DEF_BENCH_TURNS = 8;
     /** 会话 id 兜底前缀。 */
     public static final String DEF_SESSION_ID_PREFIX = "default-";
-    /** CLI 会话 id 派生前缀。 */
+    /** CLI 会话 id 前缀（后接 Ids.next()，每次启动一条新会话；刻意不再是 workDir 的稳定哈希）。 */
     public static final String DEF_CLI_SESSION_PREFIX = "cli-";
-    /** 会话 id 派生取 hex 字节数。 */
-    public static final int DEF_CLI_SESSION_BYTES = 6;
     /** REPL stdin EOF 轮询间隔（毫秒）。 */
     public static final int DEF_STDIN_POLL_MS = 100;
     /** headless 泵 stdin 轮询间隔（毫秒）。 */

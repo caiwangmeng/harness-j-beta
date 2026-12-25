@@ -226,14 +226,19 @@ public final class Assemble {
             }
         });
 
-        String sid = o.session != null ? o.session : deriveId(workDir);
-        var existing = store.session(sid);
-        if (existing.isEmpty()) {
-            store.create(sid, workDir.toString(), o.model);
+        // 会话身份：本次进程挂在哪个 session 上。见 newSessionId() 的注释——刻意<b>不</b>按 workDir
+        // 派生稳定 id（旧实现 sha256(workDir) 让隔多少天重启都撞回同一条老会话）。
+        // sid 为 null = 装配层不负责会话（serve：会话由页面「新建」/IM 绑定显式创建）。
+        String sid = o.session != null && !o.session.isBlank() ? o.session
+                : o.autoSession ? newSessionId() : null;
+        if (sid != null) {
+            if (store.session(sid).isEmpty()) {
+                store.create(sid, workDir.toString(), o.model);
+            }
+            dev.harnessj.context.PromptComposer.reloadSkills(sid, workDir);
         }
-        dev.harnessj.context.PromptComposer.reloadSkills(sid, workDir);
         return new App(engine, store, bus, approvals, permission, registry, questions, snapshots,
-                dataDir, timings, flusher, ledger, () -> {
+                dataDir, sid, timings, flusher, ledger, () -> {
             // 先跑统一收尾（幂等：serve 的 /api/shutdown 或 shutdown hook 已跑过时这里直接返回 false）
             boolean ran = flusher.flush(dev.harnessj.common.FlushScope.PROCESS_EXIT);
             if (!ran) log.debug("onClose: flush 已由别处完成或本轮无适用步骤 dataDir={}", dataDir);
@@ -642,29 +647,43 @@ public final class Assemble {
         return Path.of(RepoPaths.expandHome(v)).toAbsolutePath().normalize();
     }
 
-    private static String deriveId(Path workDir) {
-        try {
-            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(workDir.toRealPath().toString().getBytes());
-            StringBuilder sb = new StringBuilder(CliDefaults.DEF_CLI_SESSION_PREFIX);
-            for (int i = 0; i < CliDefaults.DEF_CLI_SESSION_BYTES; i++) sb.append(String.format("%02x", d[i]));
-            return sb.toString();
-        } catch (Exception e) {
-            return CliDefaults.DEF_CLI_SESSION_PREFIX + Math.abs(workDir.toString().hashCode());
-        }
+    /**
+     * 本次进程的新会话 id：{@code cli-<Ids.next()>-<pid36>}，字典序即时间序。
+     *
+     * <p>为什么带上 pid 而不是直接用 {@code Ids.next()}：后者的序号是<b>进程内</b> AtomicLong，
+     * 两个进程在同一毫秒各自取号会撞。这里又用 {@code INSERT OR IGNORE} 建会话（防重复 create
+     * 清零已累计的 turns/cost），所以撞上不会报错——而是<b>静默复用</b>另一进程那条会话，
+     * 恰好退回到本次要修的缺陷形状。时间戳+pid 才是跨进程唯一的二元组。
+     *
+     * <p><b>刻意不再按 workDir 哈希派生稳定 id</b>。旧实现是
+     * {@code "cli-" + sha256(workDir.toRealPath()) 前 6 字节}——输入里只有工作区绝对路径，没有任何
+     * 时间/进程成分，于是同一个目录无论隔多少天重启都算出同一个 id，命中库里那条老会话直接复用
+     * （实测一条会话从 12-22 攒到 12-25、750 条消息，跨三次重启"续跑"，而这并非用户想要的）。
+     * 会话与目录的绑定仍在 session.workdir 上（revert / 快照 / 工具都照它走），
+     * 变的只是"重启即新会话"这一层身份。
+     *
+     * <p>要回到旧行为（同目录接着聊）显式给 {@code -s <sid>}，先 {@code harness sessions} 查 id；
+     * 装配层不再自作主张替你挑历史。
+     */
+    private static String newSessionId() {
+        // Ids.next() 给"毫秒时间戳 + 进程内序号"（同进程连装两次也不撞），后缀 pid 的 36 进制
+        // 补上跨进程那一维——两者缺一都会让新会话静默落回别人的行（见上面注释）。
+        return CliDefaults.DEF_CLI_SESSION_PREFIX + dev.harnessj.schema.Ids.next()
+                + "-" + Long.toString(ProcessHandle.current().pid(), 36);
     }
 
     /**
      * 装配产物。
+     *
+     * <p>{@code sessionId} 是装配层为<b>本次进程</b>建好/选定的会话（CLI run / REPL 用），
+     * 可为 null——serve 这类多会话长驻入口没有"进程级会话"概念（会话由页面新建、IM 绑定各自创建），
+     * 所以装配阶段刻意不建，免得每启一次就往会话表塞一条没人认领的记录。
      *
      * <p>{@code timings} 是计时采集器（页面读"这条命令跑了多久 / 这句话等了多久"靠它）。
      * 刻意声明成可空而不是必填非 null：serve 之外还有 eval/bench 之类只跑引擎、不开 Web 的入口，
      * 计时属可选观测，缺了页面退回本地走秒即可，绝不该因为观测件缺失而让引擎起不来。
      * 但<b>不要在 App 上开一个不传 timings 的便捷构造</b>——实测那样会让装配点漏传参数时
      * 静默编译通过、页面一直拿不到计时（正是这次踩的坑）。要空就显式传 null。
-     */
-    /**
-     * 装配产物。
      *
      * <p>{@code flusher} 是落库统一出口（进程 stop / 一轮结束的收尾编排），{@code ledger} 是它的
      * "还有谁在跑"数据源。两者都<b>必须</b>出现在 App 上：入口层（serve 的 /api/shutdown、IM 收尾）
@@ -673,7 +692,8 @@ public final class Assemble {
      */
     public record App(AgentEngine engine, SessionStore store, EventBus bus, ApprovalManager approvals,
                       PermissionEngine permission, ToolRegistry registry, QuestionManager questions,
-                      SnapshotHook snapshots, Path dataDir, TimingCollector timings,
+                      SnapshotHook snapshots, Path dataDir, String sessionId,
+                      TimingCollector timings,
                       FlushCoordinator flusher, RunLedger ledger, Runnable onClose) {
     }
 
@@ -684,6 +704,11 @@ public final class Assemble {
         public ModelLimit smallLimit;
         public Path dir;
         public String session;
+        /**
+         * 未显式给 {@code session} 时，装配层是否就地新建一条会话并挂上（CLI run/REPL=true，
+         * serve=false）。默认 true：让一次性命令与交互 REPL 保持"装配完就能跑"的既有手感。
+         */
+        public boolean autoSession = true;
         public boolean thinking;
         public boolean plan;
         public boolean yolo = true;

@@ -144,6 +144,11 @@ public final class ServeCommand {
         Assemble.Options o = new Assemble.Options();
         o.yolo = false; // 浏览器端展示完整审批卡片体验
         o.dir = work;   // 必须显式传：不传就只能靠 dataDir=user.dir/.harness，页面换工作区不影响落库位置
+        // 装配阶段<b>不建会话</b>：serve 是多会话长驻入口，"进程级默认会话"这个概念在它这里不成立。
+        // 旧实现按 sha256(workDir) 派生出一个恒定 id，于是 serve 每启动一次就顺手建出/复用同一条
+        // cli-<hash>，它还因为不带 sub- 前缀而混进侧栏列表（实测攒了 750 条消息，跨重启"续跑"）。
+        // 会话一律由页面 POST /api/sessions 或 IM 绑定显式创建（web-<ts> / im-<…>）。
+        o.autoSession = false;
         // webDir 只是静态资源目录，与工作区无关
         this.app = Assemble.build(o);
         this.webDir = resolveWebDir(webDirArg, work);
